@@ -12,6 +12,41 @@ enum StudioMediaKind: String {
     var symbol: String { self == .video ? "film" : "photo" }
 }
 
+enum HistoryTaskStatus: String, CaseIterable {
+    case all = "全部状态", active = "进行中", succeeded = "已完成", stopped = "已停止"
+
+    func includes(_ job: NativeJob) -> Bool {
+        switch self {
+        case .all: true
+        case .active: !job.isTerminal
+        case .succeeded: job.state == "succeeded"
+        case .stopped: job.isTerminal && job.state != "succeeded"
+        }
+    }
+}
+
+enum HistoryTaskSource: String, CaseIterable {
+    case all = "全部来源", desktop = "Mac", browser = "网页", api = "API", miniApp = "应用"
+
+    init(job: NativeJob) {
+        if job.automationRequestJSON != nil { self = .api }
+        else if job.miniAppOrigin != nil { self = .miniApp }
+        else if job.webOrigin != nil { self = .browser }
+        else { self = .desktop }
+    }
+
+    func includes(_ job: NativeJob) -> Bool { self == .all || self == Self(job: job) }
+}
+
+enum HistoryMediaFilter: String, CaseIterable {
+    case all = "全部媒体", image = "图片", video = "视频"
+
+    func includes(_ job: NativeJob, matching query: String) -> Bool {
+        guard self == .all || (self == .image ? job.outputMediaKind == .image : job.outputMediaKind == .video) else { return false }
+        return query.isEmpty || job.request.prompt.localizedStandardContains(query)
+    }
+}
+
 /// Selection follows the displayed order, keeping a stable anchor while Shift
 /// extends or shrinks a range. Control/Command toggles individual items.
 struct HistorySelection {

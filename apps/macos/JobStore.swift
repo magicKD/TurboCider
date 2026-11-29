@@ -236,6 +236,7 @@ final class NativeJobStore: ObservableObject {
     private let upscaleSession = UpscaleSession()
     private var upscalePrepareTask: Task<UpscaleModelInfo, Error>?
     @Published private(set) var jobs: [NativeJob] = []
+    @Published private var retainedResults: [UUID: NativeJob] = [:]
     @Published private(set) var livePreview: Data?
     @Published private(set) var livePreviewStep = 0
     @Published private(set) var livePreviewTotal = 0
@@ -264,7 +265,7 @@ final class NativeJobStore: ObservableObject {
     @Published private(set) var deletedJobs: [NativeJob] = []
     let directory: URL
     private var engine: NativeEngine?
-    private var activeID: UUID?
+    private(set) var activeID: UUID?
     private var preparationID: UUID?
     private var cancelRequested = false
     private var upscaleTask: Task<Data, Error>?
@@ -283,10 +284,38 @@ final class NativeJobStore: ObservableObject {
     private var generationWaiters: [UUID: CheckedContinuation<NativeJob, Error>] = [:]
     private var afterGenerationUpscales: [UUID: (model: URL, compute: UpscaleCompute)] = [:]
     private var upscalingGenerationID: UUID?
+    private var retainedResultsFile: URL { directory.appendingPathComponent("retained-results.json") }
+    private var retainedResultsReadError: Error?
     var hasQueuedGeneration: Bool { jobs.contains { $0.state == "queued" } }
     var activeJob: NativeJob? { jobs.first { $0.id == activeID } }
+    var isPreloadingUpscaler: Bool { busy && activeID == nil && upscalePrepareTask != nil }
     var canUnload: Bool { (engine != nil || upscaleReady != nil) && !busy && !requiresProcessRestart }
-    var deletableJobIDs: Set<UUID> { Set(jobs.filter { $0.isTerminal && $0.id != activeID }.map(\.id)) }
+    var requiredJobIDs: Set<UUID> {
+        var required: Set<UUID> = []
+        for job in jobs where !job.isTerminal {
+            required.formUnion(job.miniAppOrigin?.dependencies ?? [])
+            if let parent = job.webOrigin?.afterJob { required.insert(parent) }
+        }
+        return required
+    }
+    var deletableJobIDs: Set<UUID> {
+        let required = requiredJobIDs
+        return Set(jobs.lazy.filter { $0.isTerminal && $0.id != self.activeID && !required.contains($0.id) }.map(\.id))
+    }
+
+    var libraryResults: [NativeJob] {
+        let current = jobs.filter(\.hasOutput)
+        guard !retainedResults.isEmpty else { return current }
+        let jobIDs = Set(jobs.map(\.id))
+        return (current + retainedResults.values.filter { !jobIDs.contains($0.id) }).sorted {
+            $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt > $1.createdAt
+        }
+    }
+
+    func libraryResult(_ id: UUID) -> NativeJob? {
+        if let current = jobs.first(where: { $0.id == id }) { return current.hasOutput ? current : nil }
+        return retainedResults[id]
+    }
 
     init(directory: URL, workerExecutable: URL? = nil) {
         self.directory = directory
@@ -332,6 +361,17 @@ final class NativeJobStore: ObservableObject {
             workerRecoveryReadFailed = true; workerCleanupPending = true; busy = true
             sessionState = "无法确认历史任务状态 · 请修复历史记录后重新打开 App"
         }
+        if FileManager.default.fileExists(atPath: retainedResultsFile.path) {
+            do {
+                let saved = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: retainedResultsFile))
+                retainedResults = Dictionary(saved.lazy.filter {
+                    $0.hasOutput && FileManager.default.fileExists(atPath: $0.request.output)
+                }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            } catch {
+                retainedResultsReadError = error
+                storageError = "无法读取保留的作品。\(error.localizedDescription)"
+            }
+        }
     }
     /// Re-check only; persisted PIDs are never signalled after an App restart.
     func refreshWorkerCleanup() async {
@@ -364,12 +404,23 @@ final class NativeJobStore: ObservableObject {
     }
     func deleteJobs(_ ids: Set<UUID>) throws {
         guard !ids.isEmpty else { return }
-        let required = Set(jobs.lazy.filter { !$0.isTerminal }.flatMap { $0.miniAppOrigin?.dependencies ?? [] })
-        guard ids.isSubset(of: deletableJobIDs), ids.isDisjoint(with: required) else {
-            throw NativeFailure(message: "请先取消或等待任务完成，再删除记录。")
+        guard ids.isSubset(of: deletableJobIDs) else {
+            throw NativeFailure(message: "只能删除已结束且未被进行中任务依赖的记录。")
         }
         let previous = jobs
         let removed = jobs.filter { ids.contains($0.id) }
+        let results = removed.filter {
+            $0.hasOutput && FileManager.default.fileExists(atPath: $0.request.output)
+        }
+        if !results.isEmpty {
+            if let retainedResultsReadError { throw retainedResultsReadError }
+            var updated = retainedResults
+            for job in results { updated[job.id] = job }
+            // Write first so an interruption can only leave duplicate metadata.
+            // The live history takes precedence if the task still exists.
+            try JSONEncoder().encode(Array(updated.values)).write(to: retainedResultsFile, options: .atomic)
+            retainedResults = updated
+        }
         jobs.removeAll { ids.contains($0.id) }
         do { try persist(); deletedJobs = removed }
         catch { jobs = previous; throw error }
@@ -383,11 +434,10 @@ final class NativeJobStore: ObservableObject {
         catch { jobs = previous; throw error }
     }
     private func outputURLForDeletion(_ id: UUID) throws -> URL {
-        guard !busy, let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].hasOutput,
-              jobs[index].isTerminal, activeID != id else {
+        guard !busy, let result = libraryResult(id), result.isTerminal, activeID != id, !requiredJobIDs.contains(id) else {
             throw NativeFailure(message: "只能删除已完成任务的结果。")
         }
-        let url = URL(fileURLWithPath: jobs[index].request.output)
+        let url = URL(fileURLWithPath: result.request.output)
         let canonical = url.resolvingSymlinksInPath()
         let managed = directory.appendingPathComponent("outputs").resolvingSymlinksInPath()
         guard canonical.path.hasPrefix(managed.path + "/"),
@@ -423,6 +473,7 @@ final class NativeJobStore: ObservableObject {
                 jobs[index].outputDeleted = true
             }
             try persist()
+            forgetTrashedResults(paths)
         }
         catch {
             let deletionError = error
@@ -437,11 +488,21 @@ final class NativeJobStore: ObservableObject {
                     jobs[index].outputDeleted = true
                 }
                 do { try persist() } catch { storageError = error.localizedDescription }
+                forgetTrashedResults(Set(unrestored))
                 throw NativeFailure(message: "删除未完成：\(deletionError.localizedDescription)。\(unrestored.count) 个文件未能自动恢复，请在废纸篓中找回。")
             }
             throw error
         }
         return moved.map(\.trashed)
+    }
+
+    private func forgetTrashedResults(_ paths: Set<URL>) {
+        func matches(_ job: NativeJob) -> Bool {
+            paths.contains(URL(fileURLWithPath: job.request.output).resolvingSymlinksInPath())
+        }
+        // The detached index only loads results whose files still exist.
+        retainedResults = retainedResults.filter { !matches($0.value) }
+        for index in deletedJobs.indices where matches(deletedJobs[index]) { deletedJobs[index].outputDeleted = true }
     }
     func clearRuntimeProgramCache() async throws {
         guard !busy, !workerCleanupPending, !resolvingAcceleration, !externalServiceActive else {
@@ -780,25 +841,34 @@ final class NativeJobStore: ObservableObject {
         defer { busy = false; sessionState = engine == nil ? "未加载生成模型" : "会话可复用" }
         _ = try await prepareUpscaleModel(modelURL, compute: compute)
     }
+    func cancelUpscalerPreload() {
+        guard isPreloadingUpscaler else { return }
+        cancelRequested = true
+        upscalePrepareTask?.cancel()
+    }
     func releaseUpscaler() async {
         guard !busy else { return }
         busy = true
         await upscaleSession.release(); upscaleReady = nil; upscaleStatus = "超分模型已释放"
         busy = false
     }
-    func upscale(source: URL, modelURL: URL, compute: UpscaleCompute = .gpu, queuedJobID: UUID? = nil) async throws -> NativeJob {
+    func upscale(source: URL, modelURL: URL, compute: UpscaleCompute = .gpu,
+                 jobID: UUID = UUID(), fromQueue: Bool = false) async throws -> NativeJob {
         guard !busy, !externalServiceActive, !resolvingAcceleration, !requiresProcessRestart else {
             throw NativeFailure(message: "请等待当前任务或本地 API 停止，再进行超分。")
         }
         guard storageError == nil else { throw NativeFailure(message: storageError!) }
-        let queued = queuedJobID.flatMap { id in jobs.first { $0.id == id && $0.state == "queued" } }
-        guard queuedJobID == nil || queued != nil else { throw CancellationError() }
+        let existing = jobs.first { $0.id == jobID }
+        let queued = fromQueue ? existing : nil
+        guard !fromQueue || queued?.state == "queued" else { throw CancellationError() }
+        guard fromQueue || existing == nil else { throw NativeFailure(message: "此超分任务已提交。") }
         try ImageUpscaler.validateModelURL(modelURL)
         _ = try ImageUpscaler.dimensions(source, scale: 2)
+        activeID = jobID
         busy = true; cancelRequested = false
-        if let queued { activeID = queued.id }
-        defer { busy = false; activeID = nil; upscaleTask = nil }
+        defer { activeID = nil; upscaleTask = nil; busy = false }
         if let engine { _ = try await engine.unload(); self.engine = nil; loadedPath = nil; loadedModelID = nil }
+        if cancelRequested { throw CancellationError() }
         let modelInfo = try await prepareUpscaleModel(modelURL, compute: compute, warmup: false)
         let scale = modelInfo.scale
         let size = try ImageUpscaler.dimensions(source, scale: scale)
@@ -812,8 +882,8 @@ final class NativeJobStore: ObservableObject {
             throw NativeFailure(message: "所选 Core ML 模型的实际倍率与任务不一致。")
         }
         let transaction = try ImageOutputTransaction(request: request)
-        let id = queued?.id ?? UUID(), start = ContinuousClock.now
-        activeID = id; actualRoute = compute == .gpu ? "Core ML · CPU/GPU · \(scale)× 超分" : "Core ML · CPU/ANE · \(scale)× 超分（ANE 驻留未知）"
+        let id = jobID, start = ContinuousClock.now
+        actualRoute = compute == .gpu ? "Core ML · CPU/GPU · \(scale)× 超分" : "Core ML · CPU/ANE · \(scale)× 超分（ANE 驻留未知）"
         let running = NativeJob(id: id, createdAt: queued?.createdAt ?? Date(), request: request, state: "preparing",
                                phase: "upscale", completed: 0, total: 1, elapsed: 0, modelPath: modelURL.path,
                                webOrigin: queued?.webOrigin, inputAssets: queued?.inputAssets)
@@ -969,7 +1039,8 @@ final class NativeJobStore: ObservableObject {
                 guard let source, let compute = UpscaleCompute(rawValue: job.request.execution) else {
                     throw NativeFailure(message: "超分任务缺少源图片或计算设置。")
                 }
-                let result = try await upscale(source: URL(fileURLWithPath: source), modelURL: modelURL, compute: compute, queuedJobID: job.id)
+                let result = try await upscale(source: URL(fileURLWithPath: source), modelURL: modelURL, compute: compute,
+                                               jobID: job.id, fromQueue: true)
                 generationWaiters.removeValue(forKey: job.id)?.resume(returning: result)
                 return
             }

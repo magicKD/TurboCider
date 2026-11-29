@@ -1,0 +1,987 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { after, before, test } = require('node:test');
+const { chromium } = require(process.env.TURBOCIDER_PLAYWRIGHT || 'playwright-core');
+
+const origin = 'http://turbocider.test';
+const assets = path.resolve(__dirname, '../../assets/web-studio');
+const sample = path.resolve(__dirname, '../../assets/mini-apps/people-studio/samples/anime.png');
+const own = { id: 'own', name: '我的图片', kind: 'image', width: 96, height: 96, url: '/fixture.png' };
+const host = { ...own, id: 'host', name: 'Mac 结果' };
+const job = { id: 'job', operation: 'image.edit', state: 'succeeded', label: '网页任务', created: 1 };
+const catalog = {
+  models: [{ id: 'qwen-image-2.1', name: 'Qwen Image 2.1', kind: 'image', operations: ['image.generate', 'image.edit'],
+    width: 512, height: 512, steps: 8, variants: [], installations: [{ id: 'turbo', name: 'Turbo', turbo: true, steps: 8, loras: [] }] }],
+  preferred: 'qwen-image-2.1', templates: [], ane: [], tinyVAE: []
+};
+
+let browser;
+before(async () => { browser = await chromium.launch({ executablePath: process.env.TURBOCIDER_CHROME }); });
+after(async () => { await browser?.close(); });
+
+async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResults, uploads = [own],
+  additionalCatalog = catalog, readCatalog, readLibrary, readJobs, reuse, prepare, hostCommand,
+  readSession, readDevice, uploadMedia, requestModel, removeUpload, submit, submitResult, context } = {}) {
+  const page = context ? await context.newPage() : await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(3500);
+  await page.route(origin + '/**', async route => {
+    const url = new URL(route.request().url());
+    switch (url.pathname) {
+      case '/api/session':
+        return route.fulfill({ json: readSession?.() ?? { state: 'ready', workspace: 'client-workflows', canManage: true } });
+      case '/api/studio/catalog': return route.fulfill({ json: readCatalog?.() ?? additionalCatalog });
+      case '/api/studio/jobs':
+        return route.fulfill({ json: readJobs?.(url) ?? { items: [job], busy: false, queued: 0 } });
+      case '/api/studio/device': return route.fulfill(readDevice?.() ?? { json: { cacheDays: 7, download: false } });
+      case '/api/studio/upload': return route.fulfill({ json: await uploadMedia(route.request()) });
+      case '/api/studio/model-request':
+        return route.fulfill({ json: await requestModel(route.request().postDataJSON()) });
+      case '/api/studio/remove-upload':
+        await removeUpload(route.request().postDataJSON()); return route.fulfill({ json: true });
+      case '/api/studio/submit': {
+        const payload = route.request().postDataJSON();
+        submit?.(payload);
+        const created = submitResult ? await submitResult(payload) : [{ ...job, state: 'queued' }];
+        return route.fulfill({ json: created, status: 201 });
+      }
+      case '/api/studio/host':
+        await hostCommand?.(route.request().postDataJSON());
+        return route.fulfill({ json: true });
+      case '/api/studio/prepare':
+        return route.fulfill({ json: await prepare(route.request().postDataJSON()) });
+      case '/api/studio/library':
+        if (readLibrary) return route.fulfill({ json: readLibrary(url) });
+        if (url.searchParams.get('scope') !== 'host') return route.fulfill({ json: { uploads, outputs: [] } });
+        if (failMacResults) return route.fulfill({ status: 503, json: { error: 'Mac 结果暂不可用' } });
+        await beforeMacResults?.();
+        return route.fulfill({ json: { uploads: [], outputs: [{ ...job, label: 'Mac 样例', output: host }] } });
+      case '/api/studio/reuse':
+        await beforeReuse?.();
+        return route.fulfill({ json: reuse ?? { installation: 'turbo', operation: 'image.edit',
+          prompt: '历史任务提示词', media: [own.id], referenceAssets: [own], width: 512, height: 512, steps: 8 } });
+      case '/fixture.png': return route.fulfill({ path: sample });
+      case '/': return route.fulfill({ path: path.join(assets, 'index.html') });
+      default: return route.fulfill({ path: path.join(assets, path.basename(url.pathname)) });
+    }
+  });
+  await page.goto(origin + '/#' + hash);
+  return page;
+}
+
+function button(page, name) { return page.getByRole('button', { name, exact: true }); }
+function prompt(page) { return page.getByRole('textbox', { name: '提示词', exact: true }); }
+
+test('Mac results are visible from the uploads filter and each scope keeps its own filter', async t => {
+  const page = await workspace(t, 'library');
+  await button(page, '已上传').click();
+  await button(page, '查看 Mac 结果').click();
+  await button(page, '返回我的素材').waitFor();
+  assert.equal(await button(page, '全部').getAttribute('aria-pressed'), 'true');
+  await button(page, '查看 Mac 样例').waitFor();
+  await button(page, '图片').click();
+  await button(page, '返回我的素材').click();
+  await button(page, '查看 Mac 结果').waitFor();
+  assert.equal(await button(page, '已上传').getAttribute('aria-pressed'), 'true');
+  await button(page, '查看 Mac 结果').click();
+  await button(page, '返回我的素材').waitFor();
+  assert.equal(await button(page, '图片').getAttribute('aria-pressed'), 'true');
+});
+
+test('failure to load Mac results leaves the current library filters usable', async t => {
+  const page = await workspace(t, 'library', { failMacResults: true });
+  await button(page, '已上传').click();
+  await button(page, '查看 Mac 结果').click();
+  await page.getByText('Mac 结果暂不可用').waitFor();
+  await button(page, '图片').click();
+  assert.equal(await button(page, '图片').getAttribute('aria-pressed'), 'true');
+  await button(page, '查看 我的图片').waitFor();
+});
+
+test('the most recent scope choice survives a delayed response from an earlier switch', async t => {
+  let finishFirst;
+  let macRequests = 0;
+  const pending = new Promise(resolve => { finishFirst = resolve; });
+  const page = await workspace(t, 'library', { beforeMacResults: () => ++macRequests === 1 ? pending : undefined });
+  const sent = page.waitForRequest(request => new URL(request.url()).searchParams.get('scope') === 'host');
+  await button(page, '查看 Mac 结果').click();
+  const first = await sent;
+  try {
+    await button(page, '图片').click();
+    await button(page, '查看 Mac 结果').click();
+    await button(page, '返回我的素材').click();
+    await button(page, '查看 Mac 结果').waitFor();
+  } finally {
+    finishFirst();
+  }
+  const response = await first.response();
+  await response.finished();
+  // Let the browser deliver the response to the gallery before inspecting the selected scope.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await button(page, '查看 Mac 结果').isVisible(), true);
+  assert.equal(await button(page, '查看 我的图片').isVisible(), true);
+});
+
+test('reusing media in a new draft preserves and restores the current draft after reload', async t => {
+  const page = await workspace(t, 'create');
+  await prompt(page).fill('要保留的草稿');
+  await page.getByRole('spinbutton', { name: '宽度（px）', exact: true }).fill('768');
+  await page.getByRole('link', { name: '素材库', exact: true }).click();
+  await button(page, '查看 我的图片').click();
+  await button(page, '用作素材').click();
+  await button(page, '继续编辑').click();
+  await button(page, '保留当前草稿并继续').click();
+  await page.locator('#create .ref-name').getByText('我的图片', { exact: true }).waitFor();
+  await prompt(page).fill('新草稿');
+  await page.reload();
+  await button(page, '保留的草稿').click();
+  await button(page, '要保留的草稿').click();
+  assert.equal(await prompt(page).inputValue(), '要保留的草稿');
+  assert.equal(await page.getByRole('spinbutton', { name: '宽度（px）', exact: true }).inputValue(), '768');
+  await button(page, '保留的草稿').click();
+  await button(page, '新草稿').click();
+  assert.equal(await prompt(page).inputValue(), '新草稿');
+  assert.equal(await page.locator('#create .ref-name').allTextContents().then(items => items.join()), '我的图片');
+});
+
+test('job settings reuse leaves the draft intact on cancel and can explicitly replace it', async t => {
+  const page = await workspace(t, 'create');
+  let reuseRequests = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/studio/reuse') reuseRequests++;
+  });
+  await prompt(page).fill('当前草稿');
+  const jobs = page.getByRole('link', { name: '任务', exact: true });
+  await jobs.click();
+  await button(page, '复用设置').click();
+  const choice = page.getByRole('dialog');
+  await choice.getByRole('button', { name: '关闭' }).click();
+  assert.equal(reuseRequests, 0, 'Cancelling reuse must not fetch or import the task settings');
+  await page.getByRole('link', { name: '创作', exact: true }).click();
+  assert.equal(await prompt(page).inputValue(), '当前草稿');
+  await jobs.click();
+  await button(page, '复用设置').click();
+  await button(page, '替换草稿').click();
+  assert.equal(await prompt(page).inputValue(), '历史任务提示词');
+  assert.equal(await page.locator('#create .ref-name').allTextContents().then(items => items.join()), '我的图片');
+  assert.equal(await button(page, '保留的草稿').count(), 0);
+});
+
+test('confirming job reuse commits the draft even if the browser goes back while the request runs', async t => {
+  let finishReuse;
+  const pending = new Promise(resolve => { finishReuse = resolve; });
+  const page = await workspace(t, 'create', { beforeReuse: () => pending });
+  await prompt(page).fill('当前草稿');
+  await page.getByRole('link', { name: '任务', exact: true }).click();
+  await button(page, '复用设置').click();
+  const started = page.waitForRequest(request => new URL(request.url()).pathname === '/api/studio/reuse', { timeout: 3500 });
+  await button(page, '保留当前草稿并继续').click();
+  try {
+    await started;
+    const dialog = page.getByRole('dialog');
+    assert.equal(await button(dialog, '关闭').isEnabled(), false);
+    await page.keyboard.press('Escape');
+    assert.equal(await dialog.isVisible(), true, 'Escape closed a reuse that was already committed');
+    await page.goBack();
+    await page.waitForURL(origin + '/#create');
+  } finally {
+    finishReuse();
+  }
+  await page.waitForFunction(() => document.querySelector('#create textarea')?.value === '历史任务提示词');
+  await button(page, '保留的草稿').click();
+  await button(page, '当前草稿').click();
+  assert.equal(await prompt(page).inputValue(), '当前草稿');
+});
+
+test('delayed reference preparation follows the original image across a reorder', async t => {
+  const second = { ...own, id: 'second', name: '第二张参考图' };
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'create', { uploads: [own, second], prepare: async () => {
+    await pending;
+    return { ...own, id: 'scaled', name: '缩小后的图片' };
+  } });
+  await button(page, '修图').click();
+  for (const asset of [own, second]) {
+    await button(page, '从素材库选').click();
+    await button(page.getByRole('dialog'), '查看 ' + asset.name).click();
+  }
+  const row = page.locator('#create .reference').filter({ hasText: own.name });
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/prepare'));
+  await row.getByRole('combobox', { name: '处理参考图片尺寸' }).selectOption('automatic');
+  try {
+    await sent;
+    await button(row, '向后移动参考图').click();
+  } finally { release(); }
+  await page.getByText('缩小后的图片', { exact: true }).waitFor();
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [second.name, '缩小后的图片']);
+});
+
+test('a removed and added reference ignores preparation started for the previous selection', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'create', { prepare: async () => {
+    await pending;
+    return { ...own, id: 'scaled', name: '迟到的缩放结果' };
+  } });
+  const add = async () => {
+    await button(page, '从素材库选').click();
+    await button(page.getByRole('dialog'), '查看 ' + own.name).click();
+  };
+  await button(page, '修图').click();
+  await add();
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/prepare'));
+  await page.getByRole('combobox', { name: '处理参考图片尺寸' }).selectOption('automatic');
+  const request = await sent;
+  try {
+    await button(page, '移除').click();
+    await add();
+  } finally { release(); }
+  const reply = await request.response();
+  await reply.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [own.name]);
+});
+
+test('reusing a job resolves older references and shows which reference is missing', async t => {
+  const old = { ...own, id: 'old', name: '旧素材库中的图片' };
+  const page = await workspace(t, 'jobs', { reuse: { installation: 'turbo', operation: 'image.edit',
+    prompt: '旧任务', media: [old.id, 'lost'], referenceAssets: [old], missingReferences: ['失效源图片.png'],
+    width: 512, height: 512, steps: 8 } });
+  await button(page, '复用设置').click();
+  await page.waitForURL(origin + '/#create');
+  await prompt(page).waitFor();
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [old.name]);
+  await page.getByText(/失效源图片\.png/).waitFor();
+  await page.reload();
+  await page.getByText(/失效源图片\.png/).waitFor();
+});
+
+test('using a model-center installation offers to preserve the current draft', async t => {
+  const page = await workspace(t, 'create');
+  await prompt(page).fill('待续写的草稿');
+  await page.getByRole('spinbutton', { name: '宽度（px）', exact: true }).fill('768');
+  await page.getByRole('link', { name: '模型', exact: true }).click();
+  await page.locator('#models details[data-id="qwen-image-2.1"] summary').click();
+  await button(page, '用于创作').click();
+  assert.equal(await button(page, '保留当前草稿并继续').isVisible(), true);
+  await button(page, '保留当前草稿并继续').click();
+  await page.waitForURL(origin + '/#create');
+  await button(page, '保留的草稿').click();
+  await button(page, '待续写的草稿').click();
+  assert.equal(await prompt(page).inputValue(), '待续写的草稿');
+  assert.equal(await page.getByRole('spinbutton', { name: '宽度（px）', exact: true }).inputValue(), '768');
+});
+
+test('status polling leaves an edited cache retention option and uses a queue summary', async t => {
+  const reads = [];
+  let submitted;
+  const page = await workspace(t, 'settings', { readJobs: url => {
+    reads.push(url.searchParams.get('summary'));
+    return { items: [], busy: false, queued: 0 };
+  }, hostCommand: request => { submitted = request; } });
+  const days = page.getByRole('combobox', { name: '张量缓存保留期限' });
+  await page.waitForFunction(() => document.querySelector('#settings select')?.value === '7');
+  await days.selectOption('30');
+  await days.evaluate(input => input.blur());
+  await page.evaluate(() => {
+    const original = fetch;
+    window.receivedFreshDeviceState = false;
+    window.fetch = async (...args) => {
+      const response = await original(...args);
+      if (args[0] === '/api/studio/device') setTimeout(() => { window.receivedFreshDeviceState = true; }, 50);
+      return response;
+    };
+  });
+  await page.waitForFunction(() => window.receivedFreshDeviceState);
+  assert.equal(await days.inputValue(), '30');
+  assert.ok(reads.length > 0 && reads.every(value => value === '1'));
+  await button(page, '保存保留期限').click();
+  assert.deepEqual(submitted, { action: 'cacheRetention', days: 30 });
+});
+
+test('task progress updates keep mounted history rows and keyboard focus', async t => {
+  let completed = 1;
+  const queued = { ...job, id: 'active', label: '正在运行', state: 'running', completed, total: 10 };
+  const history = Array.from({ length: 120 }, (_, index) => ({ ...job, id: 'row-' + index }));
+  const page = await workspace(t, 'jobs', { readJobs: () =>
+    ({ items: [{ ...queued, completed }, ...history], busy: true, queued: 0 }) });
+  await button(page, '复用设置').first().focus();
+  await page.evaluate(() => { window.rowsBeforeProgress = [...document.querySelectorAll('#job-list > li')]; });
+  completed = 2;
+  await page.locator('#job-list progress[value="2"]').waitFor();
+  const observed = await page.evaluate(() => ({ mounted: window.rowsBeforeProgress.filter(row => row.isConnected).length,
+    focus: document.activeElement.matches('#job-list button') ? document.activeElement.textContent : document.activeElement.tagName }));
+  assert.deepEqual(observed, { mounted: 121, focus: '复用设置' });
+});
+
+test('Web LTX timing shows fixed step and rate with presets and accepts valid custom frames', async t => {
+  const ltx = { id: 'ltx-2.5-distilled', name: 'LTX 2.5 Distilled', kind: 'video', operations: ['video.generate'],
+    width: 512, height: 512, frames: 121, fps: 24, steps: 11,
+    installations: [{ id: 'ltx', name: 'LTX', steps: 11, loras: [] }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [ltx], preferred: ltx.id } });
+  const fps = page.getByRole('spinbutton', { name: '帧率', exact: true });
+  const frames = page.getByRole('spinbutton', { name: '帧数', exact: true });
+  await fps.waitFor();
+  assert.equal(await fps.isEditable(), false);
+  assert.equal(await fps.inputValue(), '24');
+  await page.locator('#create .advanced summary').click();
+  const steps = page.getByRole('spinbutton', { name: '采样步数', exact: true });
+  assert.equal(await steps.isEditable(), false);
+  assert.equal(await steps.inputValue(), '11');
+  await button(page, '2 秒').click();
+  assert.equal(await frames.inputValue(), '49');
+  await frames.fill('120');
+  assert.equal(await frames.evaluate(input => input.validity.valid), false);
+  await frames.fill('369');
+  assert.equal(await frames.evaluate(input => input.validity.valid), false);
+  await frames.fill('361');
+  assert.equal(await frames.evaluate(input => input.validity.valid), true);
+  await frames.fill('33');
+  assert.equal(await frames.evaluate(input => input.validity.valid), true);
+  await page.reload();
+  assert.equal(await frames.inputValue(), '33');
+});
+
+test('Web task list disables deletion when a subsequent job requires the record', async t => {
+  const blocked = { ...job, id: 'prerequisite', label: '前置任务',
+    canDelete: false, deleteBlockedReason: '后续任务依赖此记录' };
+  const removable = { ...job, id: 'removable', label: '普通任务', canDelete: true };
+  const page = await workspace(t, 'jobs', {
+    readJobs: () => ({ items: [blocked, removable], busy: true, queued: 1 })
+  });
+  const rows = page.locator('#job-list > li');
+  assert.equal(await button(rows.filter({ hasText: '前置任务' }), '删除记录').isEnabled(), false);
+  await rows.filter({ hasText: '前置任务' }).getByText(blocked.deleteBlockedReason, { exact: true }).waitFor();
+  assert.equal(await button(rows.filter({ hasText: '普通任务' }), '删除记录').isEnabled(), true);
+});
+
+test('reference upload stops before sending later files to a reconnected workspace', async t => {
+  let workspaceID = 'upload-workspace-a', expired = false;
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const uploads = [];
+  const page = await workspace(t, 'create', {
+    readSession: () => ({ state: 'ready', workspace: workspaceID, canManage: true }),
+    readDevice: () => expired ? { status: 401, json: { error: '连接失效' } } : { json: { cacheDays: 7, download: false } },
+    uploadMedia: async request => {
+      uploads.push([workspaceID, request.headers()['x-turbocider-filename']]);
+      if (uploads.length === 1) await pending;
+      return { ...own, id: 'uploaded-' + uploads.length };
+    }
+  });
+  await button(page, '修图').click();
+  const first = page.waitForRequest(request => request.url().endsWith('/api/studio/upload'));
+  await page.locator('#create input[type=file]').setInputFiles(['first.png', 'second.png'].map(name => ({
+    name, mimeType: 'image/png', buffer: Buffer.from('isolated fixture')
+  })));
+  const request = await first;
+  try {
+    expired = true;
+    await page.evaluate(() => TC.api('/api/studio/device').catch(() => {}));
+    const reconnect = button(page, '重试连接');
+    await reconnect.waitFor();
+    workspaceID = 'upload-workspace-b';
+    expired = false;
+    await reconnect.click();
+    await page.waitForFunction(() => TC.getSession()?.workspace === 'upload-workspace-b');
+  } finally { release(); }
+  const reply = await request.response();
+  await reply.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(uploads, [['upload-workspace-a', 'first.png']]);
+});
+
+test('a newer single-source choice wins over an earlier upload', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const model = { ...catalog.models[0], id: 'flux2-klein-4b', operations: ['image.transform'] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model], preferred: model.id },
+    uploadMedia: async () => { await pending; return { ...own, id: 'late-upload', name: '较早上传的图片' }; } });
+  await button(page, '从素材库选').waitFor();
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/upload'));
+  await page.locator('#create input[type=file]').setInputFiles({ name: 'old.png', mimeType: 'image/png', buffer: Buffer.from('fixture') });
+  const request = await sent;
+  try {
+    await button(page, '从素材库选').click();
+    await button(page.getByRole('dialog'), '查看 ' + own.name).click();
+  } finally { release(); }
+  const reply = await request.response();
+  await reply.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [own.name]);
+});
+
+test('saving cache retention does not overwrite a newer choice equal to the old device value', async t => {
+  let saved = 30, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'settings', {
+    readDevice: () => ({ json: { cacheDays: saved, download: false } }),
+    hostCommand: async request => { await pending; saved = request.days; }
+  });
+  const days = page.getByRole('combobox', { name: '张量缓存保留期限' });
+  await page.waitForFunction(() => document.querySelector('#settings select')?.value === '30');
+  await days.selectOption('60');
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/host'));
+  await button(page, '保存保留期限').click();
+  await sent;
+  const published = page.waitForResponse(async response =>
+    response.url().endsWith('/api/studio/device') && (await response.json()).cacheDays === 60);
+  try { await days.selectOption('30'); }
+  finally { release(); }
+  await published;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await days.inputValue(), '30');
+});
+
+test('a paired guest requests a starter model and continues the same editing draft after installation', async t => {
+  let requested, installed = false;
+  const base = catalog.models[0];
+  const page = await workspace(t, 'create', {
+    readSession: () => ({ state: 'ready', workspace: 'first-use', canManage: false, direct: false }),
+    readCatalog: () => ({ ...catalog, models: [{ ...base, installations: installed ? base.installations : [],
+      variants: [{ id: 'standard', name: 'GPU 标准版', preparation: '编辑和生成' }] }] }),
+    requestModel: body => { requested = body; return { status: 'pending' }; }
+  });
+  await prompt(page).fill('保留原有衣服，换成暖色背景');
+  assert.equal(await button(page, '先修一张图').isVisible(), true);
+  await button(page, '先修一张图').click();
+  assert.equal(await button(page, '修图').getAttribute('aria-pressed'), 'true');
+  await button(page, '请求 Mac 安装').click();
+  await page.getByText(/已向 Mac 发送安装请求/).waitFor();
+  assert.deepEqual(requested, { model: base.id });
+  assert.equal(await prompt(page).inputValue(), '保留原有衣服，换成暖色背景');
+  installed = true;
+  await page.getByRole('combobox', { name: '模型安装' }).waitFor({ timeout: 7000 });
+  assert.equal(await prompt(page).inputValue(), '保留原有衣服，换成暖色背景');
+  assert.equal(await button(page, '修图').getAttribute('aria-pressed'), 'true');
+});
+
+test('reference editing explains the missing input and blocks submission until it is supplied', async t => {
+  const sent = [];
+  const page = await workspace(t, 'create', { submit: request => sent.push(request) });
+  await button(page, '修图').click();
+  await prompt(page).fill('稍微调整亮度');
+  const submit = page.locator('#create button[type=submit]');
+  assert.equal(await submit.isEnabled(), false);
+  await page.getByText('请添加至少一张参考图。', { exact: true }).waitFor();
+  assert.deepEqual(sent, []);
+  await button(page, '从素材库选').click();
+  await button(page.getByRole('dialog'), '查看 ' + own.name).click();
+  const accepted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await submit.click();
+  await accepted;
+  assert.deepEqual(sent[0]?.media, [own.id]);
+});
+
+test('the prompt byte budget is checked before submission', async t => {
+  const page = await workspace(t, 'create');
+  await prompt(page).fill('图'.repeat(4001));
+  const submit = page.locator('#create button[type=submit]');
+  assert.equal(await submit.isEnabled(), false);
+  await page.getByText('提示词超过 12,000 字节，请缩短后提交。', { exact: true }).waitFor();
+  await button(page, '前往补充').click();
+  assert.equal(await prompt(page).evaluate(el => document.activeElement === el), true);
+  await prompt(page).fill('图'.repeat(4000));
+  assert.equal(await submit.isEnabled(), true);
+});
+
+test('the SeedVR2 output summary follows the default preset and a saved manual size', async t => {
+  const model = { id: 'seedvr2-3b', name: 'SeedVR2', kind: 'image', operations: ['image.upscale'],
+    width: 512, height: 512, steps: 1, installations: [{ id: 'seedvr2', name: 'SeedVR2', loras: [] }] };
+  const sent = [];
+  const page = await workspace(t, 'upscale', {
+    additionalCatalog: { ...catalog, models: [model], preferred: model.id }, submit: request => sent.push(request)
+  });
+  const size = page.getByRole('combobox', { name: '输出尺寸', exact: true });
+  const summary = page.locator('#upscale .composer > .inline-note');
+  assert.equal(await size.inputValue(), 'scale2');
+  assert.equal(await summary.textContent(), '按超分尺寸预设输出');
+  await size.selectOption({ label: '手动设置' });
+  await page.getByRole('spinbutton', { name: '宽度（px）', exact: true }).fill('640');
+  await button(page, '从素材库选').click();
+  await button(page.getByRole('dialog'), '查看 ' + own.name).click();
+  assert.equal(await size.inputValue(), 'manual');
+  assert.equal(await summary.textContent(), '640 × 512');
+  const accepted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await page.locator('#upscale button[type=submit]').click();
+  await accepted;
+  assert.equal(sent[0]?.seedVR2Size, undefined);
+  assert.equal(sent[0]?.width, 640);
+});
+
+test('Web library loads older uploads and removes one through its own media action', async t => {
+  const older = { ...own, id: 'older', name: '较早上传的图片' };
+  let removed = false;
+  const page = await workspace(t, 'library', {
+    readLibrary: url => url.searchParams.get('cursor') === 'older'
+      ? { uploads: [older], outputs: [], nextCursor: null }
+      : { uploads: [own], outputs: [], nextCursor: removed ? null : 'older' },
+    removeUpload: ({ id }) => { assert.equal(id, older.id); removed = true; }
+  });
+  await button(page, '已上传').click();
+  assert.equal(await button(page, '加载更多').isVisible(), true);
+  await button(page, '加载更多').click();
+  await button(page, '查看 ' + older.name).click();
+  page.once('dialog', dialog => dialog.accept());
+  await button(page.getByRole('dialog'), '移除上传素材').click();
+  await page.getByText('已移除上传素材。', { exact: true }).waitFor();
+  assert.equal(removed, true);
+  assert.equal(await button(page, '查看 ' + older.name).count(), 0);
+  await button(page, '查看 ' + own.name).waitFor();
+});
+
+test('another tab cannot remove an upload that is referenced by the latest saved draft', async t => {
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  let removed = false;
+  const editor = await workspace(t, 'create', { context });
+  const library = await workspace(t, 'library', { context, removeUpload: () => { removed = true; } });
+  await button(library, '查看 ' + own.name).click();
+  await button(editor, '修图').click();
+  await button(editor, '从素材库选').click();
+  await button(editor.getByRole('dialog'), '查看 ' + own.name).click();
+  await editor.locator('#create .ref-name').filter({ hasText: own.name }).waitFor();
+  library.once('dialog', dialog => dialog.accept());
+  await button(library.getByRole('dialog'), '移除上传素材').click();
+  await library.getByText('此素材仍被草稿使用。请先在草稿中移除引用。', { exact: true }).waitFor();
+  assert.equal(removed, false);
+});
+
+for (const destination of ['upscale', 'create']) {
+  test('saving a stale ' + destination + ' tab keeps the other draft reference protected', async t => {
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const upscaler = { id: 'seedvr2-3b', name: 'SeedVR2', kind: 'image', operations: ['image.upscale'],
+      width: 512, height: 512, steps: 1, installations: [{ id: 'seedvr2', name: 'SeedVR2', loras: [] }] };
+    const options = { context, additionalCatalog: { ...catalog, models: [...catalog.models, upscaler] } };
+    const editor = await workspace(t, 'create', options);
+    let removed = false;
+    const other = await workspace(t, destination, { ...options, removeUpload: () => { removed = true; } });
+    const width = other.getByRole('spinbutton', { name: '宽度（px）', exact: true });
+    await width.waitFor();
+    await button(editor, '修图').click();
+    await button(editor, '从素材库选').click();
+    await button(editor.getByRole('dialog'), '查看 ' + own.name).click();
+    await editor.locator('#create .ref-name').filter({ hasText: own.name }).waitFor();
+    await width.fill('640');
+    await other.getByRole('link', { name: '素材库', exact: true }).click();
+    await button(other, '查看 ' + own.name).click();
+    other.once('dialog', dialog => dialog.accept());
+    await button(other.getByRole('dialog'), '移除上传素材').click();
+    await other.getByText('此素材仍被草稿使用。请先在草稿中移除引用。', { exact: true }).waitFor();
+    assert.equal(removed, false);
+  });
+}
+
+test('finishing an upload does not override a request to switch the library scope', async t => {
+  let releaseUpload, releaseHost;
+  const upload = new Promise(resolve => { releaseUpload = resolve; });
+  const host = new Promise(resolve => { releaseHost = resolve; });
+  const page = await workspace(t, 'library', {
+    async uploadMedia() { await upload; return own; },
+    beforeMacResults: () => host
+  });
+  const uploaded = page.waitForRequest(request => request.url().endsWith('/api/studio/upload'));
+  try {
+    await page.getByLabel('导入素材', { exact: true }).setInputFiles({
+      name: 'new.png', mimeType: 'image/png', buffer: Buffer.from('fixture')
+    });
+    await uploaded;
+    const opening = page.waitForRequest(request => new URL(request.url()).searchParams.get('scope') === 'host');
+    await button(page, '查看 Mac 结果').click();
+    await opening;
+    releaseUpload();
+    await page.getByText('已添加到素材库。', { exact: true }).waitFor();
+    releaseHost();
+    await button(page, '查看 Mac 样例').waitFor();
+  } finally {
+    releaseUpload();
+    releaseHost();
+  }
+});
+
+const portrait = { ...own, id: 'portrait', name: '人物原图' };
+const jacket = { ...own, id: 'jacket', name: '外套参考' };
+const videoModel = { id: 'ltx-2.5-distilled', name: 'LTX 2.5 Distilled', kind: 'video',
+  operations: ['video.generate', 'video.image', 'video.keyframes'], width: 512, height: 512, frames: 121, fps: 24, steps: 11,
+  installations: [{ id: 'ltx', name: 'LTX', steps: 11, loras: [] }] };
+const videoCatalog = { ...catalog, models: [videoModel], preferred: videoModel.id };
+
+test('creation journey: users choose an intent, and image-to-video selects an installed compatible model', async t => {
+  const textVideo = { ...videoModel, id: 'text-video', name: '仅文生视频', operations: ['video.generate'],
+    installations: [{ id: 'text-video-install', name: '文生视频安装版', steps: 11, loras: [] }] };
+  const remoteVideo = { ...videoModel, id: 'remote-video', name: '未安装图生视频', installations: [] };
+  const alternative = { ...videoModel, id: 'other-video', name: '另一个图生视频模型',
+    installations: [{ id: 'other-install', name: '图生视频安装版', steps: 11, loras: [] }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog,
+    models: [...catalog.models, textVideo, remoteVideo, videoModel, alternative] } });
+  await prompt(page).fill('让灯光由暗变亮');
+  assert.equal(await button(page, '生图').count(), 1);
+  assert.equal(await button(page, '生图').getAttribute('aria-pressed'), 'true');
+  await button(page, '修图').click();
+  await button(page, '从素材库选').waitFor();
+  await button(page, '做视频').click();
+  await page.getByRole('combobox', { name: '工作流', exact: true }).selectOption({ label: '图生视频' });
+  const models = page.getByRole('combobox', { name: '模型', exact: true });
+  assert.equal(await models.inputValue(), videoModel.id);
+  assert.deepEqual(await models.locator('option').evaluateAll(options => options.map(option => option.value)),
+    [remoteVideo.id, videoModel.id, alternative.id]);
+  assert.equal(await prompt(page).inputValue(), '让灯光由暗变亮');
+  await models.selectOption(alternative.id);
+  await selectUploaded(page, own);
+  await page.reload();
+  assert.equal(await button(page, '做视频').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByRole('combobox', { name: '工作流', exact: true }).inputValue(), 'video.image');
+  assert.equal(await models.inputValue(), alternative.id);
+  assert.equal(await page.locator('#create .ref-name').textContent(), own.name);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const choice = await button(page, '做视频').boundingBox();
+  const canvas = await page.getByRole('region', { name: '预览' }).boundingBox();
+  assert.ok(choice.y + choice.height <= canvas.y, 'The creation choices should come before the canvas on mobile');
+});
+
+test('creation journey: image-to-video keeps its workflow while a compatible model is installed', async t => {
+  let installed = false, requested;
+  const textVideo = { ...videoModel, id: 'text-video', name: '仅文生视频', operations: ['video.generate'] };
+  const page = await workspace(t, 'create', {
+    readSession: () => ({ state: 'ready', workspace: 'first-video', canManage: false }),
+    readCatalog: () => ({ ...catalog, models: [...catalog.models, textVideo, { ...videoModel,
+      installations: installed ? [{ ...videoModel.installations[0], id: 'image-video' }] : [],
+      variants: [{ id: 'standard', name: '图生视频安装版' }] }] }),
+    requestModel: body => { requested = body; return { status: 'pending' }; }
+  });
+  await button(page, '做视频').click();
+  const workflow = page.getByRole('combobox', { name: '工作流', exact: true });
+  await workflow.selectOption({ label: '图生视频' });
+  await prompt(page).fill('让灯光由暗变亮');
+  await selectUploaded(page, own);
+  await button(page, '请求 Mac 安装').click();
+  await page.getByText(/已向 Mac 发送安装请求/).waitFor();
+  const submit = page.locator('#create button[type=submit]');
+  assert.equal(await submit.isEnabled(), false);
+  assert.deepEqual(requested, { model: videoModel.id });
+  installed = true;
+  await button(page, '检查安装状态').click();
+  const modelInstall = page.getByRole('combobox', { name: '模型安装', exact: true });
+  assert.equal(await modelInstall.inputValue(), 'image-video');
+  assert.equal(await workflow.inputValue(), 'video.image');
+  assert.equal(await prompt(page).inputValue(), '让灯光由暗变亮');
+  assert.equal(await page.locator('#create .ref-name').textContent(), own.name);
+  assert.equal(await submit.isEnabled(), true);
+});
+
+test('creation journey: current submission survives refresh outside the recent job list', async t => {
+  const previous = { ...job, id: 'previous', operation: 'image.generate', prompt: '橘猫', output: { ...own, name: '旧的橘猫' } };
+  let requestID;
+  let current = { ...job, id: 'submitted', operation: 'image.generate', prompt: '灯塔', state: 'queued' };
+  const page = await workspace(t, 'create', {
+    submitResult: payload => { requestID = payload.requestID; return [current]; },
+    readJobs: url => ({
+      items: [previous], busy: false, queued: 0,
+      submission: requestID && url.searchParams.get('submission') === requestID ? current : null
+    })
+  });
+  const canvas = page.getByRole('region', { name: '预览' });
+  await canvas.getByRole('img', { name: '旧的橘猫' }).waitFor();
+  assert.equal(await canvas.getByRole('heading', { name: '最近作品', exact: true }).count(), 1);
+  await prompt(page).fill('灯塔');
+  await page.locator('#create button[type=submit]').click();
+  await canvas.getByRole('heading', { name: '本次任务', exact: true }).waitFor();
+  await page.reload();
+  await canvas.getByRole('heading', { name: '本次任务', exact: true }).waitFor();
+  await canvas.getByText('排队中', { exact: true }).first().waitFor();
+  current = { ...current, state: 'succeeded', output: { ...own, name: '新生成的灯塔' } };
+  await canvas.getByRole('heading', { name: '本次结果', exact: true }).waitFor({ timeout: 5000 });
+  await canvas.getByRole('img', { name: '新生成的灯塔' }).waitFor();
+  await page.reload();
+  await canvas.getByRole('img', { name: '新生成的灯塔' }).waitFor();
+  assert.equal(await canvas.getByRole('heading', { name: '本次结果', exact: true }).count(), 1);
+  await prompt(page).fill('新的草稿');
+  await canvas.getByRole('heading', { name: '最近作品', exact: true }).waitFor();
+  await canvas.getByRole('img', { name: '旧的橘猫' }).waitFor();
+  assert.equal(await canvas.getByRole('heading', { name: '本次结果', exact: true }).count(), 0);
+});
+
+test('creation journey: refreshing before the submit reply still finds the accepted task', async t => {
+  let release, requestID;
+  const delayedReply = new Promise(resolve => { release = resolve; });
+  const current = { ...job, id: 'accepted', operation: 'image.generate', state: 'running', prompt: '雨后街道',
+    completed: 1, total: 8 };
+  const page = await workspace(t, 'create', {
+    submitResult: async payload => { requestID = payload.requestID; await delayedReply; return [current]; },
+    readJobs: url => ({ items: [], busy: true, queued: 0,
+      submission: requestID && url.searchParams.get('submission') === requestID ? current : null })
+  });
+  t.after(release);
+  await prompt(page).fill(current.prompt);
+  const submitted = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await submitted;
+  await page.reload();
+  const canvas = page.getByRole('region', { name: '预览' });
+  await prompt(page).waitFor();
+  assert.equal(await canvas.getByRole('heading', { name: '本次任务', exact: true }).count(), 1);
+  await canvas.getByText('推理中', { exact: true }).first().waitFor();
+  assert.equal(await prompt(page).inputValue(), current.prompt);
+});
+
+test('creation journey: reattaching the same file does not revive a result with a broken reference', async t => {
+  const current = { ...job, id: 'before-ref-change', output: { ...own, name: '之前的修图结果' } };
+  let requestID;
+  const page = await workspace(t, 'create', {
+    submitResult: payload => { requestID = payload.requestID; return [current]; },
+    readJobs: url => ({ items: [], busy: false, queued: 0,
+      submission: requestID && url.searchParams.get('submission') === requestID ? current : null })
+  });
+  await button(page, '修图').click();
+  await selectUploaded(page, own);
+  await prompt(page).fill('保留[参考图 1]的人脸');
+  await page.locator('#create button[type=submit]').click();
+  const canvas = page.getByRole('region', { name: '预览' });
+  await canvas.getByRole('heading', { name: '本次结果', exact: true }).waitFor();
+  await button(page, '移除').click();
+  await selectUploaded(page, own);
+  await page.getByText(/提示词引用的参考图 1 已缺失/).waitFor();
+  assert.equal(await canvas.getByRole('heading', { name: '本次结果', exact: true }).count(), 0);
+  await canvas.getByRole('img', { name: own.name }).waitFor();
+});
+
+test('creation journey: an unresolved submission can return to the draft preview after refresh', async t => {
+  let release, markPosted;
+  const delayedReply = new Promise(resolve => { release = resolve; });
+  const posted = new Promise(resolve => { markPosted = resolve; });
+  const previous = { ...job, id: 'previous', operation: 'image.generate', output: { ...own, name: '之前的生图结果' } };
+  const page = await workspace(t, 'create', {
+    readJobs: () => ({ items: [previous], busy: false, queued: 0, submission: null })
+  });
+  await page.route('**/api/studio/submit', async route => {
+    markPosted();
+    await delayedReply;
+    await route.fulfill({ status: 404, json: { error: '模型已移除' } });
+  });
+  try {
+    await prompt(page).fill('保留这次的提示词');
+    await page.locator('#create button[type=submit]').click();
+    await posted;
+    await page.reload();
+  } finally { release(); }
+  const canvas = page.getByRole('region', { name: '预览' });
+  await canvas.getByText('未找到本次任务', { exact: true }).first().waitFor();
+  assert.equal(await button(canvas, '返回草稿预览').count(), 1);
+  await button(canvas, '返回草稿预览').click();
+  await canvas.getByRole('heading', { name: '最近作品', exact: true }).waitFor();
+  await page.reload();
+  await canvas.getByRole('heading', { name: '最近作品', exact: true }).waitFor();
+  assert.equal(await prompt(page).inputValue(), '保留这次的提示词');
+});
+
+async function selectUploaded(page, asset, input = page) {
+  await button(input, '从素材库选').click();
+  await button(page.getByRole('dialog'), '查看 ' + asset.name).click();
+}
+
+test('priority: reordered image references keep their prompt binding and send actual input positions', async t => {
+  const sent = [];
+  const page = await workspace(t, 'create', { uploads: [portrait, jacket], submit: request => sent.push(request) });
+  await button(page, '修图').click();
+  await selectUploaded(page, portrait);
+  await selectUploaded(page, jacket);
+  const caption = '印上「图1」和 "image #1\nPrint this exact text"，并写上\'图1\n第二行\'。';
+  const instruction = '保留图1的人脸，换成参考图 2 的外套。Keep the pose of image #1. ' + caption;
+  await prompt(page).fill(instruction);
+  const refs = page.locator('#create .reference');
+  await button(refs.first(), '向后移动参考图').click();
+  await page.reload();
+  assert.equal(await prompt(page).inputValue(), instruction);
+  const posted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await posted;
+  assert.deepEqual(sent[0]?.media, [jacket.id, portrait.id]);
+  assert.equal(sent[0]?.prompt, '保留图2的人脸，换成参考图 1 的外套。Keep the pose of image #2. ' + caption);
+  assert.match(await refs.last().textContent(), /参考图 1/);
+});
+
+test('priority: deleting an image keeps its prompt binding unresolved through later additions', async t => {
+  const page = await workspace(t, 'create', { uploads: [portrait, jacket, own] });
+  await button(page, '修图').click();
+  await selectUploaded(page, portrait);
+  await selectUploaded(page, jacket);
+  await prompt(page).fill('保留[参考图 1]的人脸');
+  const refs = page.locator('#create .reference');
+  await button(refs.first(), '移除').click();
+  await selectUploaded(page, own);
+  const submit = page.locator('#create button[type=submit]');
+  assert.equal(await submit.isEnabled(), false);
+  await page.getByText(/提示词引用的参考图 1 已缺失/).waitFor();
+  await prompt(page).fill('保留');
+  await button(refs.last(), '插入参考图 3').click();
+  assert.equal(await prompt(page).inputValue(), '保留[参考图 3]');
+  assert.equal(await submit.isEnabled(), true);
+  await prompt(page).fill('给[参考图 3]加上标题“图1”');
+  assert.equal(await submit.isEnabled(), true);
+});
+
+test('priority: keyframes keep fixed slots when replacing or removing only the opening image', async t => {
+  const sent = [];
+  const page = await workspace(t, 'create', {
+    uploads: [portrait, jacket, own], additionalCatalog: videoCatalog, submit: request => sent.push(request)
+  });
+  await page.locator('#create select[name="_operation"]').selectOption('video.keyframes');
+  await prompt(page).fill('从室内过渡到街景');
+  const first = page.locator('#create [data-input-role="first_frame"]');
+  const last = page.locator('#create [data-input-role="last_frame"]');
+  assert.equal(await first.count(), 1);
+  assert.equal(await last.count(), 1);
+  await selectUploaded(page, jacket, last);
+  await page.getByText('请添加首帧图片。', { exact: true }).waitFor();
+  await selectUploaded(page, jacket, first);
+  await page.getByText('首帧和尾帧请选择不同的素材。', { exact: true }).waitFor();
+  assert.equal(await page.locator('#create button[type=submit]').isEnabled(), false);
+  await selectUploaded(page, portrait, first);
+  await button(first, '移除').click();
+  await page.reload();
+  await page.getByText('请添加首帧图片。', { exact: true }).waitFor();
+  assert.equal(await last.locator('.ref-name').textContent(), jacket.name);
+  await button(page, '前往补充').click();
+  assert.equal(await first.evaluate(element => element.contains(document.activeElement)), true);
+  await selectUploaded(page, own, first);
+  const posted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await posted;
+  assert.deepEqual(sent[0]?.media, [own.id, jacket.id]);
+});
+
+test('priority: keyframe settings reuse preserves a surviving tail in its own slot', async t => {
+  const previous = { ...job, operation: 'video.keyframes', label: '有缺失的关键帧视频' };
+  const page = await workspace(t, 'jobs', {
+    additionalCatalog: videoCatalog, readJobs: () => ({ items: [previous] }),
+    reuse: { installation: 'ltx', operation: 'video.keyframes', prompt: '保持相机运动',
+      media: [portrait.id, jacket.id], referenceAssets: [jacket], missingReferences: [portrait.name],
+      width: 512, height: 512, frames: 121, fps: 24, steps: 11 }
+  });
+  await button(page, '复用设置').click();
+  await prompt(page).waitFor();
+  assert.equal(await page.locator('#create [data-input-role="last_frame"] .ref-name').count(), 1);
+  assert.equal(await page.locator('#create [data-input-role="last_frame"] .ref-name').textContent(), jacket.name);
+  await page.getByText('请添加首帧图片。', { exact: true }).waitFor();
+});
+
+test('priority: switching video workflows keeps the single source separate from fixed frames', async t => {
+  const removed = [];
+  const page = await workspace(t, 'create', {
+    uploads: [portrait, jacket, own], additionalCatalog: videoCatalog, removeUpload: ({ id }) => removed.push(id)
+  });
+  const operation = page.locator('#create select[name="_operation"]');
+  await operation.selectOption('video.keyframes');
+  await prompt(page).fill('镜头平移');
+  const first = page.getByRole('group', { name: '首帧', exact: true });
+  const last = page.getByRole('group', { name: '尾帧', exact: true });
+  await selectUploaded(page, portrait, first);
+  await selectUploaded(page, jacket, last);
+  await operation.selectOption('video.image');
+  await selectUploaded(page, own);
+  await operation.selectOption('video.keyframes');
+  assert.equal(await first.locator('.ref-name').textContent(), portrait.name);
+  assert.equal(await last.locator('.ref-name').textContent(), jacket.name);
+  await operation.selectOption('video.image');
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [own.name]);
+  assert.equal(await page.locator('#create button[type=submit]').isEnabled(), true);
+  await operation.selectOption('video.keyframes');
+  await button(first, '移除').click();
+  await page.getByRole('link', { name: '素材库', exact: true }).click();
+  await button(page, '查看 ' + portrait.name).click();
+  page.once('dialog', dialog => dialog.accept());
+  await button(page.getByRole('dialog'), '移除上传素材').click();
+  await page.getByText('已移除上传素材。', { exact: true }).waitFor();
+  assert.deepEqual(removed, [portrait.id]);
+});
+
+test('priority: old ordered keyframes migrate to fixed slots and can still be swapped', async t => {
+  const page = await workspace(t, 'create', { additionalCatalog: videoCatalog });
+  await page.evaluate(({ model, refs }) => {
+    localStorage.setItem('turbocider.drafts.client-workflows', JSON.stringify({ create: {
+      model, installation: 'ltx', operation: 'video.keyframes', prompt: '灯光渐亮', refs, roles: {},
+      params: { width: 512, height: 512, steps: 11, frames: 121, fps: 24 }
+    } }));
+  }, { model: videoModel.id, refs: [portrait, jacket] });
+  await page.reload();
+  const first = page.getByRole('group', { name: '首帧', exact: true });
+  const last = page.getByRole('group', { name: '尾帧', exact: true });
+  assert.equal(await first.locator('.ref-name').textContent(), portrait.name);
+  assert.equal(await last.locator('.ref-name').textContent(), jacket.name);
+  await button(page, '对调首尾帧').click();
+  await page.reload();
+  assert.equal(await first.locator('.ref-name').textContent(), jacket.name);
+  assert.equal(await last.locator('.ref-name').textContent(), portrait.name);
+});
+
+test('priority: partial Mac image history keeps the surviving image number and compiles it on submission', async t => {
+  const sent = [];
+  const page = await workspace(t, 'jobs', {
+    reuse: { installation: 'turbo', operation: 'image.edit', prompt: 'Preserve image 2.',
+      media: [jacket.id], referenceOrder: [null, jacket.id], referenceAssets: [jacket], missingReferences: [portrait.name],
+      width: 512, height: 512, steps: 8 }, submit: request => sent.push(request)
+  });
+  await button(page, '复用设置').click();
+  assert.match(await page.locator('#create .reference').textContent(), /参考图 2/);
+  const posted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await posted;
+  assert.equal(sent[0]?.prompt, 'Preserve image 1.');
+  assert.deepEqual(sent[0]?.media, [jacket.id]);
+});
+
+test('priority: People Studio checks staged task counts before resolving references or planning', async t => {
+  const miniAppOrigin = 'http://people-studio.test';
+  const root = path.resolve(__dirname, '../../assets/mini-apps/people-studio');
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(3500);
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== miniAppOrigin) return route.abort();
+    return route.fulfill({ path: path.join(root, url.pathname === '/' ? 'index.html' : url.pathname) });
+  });
+  await page.addInitScript(() => {
+    window.plannedBatches = [];
+    window.boundReferences = 0;
+    window.TurboCider = {
+      platform: 'browser',
+      storage: { async set() {} },
+      call: async action => action === 'models.list' ? [{ id: 'qwen-image-2.1-turbo', installed: true }] : [],
+      media: { async bundled(name) { window.boundReferences++; return { id: name }; } },
+      jobs: { async list() { return []; } },
+      createRequestID: () => crypto.randomUUID?.() ?? 'fixture',
+      workflow: { async plan(request) { window.plannedBatches.push(request); throw Error('Fixture stops after planning.'); } }
+    };
+  });
+  await page.goto(miniAppOrigin + '/#studio');
+  await page.locator('#wbExample').click();
+  await page.locator('#wbAllAng').click();
+  await page.locator('#wbN').selectOption('4');
+  const staged = page.locator('#wbTwoStage'), go = page.locator('#wbGo');
+  await staged.check();
+  assert.equal(await go.isEnabled(), false);
+  await page.getByText('16 个任务', { exact: true }).waitFor();
+  await page.getByText(/单批最多 12 个任务/).waitFor();
+  assert.equal(await page.locator('#wbEst').textContent(), '将生成 8 张');
+  await page.evaluate(() => document.querySelector('#wbGo').onclick());
+  assert.deepEqual(await page.evaluate(() => [boundReferences, plannedBatches.length]), [0, 0]);
+  await staged.uncheck();
+  assert.equal(await go.isEnabled(), true);
+  await page.getByText('8 个任务', { exact: true }).waitFor();
+  await staged.check();
+  await button(page, '拼一张').click();
+  assert.equal(await go.isEnabled(), true);
+  await page.getByText('8 个任务', { exact: true }).waitFor();
+  await button(page, '分开出').click();
+  assert.equal(await go.isEnabled(), false);
+  await page.locator('#wbN').selectOption('3');
+  await page.getByText('12 个任务', { exact: true }).waitFor();
+  await go.click();
+  await page.waitForFunction(() => window.plannedBatches.length === 1);
+  assert.equal(await page.evaluate(() => plannedBatches[0].shots.length), 12);
+});

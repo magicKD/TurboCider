@@ -88,6 +88,19 @@ import UniformTypeIdentifiers
         return (cookie, approval.id)
     }
 
+    @MainActor private final class InspectionPause {
+        var path: String?
+        var waiting = false
+
+        func run(_ arguments: [String]) async throws -> Data {
+            if arguments.first == "inspect", let path, arguments.dropFirst(2).first == path {
+                waiting = true
+                while self.path != nil { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            return try await LibraryTool.run(arguments)
+        }
+    }
+
     static func run() async throws {
         let args = CommandLine.arguments
         guard args.count == 3 || (args.count == 7 && args[3] == "--serve") else {
@@ -98,6 +111,29 @@ import UniformTypeIdentifiers
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { if !serving { try? FileManager.default.removeItem(at: root) } }
         setenv("TURBOCIDER_MODEL_LIBRARY", root.appendingPathComponent("library").path, 1)
+        let archived = UUID()
+        let incompleteHistory = [UUID(), UUID()]
+        if !serving {
+            let output = root.appendingPathComponent("outputs/retained.png")
+            try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: args[1]).appendingPathComponent("samples/anime.png"), to: output)
+            let record = NativeJob(id: archived, createdAt: Date(), request: NativeRequest(prompt: "Retained work", output: output.path),
+                                   state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1)
+            try JSONEncoder().encode([record]).write(to: root.appendingPathComponent("retained-results.json"))
+            let missing = root.appendingPathComponent("outputs/missing-reference.png").path
+            let incomplete = zip(incompleteHistory, ["image.edit", "video.keyframes"]).map { id, operation in
+                var request = NativeRequest(prompt: "Preserve image 2", output: root.appendingPathComponent(id.uuidString).path)
+                request.operation = operation
+                let roles = operation == "video.keyframes" ? ["first_frame", "last_frame"] : ["reference", "reference"]
+                request.inputs = [
+                    NativeInput(kind: "image", role: roles[0], path: missing, strength: nil),
+                    NativeInput(kind: "image", role: roles[1], path: output.path, strength: nil)
+                ]
+                return NativeJob(id: id, createdAt: Date(timeIntervalSince1970: 1), request: request,
+                                 state: "failed", phase: "complete", completed: 0, total: 1, elapsed: 0)
+            }
+            try JSONEncoder().encode(incomplete).write(to: root.appendingPathComponent("jobs.json"))
+        }
         let store = NativeJobStore(directory: root)
         let studio = StudioState(directory: root)
         let appRoot = URL(fileURLWithPath: args[1])
@@ -125,7 +161,9 @@ import UniformTypeIdentifiers
         }
         let api = LocalAPIController(directory: root, httpPort: 0)
         let assets = URL(fileURLWithPath: args[2])
-        let web = LANWebServer(runtime: runtime, assets: assets)
+        let inspection = InspectionPause()
+        let library = ModelLibraryController(root: try LibraryStore().root, metadataRunner: inspection.run)
+        let web = LANWebServer(runtime: runtime, assets: assets, library: library)
         await web.start(mode, port: 0)
         await api.startShared(store: store)
         defer { web.stop(); api.stop() }
@@ -228,7 +266,8 @@ import UniformTypeIdentifiers
         await api.refreshJobs(offset: 0)
         try check(api.jobs.first?.id == id, "Shared API history did not load")
         try await testWorkspace(web, url: url, phone: phone, tablet: tablet, tabletID: tabletID,
-                                image: asset.data, installation: install, apiJob: id, root: root)
+                                image: asset.data, installation: install, apiJob: id, archived: archived, root: root,
+                                incompleteHistory: incompleteHistory, inspection: inspection)
         web.stop()
         let restarted = LANWebServer(runtime: runtime, assets: assets)
         await restarted.start(.local, port: 0)
@@ -243,13 +282,99 @@ import UniformTypeIdentifiers
         print("LAN web integration passed: pairing and direct sessions, workspace isolation, image and video uploads, range playback, and shared queue")
     }
 
-    static func testWorkspace(_ web: LANWebServer, url: URL, phone: String, tablet: String,
+    private static func testWorkspace(_ web: LANWebServer, url: URL, phone: String, tablet: String,
                               tabletID: UUID, image: Data, installation: LibraryInstallation,
-                              apiJob: String, root: URL) async throws {
+                              apiJob: String, archived: UUID, root: URL, incompleteHistory: [UUID],
+                              inspection: InspectionPause) async throws {
         let off = try await fetch(url, "/api/connect", json: [:])
         try check(off.status == 403 && !web.allowsDirectAccess, "Pairing was bypassed by default")
         let noCatalog = try await fetch(url, "/api/studio/catalog")
         try check(noCatalog.status == 401, "Unpaired browser obtained model information")
+        let modelRequest = ["model": "flux2-klein-4b"]
+        let firstRequest = try await fetch(url, "/api/studio/model-request", json: modelRequest, cookie: phone)
+        try check(firstRequest.status == 200 && (try firstRequest.object()["status"] as? String) == "pending",
+                  "A paired browser could not request installation with ordinary permissions")
+        _ = try await fetch(url, "/api/studio/model-request", json: modelRequest, cookie: phone)
+        try check(web.modelRequests.count == 1, "Duplicate browser requests created multiple installation approvals")
+        web.reviewModelRequest(web.modelRequests[0].id, approve: true)
+        let ownCatalog = try await fetch(url, "/api/studio/catalog", cookie: phone).object()
+        let otherCatalog = try await fetch(url, "/api/studio/catalog", cookie: tablet).object()
+        try check((ownCatalog["modelRequests"] as? [String: String])?["flux2-klein-4b"] == "reviewing" &&
+                  (otherCatalog["modelRequests"] as? [String: String])?.isEmpty == true,
+                  "Installation status crossed device boundaries")
+        let fixtures = try LibraryStore()
+        func publishFlux(complete: Bool) throws -> LibraryInstallation {
+            let stage = try fixtures.managedDirectory("staging").appendingPathComponent(UUID().uuidString)
+            let files: [String: [String: Any]] = [
+                "tokenizer/tokenizer.json": ["model": ["type": "BPE"]],
+                "transformer/config.json": ["attention_head_dim": 128, "in_channels": 128,
+                    "num_attention_heads": 24, "num_layers": 5, "num_single_layers": 20, "joint_attention_dim": 7680],
+                "text_encoder/config.json": ["hidden_size": 2560, "num_hidden_layers": 36,
+                    "num_attention_heads": 32, "num_key_value_heads": 8],
+                "vae/config.json": ["latent_channels": 32],
+            ]
+            for (path, value) in files where complete || path.hasPrefix("transformer/") {
+                let file = stage.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONSerialization.data(withJSONObject: value).write(to: file)
+            }
+            let header = try JSONSerialization.data(withJSONObject: ["weight": ["dtype": "BF16", "shape": [1], "data_offsets": [0, 2]]])
+            var length = UInt64(header.count).littleEndian
+            var tensor = withUnsafeBytes(of: &length) { Data($0) }
+            tensor.append(header); tensor.append(contentsOf: [0, 0])
+            for component in complete ? ["transformer", "text_encoder", "vae"] : ["transformer"] {
+                try tensor.write(to: stage.appendingPathComponent(component + "/model.safetensors"))
+            }
+            let lease = try fixtures.acquireLease()
+            defer { withExtendedLifetime(lease) {} }
+            return try fixtures.publish(staging: stage, modelID: modelRequest["model"]!, name: "Fixture", provider: "huggingface",
+                                        repository: "test/flux", revision: "fixture", components: [:])
+        }
+        func visibleFlux(_ catalog: [String: Any]) -> [String] {
+            let models = catalog["models"] as? [[String: Any]]
+            let flux = models?.first { $0["id"] as? String == modelRequest["model"] }
+            return (flux?["installations"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+        }
+        _ = try publishFlux(complete: false)
+        let partialFlux = try await fetch(url, "/api/studio/catalog", cookie: phone).object()
+        try check(visibleFlux(partialFlux).isEmpty, "A readable component-only download was exposed as runnable")
+        await web.refreshModelRequests()
+        try check(web.modelRequests.count == 1, "A partial download prematurely cleared the browser request")
+        let completeFlux = try publishFlux(complete: true)
+        let finishedFlux = try await fetch(url, "/api/studio/catalog", cookie: phone).object()
+        try check(visibleFlux(finishedFlux) == [completeFlux.id], "The completed download did not become available to the same browser")
+        await web.refreshModelRequests()
+        try check(web.modelRequests.isEmpty, "A verified install did not resolve the model request")
+        func revokeWhileInspecting(_ request: @escaping @MainActor (LibraryInstallation) async throws -> Reply) async throws -> Reply {
+            let item = try publishFlux(complete: true)
+            web.setManagement(true, for: tabletID)
+            inspection.path = item.path; inspection.waiting = false
+            let pending = Task { try await request(item) }
+            for _ in 0..<200 where !inspection.waiting { try await Task.sleep(for: .milliseconds(5)) }
+            let suspended = inspection.waiting
+            web.setManagement(false, for: tabletID)
+            inspection.path = nil
+            try check(suspended, "The permission test did not pause during the model file check")
+            return try await pending.value
+        }
+        let rejectedSelection = try await revokeWhileInspecting { item in
+            try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": item.id], cookie: tablet)
+        }
+        try check(rejectedSelection.status == 403, "A delayed selection changed the Mac after management was revoked")
+        let safeCatalog = try await revokeWhileInspecting { _ in
+            try await fetch(url, "/api/studio/catalog", cookie: tablet)
+        }
+        try check(safeCatalog.status == 200 && (try safeCatalog.object()["registeredLoRAs"]) == nil,
+                  "A delayed catalog leaked management fields after access was revoked")
+        let rejectedReference = try await revokeWhileInspecting { item in
+            try await fetch(url, "/api/studio/submit", json: [
+                "requestID": UUID().uuidString, "installation": item.id, "operation": "image.edit",
+                "prompt": "Preserve the composition", "media": [archived.uuidString]
+            ], cookie: tablet)
+        }
+        try check(rejectedReference.status == 404 && rejectedReference.text().contains("找不到这个工作区的素材"),
+                  "A demoted device could still resolve a Mac result as a private reference")
+        web.setManagement(true, for: tabletID)
         web.setDirectAccess(true)
         try check(web.pairingURL == nil, "Direct mode displayed a pairing token")
         let invalidOrigin = try await fetch(url, "/api/connect", json: [:], headers: ["Origin": "http://different.invalid"])
@@ -261,6 +386,8 @@ import UniformTypeIdentifiers
         let current = try joinedAgain.object()
         try check(joined.status == 201 && current["workspace"] as? String == id && current["direct"] as? Bool == true &&
                   current["canManage"] as? Bool == false, "Direct browser session was not isolated or stable")
+        let directRequest = try await fetch(url, "/api/studio/model-request", json: modelRequest, cookie: guest)
+        try check(directRequest.status == 403, "An unpaired direct visitor could send a Mac installation request")
 
         let catalog = try await fetch(url, "/api/studio/catalog", cookie: guest).object()
         let models = catalog["models"] as? [[String: Any]] ?? []
@@ -281,7 +408,8 @@ import UniformTypeIdentifiers
         let resized = try scaled.object()
         try check(scaled.status == 201 && resized["id"] as? String != media && (resized["height"] as? Int ?? .max) <= 512,
                   "Web reference preparation did not make an immutable derivative")
-        let request: [String: Any] = ["requestID": UUID().uuidString, "installation": installation.id,
+        let requestID = UUID().uuidString
+        let request: [String: Any] = ["requestID": requestID, "installation": installation.id,
             "operation": "image.edit", "prompt": "A person in studio light", "media": [media], "width": 384, "height": 768,
             "qwenReference": "budget"]
         let foreign = try await fetch(url, "/api/studio/submit", json: request, cookie: phone)
@@ -290,16 +418,80 @@ import UniformTypeIdentifiers
         guard submit.status == 201, let job = storeJobPayload(submit.data) else { throw Check("Browser workspace submit: \(submit.text())") }
         let replay = try await fetch(url, "/api/studio/submit", json: request, cookie: guest)
         try check(storeJobPayload(replay.data) == job, "Retried workspace request enqueued twice")
-        let own = try await fetch(url, "/api/studio/jobs", cookie: guest).object()
+        let ownReply = try await fetch(url, "/api/studio/jobs", cookie: guest)
+        let own = try ownReply.object()
         let ownJobs = own["items"] as? [[String: Any]] ?? []
         try check(ownJobs.first?["id"] as? String == job && !ownJobs.contains { $0["id"] as? String == apiJob },
                   "Guest jobs crossed the browser workspace boundary")
+        let submissionPath = "/api/studio/jobs?submission=\(requestID)"
+        let matching = try await fetch(url, submissionPath, cookie: guest).object()
+        try check((matching["submission"] as? [String: Any])?["id"] as? String == job,
+                  "Workspace did not find the submitted job by request ID")
+        let unrelated = try await fetch(url, submissionPath, cookie: phone).object()
+        try check(unrelated["submission"] is NSNull, "Submission lookup disclosed a different workspace's job")
+        let summaryReply = try await fetch(url, "/api/studio/jobs?summary=1", cookie: guest)
+        let summary = try summaryReply.object()
+        try check(summary["items"] == nil && summary["queued"] is Int && summary["busy"] is Bool && summaryReply.data.count < ownReply.data.count,
+                  "Queue summary included full history or omitted queue status")
+        try check(ownJobs.first?["canDelete"] is Bool, "Job summaries omitted deletion eligibility")
+
+        guard let workspaceID = id else { throw Check("No guest workspace") }
+        let indexURL = root.appendingPathComponent("lan-web/workspaces/\(workspaceID)/assets.json")
+        let originalRecords = try JSONDecoder().decode([StudioAsset].self, from: Data(contentsOf: indexURL))
+        guard let original = originalRecords.first(where: { $0.id.uuidString == media }) else {
+            throw Check("Original upload missing from workspace fixture")
+        }
+        var recentCopies = [StudioAsset]()
+        for _ in 0..<120 { var newer = original; newer.id = UUID(); recentCopies.append(newer) }
+        try JSONEncoder().encode(originalRecords + recentCopies).write(to: indexURL, options: .atomic)
+        let recentLibrary = try await fetch(url, "/api/studio/library", cookie: guest).object()
+        try check(!(recentLibrary["uploads"] as? [[String: Any]] ?? []).contains(where: { $0["id"] as? String == media }),
+                  "Fixture did not place the reference outside the recent library")
+        let cursor = recentLibrary["nextCursor"] as? String
+        let nextPage = cursor.map { "cursor=" + $0 } ?? "offset=120"
+        try JSONEncoder().encode(originalRecords + recentCopies.dropLast()).write(to: indexURL, options: .atomic)
+        let more = try await fetch(url, "/api/studio/library?" + nextPage, cookie: guest).object()
+        try check((more["uploads"] as? [[String: Any]])?.contains { $0["id"] as? String == media } == true,
+                  "Removing a newer item between pages caused the library to skip an older upload")
+        try JSONEncoder().encode(originalRecords + recentCopies.dropFirst()).write(to: indexURL, options: .atomic)
+        let expired = try await fetch(url, "/api/studio/library?" + nextPage, cookie: guest)
+        try check(cursor != nil && expired.status == 409, "A removed pagination anchor should request a fresh library page")
+        let recovered = try await fetch(url, "/api/studio/reuse", json: ["id": job], cookie: guest).object()
+        let referenced = recovered["referenceAssets"] as? [[String: Any]]
+        try check(referenced?.first?["id"] as? String == media && referenced?.first?["name"] as? String == original.name,
+                  "The reuse response did not resolve an older reference by its ID")
+        var unusable = original; unusable.path = root.appendingPathComponent("missing-reference.png").path
+        try JSONEncoder().encode([unusable] + recentCopies).write(to: indexURL, options: .atomic)
+        let partial = try await fetch(url, "/api/studio/reuse", json: ["id": job], cookie: guest).object()
+        try check(partial["missingReferences"] as? [String] == [original.name],
+                  "The missing reference was not identified by its original name")
+        try JSONEncoder().encode(originalRecords).write(to: indexURL, options: .atomic)
+        let protectedRemoval = try await fetch(url, "/api/studio/remove-upload", json: ["id": media], cookie: guest)
+        let foreignRemoval = try await fetch(url, "/api/studio/remove-upload", json: ["id": media], cookie: phone)
+        try check(protectedRemoval.status == 409 && foreignRemoval.status == 404,
+                  "A browser could remove another workspace's asset or a retained task input")
+        print("Web queue fixture: \(ownReply.data.count) bytes of task history, \(summaryReply.data.count) bytes of queue status")
 
         let forbidden = try await fetch(url, "/api/studio/host", json: ["action": "refresh"], cookie: guest)
         try check(forbidden.status == 403, "A direct session controlled host management")
         web.setManagement(true, for: tabletID)
         let hostJobs = try await fetch(url, "/api/studio/jobs?scope=host", cookie: tablet).object()
         try check((hostJobs["items"] as? [[String: Any]])?.first?["id"] as? String == apiJob, "Manager did not see Mac API history")
+        for id in incompleteHistory {
+            let recovered = try await fetch(url, "/api/studio/reuse", json: ["id": id.uuidString], cookie: tablet).object()
+            let assets = recovered["referenceAssets"] as? [[String: Any]]
+            let order = recovered["referenceOrder"] as? [Any]
+            try check(assets?.count == 1 && order?.count == 2 && order?.first is NSNull &&
+                      (order?.last as? String) == (assets?.first?["id"] as? String),
+                      "A Mac job with a missing first image lost its original reference positions")
+        }
+        let archivedURL = "/api/studio/media/" + archived.uuidString
+        let hostLibrary = try await fetch(url, "/api/studio/library?scope=host", cookie: tablet).object()
+        let archivedOutput = try await fetch(url, archivedURL, cookie: tablet)
+        let privateOutput = try await fetch(url, archivedURL, cookie: guest)
+        try check((hostLibrary["outputs"] as? [[String: Any]])?.contains { $0["id"] as? String == archived.uuidString } == true &&
+                  archivedOutput.status == 200 && privateOutput.status == 404,
+                  "Retained studio output was lost or shared outside its authorized scope")
         let preventGuestLeak = try await fetch(url, mediaURL, cookie: tablet)
         try check(preventGuestLeak.status == 404, "A manager saw a guest's private materials")
         web.setManagement(false, for: tabletID)
@@ -311,13 +503,18 @@ import UniformTypeIdentifiers
         let bytes = try Data(contentsOf: clip)
         let video = try await fetch(url, "/api/studio/upload", cookie: guest,
             headers: ["X-TurboCider-Kind": "video", "X-TurboCider-Filename": "clip.mp4"], bytes: bytes)
-        let videoURL = try video.object()["url"] as? String
-        guard video.status == 201, let videoURL else { throw Check("Workspace video upload: \(video.text())") }
+        let videoRecord = try video.object()
+        guard video.status == 201, let videoURL = videoRecord["url"] as? String, let videoID = videoRecord["id"] as? String else {
+            throw Check("Workspace video upload: \(video.text())")
+        }
         let range = try await fetch(url, videoURL, cookie: guest, headers: ["Range": "bytes=0-1"])
         let suffix = try await fetch(url, videoURL, cookie: guest, headers: ["Range": "bytes=-4"])
         let badRange = try await fetch(url, videoURL, cookie: guest, headers: ["Range": "bytes=\(bytes.count)-"])
         try check(range.status == 206 && range.data == bytes.prefix(2) && range.response.value(forHTTPHeaderField: "Content-Range") == "bytes 0-1/\(bytes.count)" &&
                   suffix.status == 206 && suffix.data == bytes.suffix(4) && badRange.status == 416, "Video byte-range playback is invalid")
+        let finished = try await fetch(url, "/api/studio/remove-upload", json: ["id": videoID], cookie: guest)
+        let gone = try await fetch(url, videoURL, cookie: guest)
+        try check(finished.status == 200 && gone.status == 404, "Removing an unused upload did not withdraw access")
 
         web.setDirectAccess(false)
         let old = try await fetch(url, mediaURL, cookie: guest)

@@ -15,6 +15,13 @@
     ['portrait512', '适合 512×768'], ['landscape512', '适合 768×512']];
   const mediaOperations = new Set(['image.edit', 'image.transform', 'image.upscale', 'video.image',
     'video.keyframes', 'video.reference', 'video.upscale']);
+  const creationIntents = [
+    { id: 'generate', title: '生图', operations: ['image.generate'] },
+    { id: 'edit', title: '修图', operations: ['image.edit', 'image.transform'] },
+    { id: 'video', title: '做视频', operations: ['video.generate', 'video.image', 'video.keyframes', 'video.reference'] }
+  ];
+  const composerPages = ['create', 'upscale', 'template'];
+  const keyframeSlots = [['first_frame', '首帧'], ['last_frame', '尾帧']];
   const controls = {
     residency: [['', '模型默认'], ['resident', '常驻内存'], ['component_staged', '分阶段加载'], ['streamed', 'Streaming']],
     execution: [['gpu', 'GPU'], ['auto', '自动加速'], ['gpu_ane', 'GPU ＋ ANE']],
@@ -23,9 +30,19 @@
     ltxSpeed: [['quality', '画质优先'], ['sol', 'Sol 近似'], ['fast_approx', '快速近似']]
   };
   let catalog, apps = [], jobs = [], library = { uploads: [], outputs: [] }, devices;
-  let drafts = {}, page = 'create', templateID, activeDraft, form, previewID, previewKey;
-  let jobFilter = 'all', libraryFilter = 'all', jobScope = 'own', libraryScope = 'own', jobKey;
+  let drafts = {}, page = 'create', templateID, activeDraft, form, canvasTask, previewKey, hideRecentPreview = false;
+  let refreshComposerSubmission;
+  const savedDraftVersions = new Map();
+  let jobFilter = 'all', jobScope = 'own', libraryScope = 'own';
+  let jobTabsKey, jobOptionsKey, jobEmptyKey;
+  const jobRows = new Map();
+  let jobRequest = 0, queueReply = 0, jobReply = 0;
+  let libraryFilters = { own: 'all', host: 'all' }, libraryScopeVersion = 0, libraryRequest = 0;
+  let pickerVersion = 0;
   let timer, pollBusy = false, busyToken, catalogPromise, catalogWorkspace, scopeVersion = 0;
+  let updateSettings, deviceRequest = 0, deviceReply = 0;
+  let nextInstallationCheck = 0;
+  const referenceUpdates = new WeakMap();
 
   function setChildren(target, children) { target.replaceChildren(...children.filter(Boolean)); }
   function message(text) { return node('p', text, 'empty'); }
@@ -124,10 +141,119 @@
     if (!model) return [];
     return model.operations.filter(value => value.endsWith('.upscale') === (page === 'upscale'));
   }
+  function creationIntent(operation) {
+    return creationIntents.find(intent => intent.operations.includes(operation));
+  }
+  function compatibleModels(operation) {
+    return catalog.models.filter(model => model.operations.includes(operation));
+  }
+  function modelForOperation(operation, currentID) {
+    const options = compatibleModels(operation);
+    const installed = options.filter(model => model.installations.length);
+    return installed.find(model => model.id === currentID)
+      || installed.find(model => model.id === catalog.preferred) || installed[0]
+      || options.find(model => model.id === currentID)
+      || options.find(model => model.variants?.some(variant => variant.runnable !== false)) || options[0];
+  }
   function key() { return page === 'template' ? 'template/' + templateID : page; }
-  function saveDraft() {
+  function draftStorageKey(workspace) { return 'turbocider.drafts.' + workspace; }
+  function readStoredDrafts(workspace) {
+    const base = draftStorageKey(workspace), prefix = base + '/';
+    const stored = preference(base) || {};
+    try {
+      for (let index = 0; index < localStorage.length; index++) {
+        const name = localStorage.key(index);
+        if (!name?.startsWith(prefix)) continue;
+        const target = name.slice(prefix.length), entry = preference(name);
+        if (!entry?.active) continue;
+        stored[target] = entry.active;
+        (stored.preserved ??= {})[target] = entry.preserved || [];
+      }
+    } catch { /* The current tab can still keep a draft in memory. */ }
+    return stored;
+  }
+  function saveDraft(target = key(), archive, restoring = false) {
     const workspace = getSession()?.workspace;
-    if (workspace) preference('turbocider.drafts.' + workspace, drafts);
+    const active = drafts[target];
+    if (!workspace || !active) return;
+    const base = draftStorageKey(workspace), slot = base + '/' + target;
+    const saved = preference(slot), legacy = saved ? null : preference(base);
+    const previous = saved?.active ?? legacy?.[target];
+    const activeVersion = JSON.stringify(active), previousVersion = JSON.stringify(previous);
+    const archived = saved?.preserved ?? legacy?.preserved?.[target] ?? drafts.preserved?.[target] ?? [];
+    const preserved = restoring ? archived.filter(draft => JSON.stringify(draft) !== activeVersion) : [...archived];
+    // If two tabs edit the same draft, keep the other tab's newer version.
+    const concurrent = previousVersion !== savedDraftVersions.get(target) ? previous : null;
+    for (const draft of [concurrent, archive]) {
+      if (!draft) continue;
+      const version = JSON.stringify(draft);
+      if (version !== activeVersion && !preserved.some(item => JSON.stringify(item) === version)) preserved.unshift(draft);
+    }
+    (drafts.preserved ??= {})[target] = preserved;
+    preference(slot, { active, preserved });
+    savedDraftVersions.set(target, activeVersion);
+  }
+  function openDraft(target, draft, preserveCurrent, navigate = true, restoring = false) {
+    const archive = preserveCurrent ? drafts[target] : null;
+    drafts[target] = draft;
+    if (navigate || location.hash === '#' + target) hideRecentPreview = false;
+    saveDraft(target, archive, restoring);
+    if (location.hash === '#' + target) renderComposer();
+    else if (navigate) location.hash = '#' + target;
+  }
+  function offerDraftReuse(target, loadDraft) {
+    const workspace = getSession()?.workspace, route = location.hash;
+    const dialog = $('media-dialog');
+    let choices, status;
+    const apply = async preserve => {
+      const content = dialog.open ? $('dialog-content').firstElementChild : null;
+      const buttons = choices ? [dialog.querySelector('.dialog-head button'), ...choices.children] : [];
+      const preventDismissal = event => event.preventDefault();
+      let waiting = buttons.length > 0;
+      const unlock = () => {
+        if (!waiting) return;
+        waiting = false;
+        dialog.removeEventListener('cancel', preventDismissal);
+        dialog.removeEventListener('close', unlock);
+        dialog.removeAttribute('aria-busy');
+        status.hidden = true;
+        for (const button of buttons) button.disabled = false;
+      };
+      for (const button of buttons) button.disabled = true;
+      if (waiting) {
+        dialog.setAttribute('aria-busy', 'true');
+        status.hidden = false;
+        dialog.addEventListener('cancel', preventDismissal);
+        dialog.addEventListener('close', unlock);
+      }
+      try {
+        const draft = await loadDraft();
+        if (getSession()?.workspace !== workspace) return;
+        if (dialog.open && content?.isConnected) dialog.close();
+        openDraft(target, draft, preserve, location.hash === route);
+      } finally {
+        unlock();
+      }
+    };
+    if (!drafts[target]) return apply(true);
+    const keep = button('保留当前草稿并继续', action(() => apply(true)), 'primary');
+    choices = actions(keep, button('替换草稿', action(() => apply(false))));
+    status = node('p', '正在复用…');
+    status.setAttribute('role', 'status');
+    status.hidden = true;
+    showDialog('已有草稿', [choices, status]);
+    keep.focus();
+  }
+  function showPreservedDrafts(target) {
+    const stored = readStoredDrafts(getSession()?.workspace);
+    const preserved = stored.preserved?.[target] ?? drafts.preserved[target];
+    showDialog('保留的草稿', preserved.map(draft => {
+      const title = draft.prompt?.trim().slice(0, 80) || operations[draft.operation] || '草稿';
+      return actions(button(title, () => {
+        $('media-dialog').close();
+        openDraft(target, draft, true, true, true);
+      }));
+    }));
   }
   function draftDefaults(model, installation, operation) {
     return { model: model?.id || '', installation: installation?.id || '', operation: operation || modelOperations(model)[0] || 'image.generate',
@@ -136,30 +262,254 @@
         frames: model?.frames || 1, fps: model?.fps || 1, audio: model?.defaultAudio || false, dynamicText: true,
         qwenReference: installation?.turbo ? 'budget' : 'standard', expansion: 1.5 } };
   }
+  function inputAssets(draft) {
+    if (draft.operation === 'video.keyframes' && draft.keyframes) {
+      return keyframeSlots.map(([role]) => draft.keyframes[role]).filter(Boolean);
+    }
+    return draft.refs;
+  }
+  function keyframesFrom([first, last]) {
+    return { first_frame: first, last_frame: last };
+  }
+  function setDraftOperation(draft, operation) {
+    draft.operation = operation;
+    if (operation === 'video.keyframes' && !draft.keyframes) {
+      draft.keyframes = keyframesFrom(draft.refs.filter(asset => asset.kind === 'image'));
+    }
+  }
+  function initializeInputs(draft) {
+    if (draft.operation === 'video.keyframes' && !draft.keyframes) {
+      draft.keyframes = keyframesFrom(draft.refs);
+      draft.refs = draft.refs.slice(2);
+    }
+    if (draft.operation === 'image.edit') {
+      // Newly attached images get fresh numbers. Reordering or preparing one
+      // does not let a different image inherit an existing prompt reference.
+      let next = Math.max(draft.nextReferenceNumber || 1, ...draft.refs.map(asset => (asset.referenceNumber || 0) + 1));
+      draft.refs = draft.refs.map(asset => asset.referenceNumber ? asset : { ...asset, referenceNumber: next++ });
+      draft.nextReferenceNumber = next;
+    }
+  }
+  function resolveInstructions(draft, template) {
+    if (template || draft.operation !== 'image.edit') return { prompt: draft.prompt, missing: [] };
+    const positions = new Map(draft.refs.map((asset, index) => [asset.referenceNumber, index + 1]));
+    const missing = new Set();
+    const quotedText = /("(?:[^"\\]|\\[\s\S])*"|(?:^|[^A-Za-z0-9])'(?:[^'\\]|\\[\s\S])*'(?![A-Za-z0-9])|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』)/g;
+    const references = /\[参考图 ([1-9]\d*)\]|((?:参考图(?:片)?|图(?:片)?)[ \t]*|\b(?:reference image|image)[ \t]+#?[ \t]*)([1-9]\d*)(?![\w张幅份款个]|[.．]\d|[ \t]*(?:[x×*]|by)[ \t]*\d)/gi;
+    const rewrite = (match, inserted, prefix, typed) => {
+      const number = Number(inserted || typed);
+      const position = positions.get(number);
+      if (position !== undefined) return (inserted ? '参考图 ' : prefix) + position;
+      if (inserted || number < draft.nextReferenceNumber) missing.add(number);
+      return match;
+    };
+    const prompt = draft.prompt.split(quotedText).map((part, index) =>
+      index % 2 ? part : part.replace(references, rewrite)).join('');
+    return { prompt, missing: [...missing] };
+  }
   function bindDraft() {
     const options = models();
     const existing = drafts[key()];
-    const model = options.find(item => item.id === existing?.model)
-      || options.find(item => item.id === catalog.preferred && item.installations.length)
-      || options.find(item => item.operations.includes('image.generate') && item.installations.length)
-      || options.find(item => item.installations.length) || options[0];
+    const workflow = page === 'create' && creationIntent(existing?.operation) ? existing.operation : null;
+    let model = options.find(item => item.id === existing?.model);
+    if (workflow && !model?.operations.includes(workflow)) model = modelForOperation(workflow);
+    if (!workflow && !model) {
+      model = options.find(item => item.id === catalog.preferred && item.installations.length)
+        || options.find(item => item.operations.includes('image.generate') && item.installations.length)
+        || options.find(item => item.installations.length) || options[0];
+    }
     const install = model?.installations.find(item => item.id === existing?.installation) || model?.installations[0];
     const draft = existing || draftDefaults(model, install);
+    if (!draft.installation && install?.turbo) draft.params.steps = install.steps ?? 8;
     draft.model = model?.id ?? ''; draft.installation = install?.id ?? '';
-    if (!modelOperations(model).includes(draft.operation) && page !== 'template') draft.operation = modelOperations(model)[0] || '';
+    initializeInputs(draft);
+    if (!workflow && !modelOperations(model).includes(draft.operation) && page !== 'template' && (page !== 'create' || model)) {
+      setDraftOperation(draft, modelOperations(model)[0] || '');
+      initializeInputs(draft);
+    }
+    if (model?.id === 'ltx-2.5-distilled') {
+      draft.params.steps = model.steps ?? 11;
+      draft.params.fps = model.fps ?? 24;
+    }
     drafts[key()] = activeDraft = draft;
     return [model, install];
   }
-  function switchModel(model, installation) {
-    if (!model) return;
-    const next = draftDefaults(model, installation || model.installations[0]);
+  function draftForModel(model, installation, operation) {
+    const next = draftDefaults(model, installation, operation);
     next.prompt = activeDraft.prompt;
-    if (modelOperations(model).includes(activeDraft.operation)) next.operation = activeDraft.operation;
     const input = next.operation === 'video.upscale' ? 'video' : 'image';
     next.refs = activeDraft.refs.filter(asset => asset.kind === input);
     next.roles = activeDraft.roles;
+    if (activeDraft.keyframes) next.keyframes = { ...activeDraft.keyframes };
+    next.nextReferenceNumber = activeDraft.nextReferenceNumber;
+    return next;
+  }
+  function switchModel(model, installation = model?.installations[0]) {
+    if (!model) return;
+    const operation = modelOperations(model).includes(activeDraft.operation) ? activeDraft.operation : undefined;
+    const next = draftForModel(model, installation, operation);
+    setDraftOperation(next, next.operation);
     drafts[key()] = next;
-    previewID = ''; saveDraft(); renderComposer();
+    hideRecentPreview = true; saveDraft(); renderComposer();
+  }
+  function switchOperation(operation) {
+    if (activeDraft.operation === operation) return;
+    const current = activeDraft;
+    const model = page === 'create' ? modelForOperation(operation, current.model)
+      : models().find(item => item.id === current.model);
+    const draft = (model?.id || '') === current.model ? current : draftForModel(model, model?.installations[0], operation);
+    referenceUpdates.get(current)?.clear();
+    setDraftOperation(draft, operation);
+    const input = operation === 'video.upscale' ? 'video' : 'image';
+    draft.refs = draft.refs.filter(item => item.kind === input);
+    if (model?.id === 'relayvsr-2x' && operation === 'video.upscale') draft.params.audio = true;
+    if (operation === 'image.edit' && draft.params.matchAspect === undefined) draft.params.matchAspect = true;
+    if (operation === 'video.keyframes') Object.assign(draft.params,
+      { strength: 1, ltxBackend: 'c_metal', ltxSpeed: 'quality', streaming: 'off' });
+    drafts[key()] = draft;
+    hideRecentPreview = false; saveDraft(); renderComposer();
+  }
+  function renderCreationChoices(draft) {
+    const choices = node('div', null, 'creation-choices');
+    const intent = creationIntent(draft.operation) || creationIntents[0];
+    const tabs = node('div', null, 'tabs');
+    tabs.setAttribute('aria-label', '创作类型');
+    setTabs(tabs, creationIntents.map(({ id, title }) => [id, title]), intent.id, id => {
+      if (id === intent.id) return;
+      const { operations } = creationIntents.find(entry => entry.id === id);
+      const available = operations.filter(value => compatibleModels(value).length);
+      const installed = available.find(value => compatibleModels(value).some(model => model.installations.length));
+      switchOperation(installed || available[0] || operations[0]);
+      $('create').querySelector('.creation-choices [aria-pressed="true"]')?.focus({ preventScroll: true });
+    });
+    choices.append(tabs);
+    const available = intent.operations.filter(value => value === draft.operation || compatibleModels(value).length);
+    if (available.length > 1) choices.append(fieldSelect('工作流', '_operation',
+      available.map(value => [value, operations[value]]), draft.operation, false, event => {
+        switchOperation(event.target.value);
+        $('create').querySelector('[name="_operation"]')?.focus({ preventScroll: true });
+      }));
+    else if (intent.id === 'video') choices.append(node('span', operations[draft.operation], 'inline-note'));
+    return choices;
+  }
+
+  function starterChoice(editing) {
+    const operations = editing ? ['image.edit', 'image.transform'] : ['image.generate'];
+    const models = catalog.models.filter(model => operations.some(operation => model.operations.includes(operation)));
+    const model = models.find(model => model.installations.length)
+      || models.find(model => model.id === 'flux2-klein-4b' && model.variants?.length)
+      || models.find(model => model.variants?.some(variant => variant.runnable !== false));
+    if (model) return { model, operation: operations.find(operation => model.operations.includes(operation)) };
+  }
+
+  function startStillImage(choice, editing) {
+    const { model, operation } = choice;
+    const draft = activeDraft;
+    const next = model.id === draft.model ? draft : draftDefaults(model, model.installations[0], operation);
+    next.operation = operation;
+    next.prompt = draft.prompt.trim() ? draft.prompt
+      : editing ? '保留主体和构图，改善自然光与色彩。' : '窗边的一杯咖啡，柔和晨光，暖色静物摄影。';
+    next.refs = draft.refs.filter(asset => asset.kind === 'image');
+    if (next !== draft && draft.keyframes) next.keyframes = { ...draft.keyframes };
+    next.nextReferenceNumber = draft.nextReferenceNumber;
+    referenceUpdates.get(draft)?.clear();
+    drafts[key()] = next;
+    hideRecentPreview = true; saveDraft(); renderComposer();
+  }
+
+  function missingModelSetup(model, draft) {
+    const box = node('div', null, 'field full');
+    box.dataset.setup = '';
+    if (page === 'create' && creationIntent(draft.operation)?.id !== 'video') {
+      const generate = starterChoice(false), edit = starterChoice(true);
+      if (generate || edit) box.append(actions(
+        generate && button('先做一张图', () => startStillImage(generate, false)),
+        edit && button('先修一张图', () => startStillImage(edit, true))));
+    }
+    if (!model) { box.append(link('前往模型中心', '#models', 'button')); return box; }
+    const session = getSession();
+    const status = catalog.modelRequests?.[model.id];
+    const text = status === 'pending' ? '已向 Mac 发送安装请求。安装完成后可继续此草稿。'
+      : status === 'reviewing' ? 'Mac 已查看请求，等待安装完成。'
+      : status === 'declined' ? 'Mac 主人拒绝了此请求。' : 'Mac 尚未安装 ' + model.name + '。';
+    const message = node('p', text, 'inline-note');
+    message.setAttribute('role', 'status');
+    box.append(message);
+    const route = key(), workspace = session?.workspace;
+    const current = () => workspace && getSession()?.workspace === workspace && key() === route &&
+      drafts[route] === draft && draft.model === model.id;
+    const refresh = async () => { await loadCatalog(true); if (current()) renderComposer(); };
+    const paired = session && !session.direct;
+    const requestable = paired && !session.canManage && model.variants?.some(variant => variant.runnable !== false);
+    box.append(actions(requestable && !['pending', 'reviewing'].includes(status) ? button('请求 Mac 安装', action(async () => {
+      if (!current()) return;
+      const reply = await studio('model-request', { model: model.id });
+      if (!current()) return;
+      if (reply.status === 'installed') { await refresh(); return; }
+      catalog.modelRequests = { ...catalog.modelRequests, [model.id]: reply.status };
+      nextInstallationCheck = 0;
+      renderComposer();
+    }), 'primary') : null,
+    (!requestable || status === 'declined') && link('前往模型中心', '#models/' + model.id, 'button'),
+    button('检查安装状态', action(refresh))));
+    return box;
+  }
+
+  function blockingRequirement(draft, model, installation, template, instructions) {
+    if (!installation) return ['请先准备当前工作流可用的模型。', '[data-setup]'];
+    if (new TextEncoder().encode(instructions.prompt).length > 12000) {
+      return ['提示词超过 12,000 字节，请缩短后提交。', 'textarea[name=prompt]'];
+    }
+    if (template) {
+      const missing = template.roles.find(role => role.required && !draft.roles[role.id]);
+      return missing && ['请添加' + missing.title + '参考图。', '[data-input-role="' + missing.id + '"]'];
+    }
+    const operation = draft.operation;
+    const refs = draft.refs;
+    const upload = '[data-input-role="main"]';
+    if (!operation.endsWith('.upscale') && !draft.prompt.trim()) return ['请填写提示词。', 'textarea[name=prompt]'];
+    if (operation === 'image.edit' || operation === 'video.reference') {
+      if (!refs.length) return ['请添加至少一张参考图。', upload];
+      if (refs.length > maxReferences(model, operation)) return ['参考图超出当前模型支持的数量。', upload];
+    }
+    if (instructions.missing.length) {
+      return ['提示词引用的参考图 ' + instructions.missing.join('、') + ' 已缺失，请修改引用。', 'textarea[name=prompt]'];
+    }
+    if (operation === 'video.keyframes') {
+      const { first_frame: first, last_frame: last } = draft.keyframes;
+      if (!first) return [last ? '请添加首帧图片。' : '请添加首帧和尾帧图片。', '[data-input-role="first_frame"]'];
+      if (!last) return ['请添加尾帧图片。', '[data-input-role="last_frame"]'];
+      if (first.id === last.id) return ['首帧和尾帧请选择不同的素材。', '[data-input-role="last_frame"]'];
+    }
+    if ((operation.endsWith('.upscale') || operation === 'image.transform' || operation === 'video.image') && refs.length !== 1) {
+      return [operation === 'video.upscale' ? '请选择一段源视频。' : '请添加一张源图片。', upload];
+    }
+    return null;
+  }
+
+  function plannedOutput(draft, model, template) {
+    const { operation, params } = draft;
+    const source = inputAssets(draft)[0];
+    let dimensions = params.width && params.height ? params.width + ' × ' + params.height : '';
+    if (params.matchAspect && (template || mediaOperations.has(operation)) && !operation.endsWith('.upscale')) {
+      dimensions = '按参考图比例确定尺寸';
+    }
+    if (model?.coreML || model?.id === 'relayvsr-2x') {
+      const scale = model.id === 'real-esrgan-x4plus' ? 4 : 2;
+      dimensions = source?.width && source?.height ? (source.width * scale) + ' × ' + (source.height * scale) : '源尺寸 ×' + scale;
+    } else if (model?.id === 'seedvr2-3b' && params.seedVR2Size !== 'manual') {
+      dimensions = '按超分尺寸预设输出';
+    }
+    const output = [dimensions];
+    if (operation.startsWith('video.')) {
+      const frames = operation === 'video.upscale' ? source?.frames : params.frames;
+      const fps = operation === 'video.upscale' ? source?.fps : params.fps;
+      const durationFrames = model?.id === 'ltx-2.5-distilled' ? frames - 1 : frames;
+      if (frames > 1 && fps > 0) output.push('约 ' + Number((durationFrames / fps).toFixed(1)) + ' 秒', fps + ' FPS');
+      if (operation === 'video.upscale') output.push(model?.id === 'relayvsr-2x' && (params.audio ?? true) ? '保留源音轨（如有）' : '无音轨');
+      else output.push(params.audio ? '含生成音频' : '无音轨');
+    }
+    return output.filter(Boolean).join(' · ');
   }
   function updateForm() {
     if (!form || !form.isConnected || form.dataset.draft !== key()) return;
@@ -188,13 +538,16 @@
     const isTemplate = page === 'template', upside = page === 'upscale', video = draft.operation?.startsWith('video.');
     const advancedOpen = !!target.querySelector('.advanced[open]');
     const [title, detail] = isTemplate ? [template.name, template.detail] : labels[page];
+    const draftKey = key();
     const navAction = isTemplate
       ? link('所有应用', '#apps', 'button')
       : button('新建' + (upside ? '超分' : '创作'), () => {
-        drafts[key()] = draftDefaults(model, installation); previewID = ''; saveDraft(); renderComposer();
+        drafts[key()] = draftDefaults(model, installation, page === 'create' ? draft.operation : undefined);
+        hideRecentPreview = true; saveDraft(); renderComposer();
       });
     navAction.prepend(icon(isTemplate ? 'apps' : 'plus'));
-    const header = heading(title, detail, navAction);
+    const header = heading(title, detail, navAction, drafts.preserved?.[draftKey]?.length
+      ? button('保留的草稿', () => showPreservedDrafts(draftKey)) : null);
     const grid = node('div', null, 'composer-grid'), panel = node('section', null, 'card canvas');
     panel.setAttribute('aria-label', '预览');
     panel.dataset.preview = page;
@@ -202,33 +555,20 @@
     form = node('form', null, 'card composer');
     form.dataset.draft = key();
     const setup = node('div', null, 'form-grid model-fields');
-    const available = models().map(item => [item.id, item.name + (item.installations.length ? '' : ' · 未安装')]);
-    setup.append(fieldSelect('模型', '_model', available, model?.id, true, event => {
-      switchModel(models().find(item => item.id === event.target.value));
+    const options = page === 'create' ? compatibleModels(draft.operation) : models();
+    if (options.length) setup.append(fieldSelect('模型', '_model', options.map(item =>
+      [item.id, item.name + (item.installations.length ? '' : ' · 未安装')]), model?.id, true, event => {
+      switchModel(options.find(item => item.id === event.target.value));
     }));
     if (model?.installations.length) {
       setup.append(fieldSelect('模型安装', '_installation', model.installations.map(item =>
         [item.id, item.turbo ? '8 步 Turbo · ' + item.name : item.name]), installation?.id, true, event => {
         switchModel(model, model.installations.find(item => item.id === event.target.value));
       }));
-    } else setup.append(link('前往模型中心', '#models', 'button'));
-    if (!isTemplate) {
+    } else setup.append(missingModelSetup(model, draft));
+    if (upside) {
       setup.append(fieldSelect('工作流', '_operation', modelOperations(model).map(value => [value, operations[value] || value]),
-        draft.operation, true, event => {
-          draft.operation = event.target.value;
-          previewID = null;
-          if (model?.id === 'relayvsr-2x' && draft.operation === 'video.upscale') draft.params.audio = true;
-          if (draft.operation !== 'video.upscale') draft.refs = draft.refs.filter(item => item.kind === 'image');
-          else draft.refs = draft.refs.filter(item => item.kind === 'video');
-          if (draft.operation === 'image.edit' && draft.params.matchAspect === undefined) draft.params.matchAspect = true;
-          if (draft.operation === 'video.keyframes') {
-            draft.params.strength = 1;
-            draft.params.ltxBackend = 'c_metal';
-            draft.params.ltxSpeed = 'quality';
-            draft.params.streaming = 'off';
-          }
-          saveDraft(); renderComposer();
-        }));
+        draft.operation, true, event => switchOperation(event.target.value)));
     }
     if (isTemplate || !upside) {
       const input = node('textarea');
@@ -239,14 +579,33 @@
       form.append(promptField);
     }
     form.append(setup);
+    if (draft.missingReferences?.length) {
+      const note = node('p', '复用时找不到 ' + draft.missingReferences.join('、') + '。可以重新添加。', 'form-message');
+      note.setAttribute('role', 'status');
+      form.append(note, actions(button('关闭提示', () => {
+        delete draft.missingReferences; saveDraft(); renderComposer();
+      })));
+    }
     if (isTemplate) {
       const groups = node('div', null, 'input-zone');
       for (const role of template.roles) {
         groups.append(renderInputs(draft, model, role.title + (role.required ? ' · 必填' : ' · 可选'), 'image', role.id));
       }
       form.append(groups);
+    } else if (draft.operation === 'video.keyframes') {
+      const groups = node('div', null, 'input-zone');
+      const slots = draft.keyframes;
+      for (const [role, title] of keyframeSlots) groups.append(renderInputs(draft, model, title, 'image', role));
+      if (slots.first_frame && slots.last_frame) {
+        groups.append(actions(button('对调首尾帧', () => {
+          referenceUpdates.get(draft)?.clear();
+          [slots.first_frame, slots.last_frame] = [slots.last_frame, slots.first_frame];
+          saveDraft(); renderComposer();
+        })));
+      }
+      form.append(groups);
     } else if (mediaOperations.has(draft.operation)) {
-      form.append(renderInputs(draft, model, upside ? '源素材' : draft.operation === 'video.keyframes' ? '首帧与尾帧' : '参考素材',
+      form.append(renderInputs(draft, model, upside ? '源素材' : '参考素材',
         draft.operation === 'video.upscale' ? 'video' : 'image'));
     }
     if (!model?.coreML && model?.id !== 'relayvsr-2x') form.append(renderShape(draft, model, installation, video));
@@ -257,19 +616,54 @@
     advanced.append(advancedTitle, renderAdvanced(draft, model, installation, video));
     form.append(advanced);
     const run = node('div', null, 'run-row');
-    const submit = node('button', isTemplate ? '运行模板 ↗' : upside ? '提交超分 ↗' : '开始生成 ↗', 'primary');
-    submit.type = 'submit'; submit.disabled = !installation || busyToken?.draft === key();
+    const submitLabel = isTemplate ? '运行模板 ↗' : upside ? '提交超分 ↗' : '开始生成 ↗';
+    const submit = node('button', submitLabel, 'primary');
+    submit.type = 'submit';
     const resultMessage = node('p', null, 'form-message'); resultMessage.setAttribute('role', 'status'); resultMessage.hidden = true;
+    const requirement = node('p', null, 'form-message'); requirement.setAttribute('role', 'status');
+    const output = node('p', null, 'inline-note');
+    const currentForm = form;
+    let issue;
+    const focusRequired = button('前往补充', () => {
+      const target = issue && currentForm.querySelector(issue[1]);
+      const control = target?.matches('textarea') ? target : target?.querySelector('button:not([disabled]), input[type=file], a');
+      target?.scrollIntoView({ block: 'center' }); control?.focus({ preventScroll: true });
+    });
+    const guidance = actions(requirement, focusRequired);
+    const refreshSubmission = refreshComposerSubmission = () => {
+      const instructions = resolveInstructions(draft, template);
+      issue = blockingRequirement(draft, model, installation, template, instructions);
+      guidance.hidden = !issue;
+      const message = issue?.[0] ?? '';
+      if (requirement.textContent !== message) requirement.textContent = message;
+      const estimate = plannedOutput(draft, model, template);
+      if (output.textContent !== estimate) output.textContent = estimate;
+      output.hidden = !estimate;
+      submit.disabled = Boolean(issue || busyToken);
+      const label = busyToken ? '正在提交…' : submitLabel;
+      if (submit.textContent !== label) submit.textContent = label;
+      return issue ? null : instructions.prompt;
+    };
     run.append(submit, link('查看队列', '#jobs', 'button'));
-    form.append(run, resultMessage);
+    form.append(guidance, output, run, resultMessage);
     form.addEventListener('input', event => {
       updateForm();
       if (['width', 'height', 'matchAspect'].includes(event.target.name)) syncShapes();
+      if (event.target.name === 'frames') syncDurationPresets();
+      refreshSubmission();
+      renderPreview();
     });
-    form.addEventListener('submit', event => { event.preventDefault(); submitDraft(event.currentTarget, submit, resultMessage); });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      updateForm();
+      const instruction = refreshSubmission();
+      if (instruction !== null) submitDraft(event.currentTarget, resultMessage, instruction);
+    });
     grid.append(form);
-    target.replaceChildren(header, grid);
+    setChildren(target, [header, page === 'create' && renderCreationChoices(draft), grid]);
     syncShapes();
+    syncDurationPresets();
+    refreshSubmission();
     previewKey = null;
     renderPreview();
   }
@@ -278,7 +672,7 @@
     const parameters = node('div', null, 'form-grid');
     if (page === 'upscale') {
       parameters.append(fieldSelect('输出尺寸', 'seedVR2Size',
-        [['', '手动设置'], ['scale2', '2×'], ['scale4', '4×'], ['long512', '长边 512'], ['long1024', '长边 1024']],
+        [['manual', '手动设置'], ['scale2', '2×'], ['scale4', '4×'], ['long512', '长边 512'], ['long1024', '长边 1024']],
         draft.params.seedVR2Size || 'scale2', true));
     } else {
       const shapes = node('div', null, 'shape-options');
@@ -290,7 +684,7 @@
           draft.params.width = width; draft.params.height = height; draft.params.matchAspect = false;
           form.elements.width.value = width; form.elements.height.value = height;
           if (form.elements.matchAspect) form.elements.matchAspect.checked = false;
-          updateForm(); syncShapes();
+          form.elements.width.dispatchEvent(new Event('input', { bubbles: true }));
         });
         choice.dataset.width = width; choice.dataset.height = height;
         const frame = node('span', null, 'shape-glyph');
@@ -308,8 +702,30 @@
       parameters.append(check('按第一张参考图匹配比例', 'matchAspect', draft.params.matchAspect));
     }
     if (video && page !== 'upscale') {
-      parameters.append(fieldNumber('帧数', 'frames', draft.params.frames, 1, 4097),
-        fieldNumber('帧率', 'fps', draft.params.fps, 1, 120));
+      if (model?.id === 'ltx-2.5-distilled') {
+        const durations = node('div', null, 'tabs'), fps = draft.params.fps;
+        durations.setAttribute('role', 'group'); durations.setAttribute('aria-label', '视频时长预设');
+        for (const seconds of [1, 2, 3, 4, 5]) {
+          const frames = seconds * fps + 1;
+          const preset = button(seconds + ' 秒', () => {
+            form.elements.frames.value = frames; form.elements.frames.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          preset.dataset.frames = frames; durations.append(preset);
+        }
+        const durationField = node('div', null, 'field full');
+        durationField.append(node('strong', '时长预设'), durations);
+        const frames = fieldNumber('帧数', 'frames', draft.params.frames, 9, 361, 8);
+        const rate = fieldNumber('帧率', 'fps', fps, fps, fps);
+        frames.lastElementChild.required = true;
+        frames.lastElementChild.setAttribute('aria-describedby', 'ltx-frame-rule');
+        rate.lastElementChild.readOnly = true;
+        const hint = node('small', '帧数为 9–361，须满足 8n+1。帧率固定为 ' + fps + ' FPS。', 'inline-note full');
+        hint.id = 'ltx-frame-rule';
+        parameters.append(durationField, frames, rate, hint);
+      } else {
+        parameters.append(fieldNumber('帧数', 'frames', draft.params.frames, 1, 4097),
+          fieldNumber('帧率', 'fps', draft.params.fps, 1, 120));
+      }
     }
     if (video && model?.audio) parameters.append(check('输出音频', 'audio', draft.params.audio));
     return parameters;
@@ -321,6 +737,12 @@
     for (const choice of form.querySelectorAll('.shape-options button')) {
       const selected = !matchAspect?.checked && choice.dataset.width === width?.value && choice.dataset.height === height?.value;
       choice.setAttribute('aria-pressed', String(selected));
+    }
+  }
+
+  function syncDurationPresets() {
+    for (const preset of form.querySelectorAll('button[data-frames]')) {
+      preset.setAttribute('aria-pressed', String(preset.dataset.frames === form.elements.frames.value));
     }
   }
 
@@ -382,7 +804,7 @@
         input.addEventListener('change', () => {
           const value = input.type === 'checkbox' ? input.checked : input.value;
           draft.params.seedVR2VAE = { ...draft.params.seedVR2VAE, [name]: convert(value) };
-          saveDraft();
+          saveDraft(); renderPreview();
         });
         grid.append(control);
       };
@@ -424,7 +846,7 @@
           value.disabled = !checked.checked;
           const next = (draft.params.adapters || []).filter(row => row.id !== lora.id);
           if (checked.checked) next.push({ id: lora.id, strength: Number(value.value) });
-          draft.params.adapters = next; saveDraft();
+          draft.params.adapters = next; saveDraft(); renderPreview();
         };
         checked.addEventListener('change', change); value.addEventListener('input', change);
         grid.append(toggle, strength);
@@ -435,35 +857,68 @@
 
   function renderInputs(draft, model, name, kind, role) {
     const group = node('div', null, 'input-zone'), box = node('div', null, 'drop-zone'), list = node('div', null, 'reference-list');
-    const refs = role ? (draft.roles[role] ? [draft.roles[role]] : []) : draft.refs;
+    const slots = draft.operation === 'video.keyframes' ? draft.keyframes : draft.roles;
+    const refs = role ? (slots[role] ? [slots[role]] : []) : draft.refs;
+    const numbered = !role && draft.operation === 'image.edit';
     const limit = role ? 1 : maxReferences(model, draft.operation);
     const session = getSession()?.workspace;
     const targetPage = key();
+    const operation = draft.operation;
+    const binding = asset => role ? 'role:' + role : 'asset:' + asset.id;
+    const updates = referenceUpdates.get(draft) ?? new Map();
+    referenceUpdates.set(draft, updates);
+    const sameDraft = () => getSession()?.workspace === session && drafts[targetPage] === draft && draft.operation === operation;
+    const uploadSlot = limit === 1 ? (role ? 'upload:role:' + role : 'upload:source') : null;
     const add = async (files, existing) => {
+      if (!sameDraft()) return;
       if (refs.length + (existing ? 1 : files.length) > limit && limit !== 1) throw new Error('此工作流最多接受 ' + limit + ' 个素材。');
-      const items = [];
-      if (existing) items.push(existing);
-      else for (const file of limit === 1 ? files.slice(0, 1) : files) items.push(await upload(file, kind));
-      if (getSession()?.workspace !== session || drafts[targetPage] !== draft) return;
-      if (role) draft.roles[role] = items[0];
-      else draft.refs = limit === 1 ? items : [...draft.refs, ...items].filter((item, index, all) => all.findIndex(row => row.id === item.id) === index).slice(0, limit);
-      saveDraft();
-      if (targetPage === key()) { previewID = ''; renderComposer(); }
+      const token = Symbol();
+      const selection = uploadSlot ?? token;
+      updates.set(selection, token);
+      const isCurrent = () => sameDraft() && updates.get(selection) === token;
+      try {
+        const items = [];
+        if (existing) items.push(existing);
+        else for (const file of limit === 1 ? files.slice(0, 1) : files) {
+          if (!isCurrent()) return;
+          items.push(await upload(file, kind));
+        }
+        if (!items.length || !isCurrent()) return;
+        if (role) {
+          updates.delete(binding(items[0]));
+          slots[role] = items[0];
+        } else if (limit === 1) {
+          if (draft.refs[0]) updates.delete(binding(draft.refs[0]));
+          draft.refs = items;
+        } else draft.refs = [...draft.refs, ...items].filter((item, index, all) => all.findIndex(row => row.id === item.id) === index).slice(0, limit);
+        initializeInputs(draft);
+        saveDraft(targetPage);
+        if (targetPage === key()) { hideRecentPreview = true; renderComposer(); }
+      } catch (error) {
+        if (isCurrent()) throw error;
+      } finally {
+        if (updates.get(selection) === token) updates.delete(selection);
+      }
     };
     const mediaType = kind === 'video' ? '.mp4,.mov,.m4v,video/mp4,video/quicktime' : 'image/*,.heic,.heif';
     box.append(node('strong', name), actions(buildFileInput(kind === 'video' ? '上传视频' : '上传图片', mediaType, add, limit > 1),
-      button('从素材库选', action(() => pickMedia(kind, item => add([], item))))));
+      button('从素材库选', action(() => pickMedia(kind, item => add([], item), () => sameDraft() && key() === targetPage)))));
     box.addEventListener('dragover', event => { event.preventDefault(); box.classList.add('is-over'); });
     box.addEventListener('dragleave', () => box.classList.remove('is-over'));
     box.addEventListener('drop', async event => {
       event.preventDefault(); box.classList.remove('is-over');
       try { await add([...event.dataTransfer.files]); } catch (error) { toast(error.message, true); }
     });
-    if (draft.operation === 'video.keyframes' && !role) box.append(node('small', '按顺序添加首帧和尾帧。可用上下箭头调换。'));
+    if (numbered && refs.length) box.append(node('small', '用卡片图号引用素材。可直接把图号插入提示词。'));
+    group.dataset.inputRole = role || 'main';
+    if (role && slots === draft.keyframes) {
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', name);
+    }
     group.append(box);
     for (const [index, ref] of refs.entries()) {
       const entry = node('div', null, 'reference'), info = node('div');
-      const ordinal = draft.operation === 'video.keyframes' ? (index === 0 ? '首帧' : '尾帧') : (limit > 1 ? '参考图 ' + (index + 1) : '');
+      const ordinal = numbered ? '参考图 ' + ref.referenceNumber : limit > 1 ? '参考图 ' + (index + 1) : '';
       info.append(node('strong', ref.name, 'ref-name'), node('small', [ordinal, sizeLabel(ref)].filter(Boolean).join(' · ')));
       const thumb = ref.kind === 'image' ? mediaElement(ref, true) : node('span', '▷', 'media-icon');
       entry.append(thumb, info);
@@ -474,20 +929,56 @@
       const up = button('↑', () => swap(-1)), down = button('↓', () => swap(1));
       up.setAttribute('aria-label', '向前移动参考图'); down.setAttribute('aria-label', '向后移动参考图');
       up.disabled = index === 0; down.disabled = index === refs.length - 1;
-      const replace = updated => {
-        if (role) draft.roles[role] = updated;
-        else draft.refs.splice(index, 1, updated);
-        saveDraft(); renderComposer();
+      const beginUpdate = () => {
+        const slot = binding(ref);
+        const token = Symbol();
+        updates.set(slot, token);
+        const position = () => role ? (slots[role]?.id === ref.id ? 0 : -1)
+          : draft.refs.findIndex(item => item.id === ref.id);
+        const isCurrent = () => updates.get(slot) === token && sameDraft() && position() >= 0;
+        const apply = (updated, append = false) => {
+          if (!isCurrent()) return;
+          if (append) {
+            if (!mediaOperations.has(draft.operation) || draft.refs.length >= maxReferences(model, draft.operation)) {
+              throw new Error('当前工作流没有新的蒙版参考位。');
+            }
+            draft.refs.push(updated);
+          } else if (role) slots[role] = updated;
+          else draft.refs.splice(position(), 1, { ...updated, referenceNumber: ref.referenceNumber });
+          initializeInputs(draft);
+          saveDraft(targetPage);
+          if (key() === targetPage) renderComposer();
+        };
+        const finish = () => { if (updates.get(slot) === token) updates.delete(slot); };
+        return { apply, isCurrent, finish };
       };
       const prepare = ref.kind === 'image' ? select('_prepare', [['', '缩放参考图'], ...imagePrep], '', action(async event => {
-        const preset = event.target.value;
-        if (preset) replace(await studio('prepare', { id: ref.id, preset }));
+        const input = event.target, preset = input.value;
+        if (!preset) return;
+        const { apply, isCurrent, finish } = beginUpdate();
+        try { if (isCurrent()) apply(await studio('prepare', { id: ref.id, preset })); }
+        catch (error) { if (isCurrent()) throw error; }
+        finally { finish(); input.value = ''; }
       })) : null;
       prepare?.setAttribute('aria-label', '处理参考图片尺寸');
+      const insert = numbered ? button('插入' + ordinal, () => {
+        const input = form.elements.prompt;
+        if (!input) return;
+        const text = '[' + ordinal + ']';
+        if (input.value.length - (input.selectionEnd - input.selectionStart) + text.length > input.maxLength) {
+          toast('提示词已达长度上限。', true); return;
+        }
+        input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+        input.focus();
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }) : null;
       entry.append(actions(button('预览', () => inspect(ref)), !role && limit > 1 ? up : null, !role && limit > 1 ? down : null, prepare,
-        ref.kind === 'image' && model?.id === 'qwen-image-2.1' ? button('标注', () => annotate(ref, replace)) : null,
+        ref.kind === 'image' && model?.id === 'qwen-image-2.1' ? button('标注', () => annotate(ref, beginUpdate)) : null,
+        insert,
         button('移除', () => {
-          if (role) delete draft.roles[role]; else draft.refs.splice(index, 1);
+          updates.delete(binding(ref));
+          if (uploadSlot) updates.delete(uploadSlot);
+          if (role) delete slots[role]; else draft.refs.splice(index, 1);
           saveDraft(); renderComposer();
         })));
       list.append(entry);
@@ -496,43 +987,80 @@
     return group;
   }
 
-  async function submitDraft(target, trigger, error) {
-    if (busyToken || target !== form || !activeDraft.installation) return;
-    updateForm();
-    const draftKey = key();
-    const current = activeDraft, isTemplate = page === 'template', upside = page === 'upscale';
-    const token = { draft: draftKey, workspace: getSession()?.workspace };
-    busyToken = token;
-    trigger.disabled = true; trigger.textContent = '正在提交…'; error.hidden = true;
-    const media = mediaOperations.has(current.operation) && !isTemplate ? current.refs.map(item => item.id) : [];
-    const payload = { ...current.params, requestID: createID(), installation: current.installation,
-      operation: isTemplate ? 'image.edit' : current.operation, prompt: current.prompt, media };
+  function composerRequest(draft, prompt) {
+    const isTemplate = page === 'template';
+    const media = mediaOperations.has(draft.operation) && !isTemplate ? inputAssets(draft).map(item => item.id) : [];
+    const payload = { ...draft.params, installation: draft.installation,
+      operation: isTemplate ? 'image.edit' : draft.operation, prompt, media };
+    if (payload.seedVR2Size === 'manual') delete payload.seedVR2Size;
     if (isTemplate) {
       payload.template = templateID;
-      payload.roles = Object.fromEntries(Object.entries(current.roles).map(([role, asset]) => [role, asset.id]));
+      payload.roles = Object.fromEntries(Object.keys(draft.roles).sort().map(role => [role, draft.roles[role].id]));
     }
     if (payload.expansion !== undefined) payload.expansion = Number(payload.expansion);
     if (payload.zImageBudget !== undefined) payload.zImageBudget = Number(payload.zImageBudget);
+    return payload;
+  }
+  function submittedInputs(payload) {
+    return JSON.stringify(Object.fromEntries(Object.keys(payload).sort().map(name => [name, payload[name]])));
+  }
+  function currentSubmission() {
+    const draft = composerPages.includes(page) ? drafts[key()] : null;
+    const submission = draft?.submission;
+    if (!submission?.requestID) return null;
+    const { prompt, missing } = resolveInstructions(draft, page === 'template');
+    return !missing.length && submission.inputs === submittedInputs(composerRequest(draft, prompt)) ? submission : null;
+  }
+  async function submitDraft(target, error, instruction) {
+    if (busyToken || target !== form || !activeDraft.installation) return;
+    const draftKey = key(), current = activeDraft, requestID = createID();
+    const workspace = getSession()?.workspace;
+    const token = { requestID };
+    busyToken = token;
+    refreshComposerSubmission();
+    error.hidden = true;
+    const payload = composerRequest(current, instruction);
+    const previous = current.submission;
+    const submission = { requestID, inputs: submittedInputs(payload) };
+    current.submission = submission;
+    // The Mac can accept the request before the browser gets the response.
+    saveDraft(draftKey);
+    renderPreview();
     try {
       let created;
-      try { created = await studio('submit', payload); }
-      catch (error) { if (!(error instanceof TypeError)) throw error; created = await studio('submit', payload); }
-      if (getSession()?.workspace !== token.workspace) return;
-      previewID = created[0]?.id; previewKey = null;
-      jobs = [...created, ...jobs.filter(job => !created.some(entry => entry.id === job.id))];
+      const request = { ...payload, requestID };
+      try { created = await studio('submit', request); }
+      catch (error) { if (!(error instanceof TypeError)) throw error; created = await studio('submit', request); }
+      if (getSession()?.workspace !== workspace) return;
+      if (currentSubmission() === submission && !(canvasTask?.requestID === requestID && canvasTask.job)) {
+        canvasTask = { requestID, job: created[0] };
+      }
+      // An older poll may still be waiting for its response without the new job.
+      jobReply = jobRequest;
+      if (page !== 'jobs' || jobScope !== 'host') {
+        jobs = [...created.filter(entry => !jobs.some(job => job.id === entry.id)), ...jobs];
+      }
       renderPreview();
-      if (window.matchMedia('(max-width: 720px)').matches && key() === draftKey) {
+      if (window.matchMedia('(max-width: 720px)').matches && currentSubmission() === submission) {
         const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
         $(page).querySelector('.canvas')?.scrollIntoView({ block: 'start', behavior });
       }
       toast(created.length > 1 ? '已提交创作与后续超分。' : '已提交到 Mac 的任务队列。');
-      refreshJobs();
+      refreshJobs().catch(() => {});
     } catch (failure) {
+      if (getSession()?.workspace !== workspace) return;
+      if (failure.status >= 400 && failure.status < 500 && drafts[draftKey] === current && current.submission === submission) {
+        current.submission = previous;
+        saveDraft(draftKey);
+      }
       error.textContent = failure.message || '任务提交失败。'; error.hidden = false;
       toast(error.textContent, true);
     } finally {
       if (busyToken === token) busyToken = null;
-      trigger.disabled = false; trigger.textContent = isTemplate ? '运行模板 ↗' : upside ? '提交超分 ↗' : '开始生成 ↗';
+      if (getSession()?.workspace === workspace && composerPages.includes(page)) {
+        refreshComposerSubmission?.();
+        renderPreview();
+      }
     }
   }
 
@@ -577,43 +1105,66 @@
   }
   function jobProgress(job) {
     const meter = node('progress');
-    meter.max = job.total > 0 ? job.total : 1;
-    if (job.total > 0 && job.completed >= 0) meter.value = Math.min(job.total, job.completed);
     meter.setAttribute('aria-label', '任务进度');
+    updateJobProgress(meter, job);
     return meter;
   }
+  function updateJobProgress(meter, job) {
+    const max = job.total > 0 ? job.total : 1;
+    if (meter.max !== max) meter.max = max;
+    const value = job.total > 0 && job.completed >= 0 ? Math.min(job.total, job.completed) : null;
+    if (value === null) meter.removeAttribute('value');
+    else if (!meter.hasAttribute('value') || meter.value !== value) meter.value = value;
+  }
   function renderPreview() {
-    if (!['create', 'upscale', 'template'].includes(page)) return;
+    if (!composerPages.includes(page)) return;
     const panel = $(page).querySelector('[data-preview]');
-    if (!panel || !activeDraft) return;
+    if (!panel || !activeDraft || activeDraft !== drafts[key()]) return;
     const ref = page === 'template' ? Object.values(activeDraft.roles)[0]
-      : mediaOperations.has(activeDraft.operation) ? activeDraft.refs[0] : null;
-    const inScope = job => page === 'template' ? job.label?.includes('创作模板') : job.operation === activeDraft.operation;
-    const selected = previewID === '' ? null : jobs.find(job => job.id === previewID) || (ref ? null : jobs.find(inScope));
-    const hash = JSON.stringify([selected?.id, selected?.state, selected?.position, selected?.completed,
-      selected?.total, selected?.phase, selected?.livePreview, ref?.id, jobScope]);
+      : mediaOperations.has(activeDraft.operation) ? inputAssets(activeDraft)[0] : null;
+    const requestID = currentSubmission()?.requestID;
+    const inScope = job => page === 'template' ? job.template === templateID
+      : !job.template && job.operation === activeDraft.operation;
+    const recent = requestID || ref || hideRecentPreview ? null
+      : jobs.find(job => job.state === 'succeeded' && job.output && inScope(job));
+    const matched = canvasTask?.requestID === requestID ? canvasTask?.job : undefined;
+    const selected = requestID ? matched : recent;
+    const waiting = requestID && !selected;
+    const submitting = waiting && busyToken?.requestID === requestID;
+    const unavailable = waiting && matched === null && !submitting;
+    const waitingStatus = waiting && (submitting ? '正在提交…' : unavailable ? '未找到本次任务' : '正在查询本次任务…');
+    const hash = JSON.stringify([requestID, waitingStatus, selected?.id, selected?.state, selected?.position,
+      selected?.completed, selected?.total, selected?.phase, selected?.livePreview, selected?.output?.url, selected?.error, ref?.id]);
     if (hash === previewKey) return;
     previewKey = hash;
-    const sample = !selected && !ref && page === 'create' && activeDraft.operation === 'image.generate';
-    const title = node('div', null, 'canvas-title'), name = node('h2', selected?.output ? '生成结果' : '画布预览');
+    const sample = !requestID && !selected && !ref && page === 'create' && activeDraft.operation === 'image.generate';
+    const title = node('div', null, 'canvas-title');
+    const name = node('h2', requestID ? (selected?.output ? '本次结果' : '本次任务') : recent ? '最近作品' : '画布预览');
     name.prepend(icon('frame'));
-    const status = selected ? states[selected.state] : sample ? '提示词示例' : ref ? '输入素材'
+    const status = selected ? states[selected.state] : waiting ? waitingStatus : sample ? '提示词示例' : ref ? '输入素材'
       : form.querySelector('input[type=file]') ? '等待素材' : '待生成';
     title.append(name, node('small', status));
     const canvas = node('div', null, 'preview');
     if (selected?.output) canvas.append(mediaElement(selected.output));
     else if (selected?.livePreview) canvas.append(mediaElement({ url: selected.livePreview, kind: 'image', name: '实时采样预览' }));
-    else if (ref) canvas.append(mediaElement(ref));
+    else if (ref && !waiting) canvas.append(mediaElement(ref));
     else if (sample) {
       canvas.classList.add('sample-photo');
       canvas.append(picture('/amber-study.webp', '琥珀色竖纹玻璃在石台上投下折射光影'));
     }
     else {
       const input = form.querySelector('input[type=file]'), video = activeDraft.operation.startsWith('video.');
-      const add = !selected && input ? button('选择' + (activeDraft.operation === 'video.upscale' ? '视频' : '图片'), () => input.click()) : null;
-      const heading = selected ? states[selected.state] : input ? '添加第一份素材' : '等待生成';
-      const detail = selected ? progressText(selected) : input ? '在画布中查看源素材和生成结果。' : '填写提示词并提交后，可在此查看进度和结果。';
-      canvas.append(emptyState(video ? 'video' : 'image', heading, detail, add));
+      const add = !requestID && !selected && input ? button('选择' + (activeDraft.operation === 'video.upscale' ? '视频' : '图片'), () => input.click()) : null;
+      const back = unavailable ? button('返回草稿预览', () => {
+        if (currentSubmission()?.requestID !== requestID) return;
+        delete activeDraft.submission;
+        hideRecentPreview = false;
+        saveDraft(); renderPreview();
+      }) : null;
+      const heading = selected ? states[selected.state] : waiting ? waitingStatus : input ? '添加第一份素材' : '等待生成';
+      const detail = selected ? progressText(selected) : waiting ? '任务进入 Mac 队列后，进度会显示在这里。'
+        : input ? '在画布中查看源素材和生成结果。' : '填写提示词并提交后，可在此查看进度和结果。';
+      canvas.append(emptyState(video ? 'video' : 'image', heading, detail, back || add));
     }
     const buttons = selected?.output ? actions(button('查看详情', () => inspect(selected.output, selected)),
       downloaded(selected.output), button('继续使用', () => reuseMedia(selected.output))) : selected && !terminal.has(selected.state) ?
@@ -625,29 +1176,25 @@
 
   function useInComposer(item, target) {
     const chosenPage = target.endsWith('.upscale') ? 'upscale' : 'create';
-    const model = catalog.models.find(row => row.id === drafts[chosenPage]?.model && row.operations.includes(target) && row.installations.length)
-      || catalog.models.find(row => row.operations.includes(target) && row.installations.length)
-      || catalog.models.find(row => row.operations.includes(target));
-    const oldPage = page;
-    page = chosenPage;
-    drafts[chosenPage] = draftDefaults(model, model?.installations[0], target);
-    drafts[chosenPage].refs = [item];
-    page = oldPage;
-    previewID = null; saveDraft(); $('media-dialog').close();
-    if (location.hash === '#' + chosenPage) renderComposer(); else location.hash = '#' + chosenPage;
+    const model = modelForOperation(target, drafts[chosenPage]?.model);
+    return offerDraftReuse(chosenPage, () => ({
+      ...draftDefaults(model, model?.installations[0], target), prompt: '', refs: [item]
+    }));
   }
   function reuseMedia(item) {
     const buttons = item.kind === 'video' ? [['视频超分', 'video.upscale']] :
       [['继续编辑', 'image.edit'], ['图生视频', 'video.image'], ['图片超分', 'image.upscale']];
-    showDialog('使用此素材', [actions(...buttons.map(([title, operation]) => button(title, () => useInComposer(item, operation))))]);
+    const options = buttons.map(([title, operation]) => button(title, action(() => useInComposer(item, operation))));
+    showDialog('使用此素材', [actions(...options)]);
   }
-  function inspect(item, job) {
+  function inspect(item, job, removeUpload) {
     const view = node('div', null, 'media-large');
     const output = item.kind === 'image' && item.url.endsWith(item.id) && job?.output
       ? { ...item, full: true } : item;
     const show = media => { view.replaceChildren(mediaElement(media)); };
     show(output);
     const controls = actions(downloaded(item), button('用作素材', () => reuseMedia(item)));
+    if (removeUpload) controls.append(button('移除上传素材', action(() => removeUpload(view)), 'ghost'));
     if (job?.comparison) {
       controls.prepend(button('查看原始输入', () => show({ ...job.comparison, name: '原始输入' })));
       if (job.lastFrame) controls.prepend(button('查看尾帧', () => show({ url: job.lastFrame, kind: 'image', name: '尾帧' })));
@@ -699,16 +1246,40 @@
     card.append(control, node('strong', title), node('small', sizeLabel(item)));
     return card;
   }
-  async function pickMedia(kind, onPick) {
-    const recent = await studio('library');
-    const items = [...recent.outputs.map(row => row.output), ...recent.uploads].filter(item => item?.kind === kind);
-    const gallery = node('div', null, 'gallery');
-    setChildren(gallery, items.length ? items.map(item => galleryCard(item, item.name, action(async () => {
-      await onPick(item); $('media-dialog').close();
-    }))) : [message('素材库中还没有这种素材。')]);
-    showDialog('选择素材', [gallery]);
+  async function pickMedia(kind, onPick, isCurrent) {
+    const version = ++pickerVersion;
+    const current = () => version === pickerVersion && isCurrent();
+    const first = await fetchLibraryPage('own');
+    if (!current()) return;
+    const gallery = node('div', null, 'gallery'), controls = actions();
+    const visible = new Map();
+    const append = page => {
+      for (const item of [...page.outputs.map(row => row.output), ...page.uploads]) {
+        if (item?.kind !== kind || visible.has(item.id)) continue;
+        visible.set(item.id, galleryCard(item, item.name, action(async () => {
+          if (!current()) return;
+          await onPick(item);
+          if (gallery.isConnected && current()) $('media-dialog').close();
+        })));
+      }
+      setChildren(gallery, visible.size ? [...visible.values()] : [message('这个分类暂时没有素材。')]);
+      setChildren(controls, [page.nextCursor ? button('加载更多', action(async () => {
+        let next;
+        try { next = await fetchLibraryPage('own', page.nextCursor); }
+        catch (error) {
+          if (!gallery.isConnected || !current()) return;
+          if (error.status !== 409) throw error;
+          next = await fetchLibraryPage('own');
+          visible.clear();
+          if (gallery.isConnected && current()) toast('素材库已变化，已重新加载。');
+        }
+        if (gallery.isConnected && current()) append(next);
+      })) : null]);
+    };
+    append(first);
+    showDialog('选择素材', [gallery, controls]);
   }
-  function annotate(ref, replace) {
+  function annotate(ref, beginUpdate) {
     const board = node('div', null, 'paint-board'), image = mediaElement(ref), canvas = node('canvas');
     const context = canvas.getContext('2d'), points = [];
     let stroke;
@@ -738,22 +1309,22 @@
     board.append(image, canvas);
     const save = mask => action(async () => {
       if (!points.length || !image.naturalWidth) throw new Error('请先在图上画出编辑区域。');
+      const { apply, isCurrent, finish } = beginUpdate();
       const out = node('canvas'); out.width = canvas.width; out.height = canvas.height;
       const target = out.getContext('2d');
       if (mask) { target.fillStyle = '#000'; target.fillRect(0, 0, out.width, out.height); }
       else target.drawImage(image, 0, 0);
       draw(target, mask ? '#fff' : '#ff4b4b');
-      const blob = await new Promise(resolve => out.toBlob(resolve, 'image/png'));
-      if (!blob) throw new Error('无法生成标注。');
-      const stored = await upload(new File([blob], mask ? '蒙版.png' : '标注.png', { type: 'image/png' }), 'image');
-      if (mask && !mediaOperations.has(activeDraft.operation)) throw new Error('请先切换到参考编辑。');
-      if (mask && page !== 'template') {
-        if (activeDraft.refs.length >= maxReferences(models().find(model => model.id === activeDraft.model), activeDraft.operation)) {
-          throw new Error('当前工作流没有新的蒙版参考位。');
-        }
-        activeDraft.refs.push(stored); saveDraft(); renderComposer();
-      } else replace(stored);
-      $('media-dialog').close();
+      try {
+        const blob = await new Promise(resolve => out.toBlob(resolve, 'image/png'));
+        if (!isCurrent()) return;
+        if (!blob) throw new Error('无法生成标注。');
+        const stored = await upload(new File([blob], mask ? '蒙版.png' : '标注.png', { type: 'image/png' }), 'image');
+        apply(stored, mask);
+        if (board.isConnected && $('media-dialog').open) $('media-dialog').close();
+      } catch (error) {
+        if (isCurrent()) throw error;
+      } finally { finish(); }
     });
     showDialog('标注参考图', [board, actions(button('撤销笔画', () => {
       points.pop(); context.clearRect(0, 0, canvas.width, canvas.height); draw(context, '#ff4b4b');
@@ -772,19 +1343,24 @@
     await refreshJobs();
     if (page === 'library') await renderLibrary();
   }
-  async function reuseJob(job) {
-    const recipe = await studio('reuse', { id: job.id });
-    const target = recipe.template ? 'template/' + recipe.template : recipe.operation.endsWith('.upscale') ? 'upscale' : 'create';
-    const available = await studio('library');
-    const entries = [...available.uploads, ...available.outputs.map(row => row.output)];
-    const byID = id => entries.find(item => item?.id === id);
-    const { installation, operation, prompt, media, roles, template, ...params } = recipe;
-    const model = catalog.models.find(row => row.installations.some(item => item.id === installation));
-    drafts[target] = { model: model?.id || '', installation, operation, prompt, params,
-      refs: (media || []).map(byID).filter(Boolean),
-      roles: Object.fromEntries(Object.entries(roles || {}).map(([role, id]) => [role, byID(id)]).filter(([, item]) => item)) };
-    previewID = null; saveDraft();
-    if (location.hash === '#' + target) renderComposer(); else location.hash = '#' + target;
+  function reuseJob(job) {
+    const target = job.template ? 'template/' + job.template : job.operation.endsWith('.upscale') ? 'upscale' : 'create';
+    return offerDraftReuse(target, async () => {
+      const { installation, operation, prompt, media, roles, template, referenceAssets = [], referenceOrder, missingReferences, ...params } =
+        await studio('reuse', { id: job.id });
+      const byID = new Map(referenceAssets.map(asset => [asset.id.toLowerCase(), asset]));
+      const find = id => typeof id === 'string' ? byID.get(id.toLowerCase()) : undefined;
+      const model = catalog.models.find(row => row.installations.some(item => item.id === installation));
+      const inputs = (referenceOrder ?? media ?? []).map(find);
+      const keyframes = operation === 'video.keyframes'
+        ? Object.fromEntries(keyframeSlots.map(([role], index) => [role, inputs[index]])) : undefined;
+      const numbered = !template && operation === 'image.edit';
+      const refs = keyframes ? [] : inputs.flatMap((asset, index) =>
+        asset ? [numbered ? { ...asset, referenceNumber: index + 1 } : asset] : []);
+      return { model: model?.id || '', installation, operation, prompt, params, missingReferences,
+        refs, keyframes, nextReferenceNumber: numbered ? inputs.length + 1 : undefined,
+        roles: Object.fromEntries(Object.entries(roles || {}).map(([role, id]) => [role, find(id)]).filter(([, item]) => item)) };
+    });
   }
   function renderJobs() {
     if (page !== 'jobs') return;
@@ -795,71 +1371,153 @@
     if (jobFilter === 'failed') selected = selected.filter(job => ['failed', 'cancelled', 'interrupted'].includes(job.state));
     const active = jobs.filter(job => !terminal.has(job.state)).length;
     const done = jobs.filter(job => job.state === 'succeeded').length;
-    const hash = JSON.stringify([jobFilter, jobScope, jobs.length, active, done, selected]);
-    if (hash === jobKey) return;
-    jobKey = hash;
-    setTabs($('job-filters'), [['all', '全部', false, jobs.length], ['active', '进行中', false, active],
-      ['done', '已完成', false, done], ['failed', '已停止', false, jobs.length - active - done]], jobFilter, filter => {
-      jobFilter = filter; renderJobs();
-    });
-    const scope = manager ? button(jobScope === 'own' ? '查看 Mac / API 任务' : '返回此浏览器任务', action(async () => {
-      jobScope = jobScope === 'own' ? 'host' : 'own'; scopeVersion++; jobs = []; jobKey = null; renderJobs();
-      await refreshJobs();
-    })) : null;
-    setChildren($('job-options'), [scope, $('refresh') || button('刷新', action(refreshJobs))]);
+    const tabsKey = JSON.stringify([jobFilter, jobs.length, active, done]);
+    if (tabsKey !== jobTabsKey) {
+      jobTabsKey = tabsKey;
+      setTabs($('job-filters'), [['all', '全部', false, jobs.length], ['active', '进行中', false, active],
+        ['done', '已完成', false, done], ['failed', '已停止', false, jobs.length - active - done]], jobFilter, filter => {
+        jobFilter = filter; renderJobs();
+      });
+    }
+    const optionsKey = JSON.stringify([manager, jobScope]);
+    if (optionsKey !== jobOptionsKey) {
+      jobOptionsKey = optionsKey;
+      const scope = manager ? button(jobScope === 'own' ? '查看 Mac / API 任务' : '返回此浏览器任务', action(async () => {
+        jobScope = jobScope === 'own' ? 'host' : 'own'; scopeVersion++; jobs = []; renderJobs();
+        await refreshJobs();
+      })) : null;
+      setChildren($('job-options'), [scope, $('refresh')]);
+    }
     $('job-status').hidden = selected.length > 0;
-    if (!selected.length) {
+    const emptyKey = selected.length ? null : JSON.stringify([jobFilter, jobScope, jobs.length]);
+    if (emptyKey && emptyKey !== jobEmptyKey) {
       const own = jobScope === 'own';
       $('job-status').replaceChildren(jobs.length
         ? emptyState('jobs', '没有符合此筛选的任务', '', button('查看全部任务', () => { jobFilter = 'all'; renderJobs(); }))
         : emptyState('jobs', '队列中还没有任务', own ? '提交创作后，可以在这里查看进度、下载和复用结果。' : 'Mac 与本地 API 的任务会显示在这里。',
           own ? link('去创作', '#create', 'button') : null));
     }
-    setChildren($('job-list'), selected.map(job => {
-      const row = node('li', null, 'card'), left = node('div', null, 'job-info');
-      const title = node('h3', jobTitle(job));
-      const time = new Date(job.created).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-      const stateTag = node('span', states[job.state] || job.state, 'tag');
-      stateTag.dataset.state = job.state;
-      left.append(title, actions(stateTag, node('small', [job.source, job.model, time].filter(Boolean).join(' · '))));
-      if (!terminal.has(job.state)) {
-        left.append(node('p', progressText(job)));
-        left.append(jobProgress(job));
-      } else if (job.state === 'succeeded') {
-        left.append(node('p', [sizeLabel(job), job.elapsed > 0 ? job.elapsed.toFixed(1) + ' 秒' : '', job.route].filter(Boolean).join(' · ')));
+    jobEmptyKey = emptyKey;
+    const list = $('job-list'), focused = document.activeElement;
+    const selectedIDs = new Set(selected.map(job => job.id));
+    for (const [id, row] of jobRows) {
+      if (!selectedIDs.has(id)) { row.element.remove(); jobRows.delete(id); }
+    }
+    let restoreFocus = list.contains(focused) ? focused : null;
+    for (const [index, job] of selected.entries()) {
+      let row = jobRows.get(job.id);
+      const signature = JSON.stringify([job.state, jobTitle(job), job.source, job.model, job.created, job.operation,
+        job.width, job.height, job.state === 'succeeded' ? job.elapsed : null, job.route, job.error, job.output,
+        job.canDelete, job.deleteBlockedReason]);
+      if (row?.signature !== signature) {
+        const replacement = buildJobRow(job);
+        if (row?.element.contains(focused)) {
+          restoreFocus = [...replacement.element.querySelectorAll('button, a')].find(item => item.textContent === focused.textContent);
+        }
+        row?.element.remove();
+        row = replacement; row.signature = signature;
+        jobRows.set(job.id, row);
       }
-      if (job.error) left.append(node('p', job.error, 'job-error'));
-      const buttons = actions(job.output ? button('查看结果', () => inspect(job.output, job)) : null, job.output && downloaded(job.output));
-      if (terminal.has(job.state)) {
-        buttons.append(button('复用设置', action(() => reuseJob(job))), button('删除记录', action(() => mutateJob('delete', job, '删除这项任务记录？')), 'ghost'));
-      } else if (!['cancelling', 'cleanup_pending'].includes(job.state)) buttons.append(button('取消', action(() => mutateJob('cancel', job)), 'action-danger'));
-      const thumb = node('div', null, 'job-thumb');
-      thumb.append(job.output?.kind === 'image' ? mediaElement(job.output, true) : icon(job.operation.startsWith('video.') ? 'video' : 'image'));
-      row.append(thumb, left, buttons);
-      return row;
-    }));
+      row.job = job;
+      if (row.meter) {
+        const detail = progressText(job);
+        if (row.detail.textContent !== detail) row.detail.textContent = detail;
+        updateJobProgress(row.meter, job);
+      }
+      if (list.children[index] !== row.element) list.insertBefore(row.element, list.children[index] ?? null);
+    }
+    if (restoreFocus?.isConnected && document.activeElement !== restoreFocus) restoreFocus.focus({ preventScroll: true });
   }
 
-  async function renderLibrary() {
+  function buildJobRow(job) {
+    const row = { job, element: node('li', null, 'card') };
+    const left = node('div', null, 'job-info');
+    const time = new Date(job.created).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const stateTag = node('span', states[job.state] || job.state, 'tag');
+    stateTag.dataset.state = job.state;
+    left.append(node('h3', jobTitle(job)), actions(stateTag, node('small', [job.source, job.model, time].filter(Boolean).join(' · '))));
+    if (!terminal.has(job.state)) {
+      row.detail = node('p');
+      row.meter = jobProgress(job);
+      left.append(row.detail, row.meter);
+    } else if (job.state === 'succeeded') {
+      left.append(node('p', [sizeLabel(job), job.elapsed > 0 ? job.elapsed.toFixed(1) + ' 秒' : '', job.route].filter(Boolean).join(' · ')));
+    }
+    if (job.error) left.append(node('p', job.error, 'job-error'));
+    const buttons = actions(job.output ? button('查看结果', () => inspect(row.job.output, row.job)) : null,
+      job.output && downloaded(job.output));
+    if (terminal.has(job.state)) {
+      const remove = button('删除记录', action(() => mutateJob('delete', row.job, '删除这项任务记录？')), 'ghost');
+      remove.disabled = job.canDelete === false;
+      if (remove.disabled && job.deleteBlockedReason) left.append(node('small', job.deleteBlockedReason));
+      buttons.append(button('复用设置', action(() => reuseJob(row.job))), remove);
+    } else if (!['cancelling', 'cleanup_pending'].includes(job.state)) {
+      buttons.append(button('取消', action(() => mutateJob('cancel', row.job)), 'action-danger'));
+    }
+    const thumb = node('div', null, 'job-thumb');
+    thumb.append(job.output?.kind === 'image' ? mediaElement(job.output, true) : icon(job.operation.startsWith('video.') ? 'video' : 'image'));
+    row.element.append(thumb, left, buttons);
+    return row;
+  }
+
+  function fetchLibraryPage(scope, cursor) {
+    const query = new URLSearchParams();
+    if (scope === 'host') query.set('scope', 'host');
+    if (cursor) query.set('cursor', cursor);
+    const parameters = query.toString();
+    return studio('library' + (parameters ? '?' + parameters : ''));
+  }
+  async function renderLibrary(scope = libraryScope, cursor) {
     const workspace = getSession()?.workspace;
-    const scope = libraryScope;
-    const view = await studio('library' + (scope === 'host' ? '?scope=host' : ''));
-    if (page !== 'library' || getSession()?.workspace !== workspace || scope !== libraryScope) return;
-    library = view;
+    const previousScope = libraryScope;
+    const switching = scope !== previousScope;
+    const version = switching ? ++libraryScopeVersion : libraryScopeVersion;
+    const request = ++libraryRequest;
+    const isCurrent = () => page === 'library' && getSession()?.workspace === workspace &&
+      version === libraryScopeVersion && previousScope === libraryScope && (switching || request === libraryRequest);
+    let append = Boolean(cursor);
+    let view;
+    try { view = await fetchLibraryPage(scope, cursor); }
+    catch (error) {
+      if (!isCurrent()) return;
+      if (!cursor || error.status !== 409) throw error;
+      view = await fetchLibraryPage(scope);
+      append = false;
+      if (isCurrent()) toast('素材库已变化，已重新加载。');
+    }
+    if (!isCurrent()) return;
+    libraryScope = scope;
+    if (append) {
+      const join = (current, next) => [...new Map([...current, ...next].map(item => [item.id, item])).values()];
+      library = { outputs: join(library.outputs, view.outputs), uploads: join(library.uploads, view.uploads), nextCursor: view.nextCursor };
+    } else library = view;
     renderGallery();
+  }
+  function draftUsesUpload(collection, id) {
+    const { preserved, ...current } = collection;
+    return [...Object.values(current), ...Object.values(preserved || {}).flat()].some(draft =>
+      (draft.refs || []).some(reference => reference.id === id) ||
+      Object.values(draft.keyframes || {}).some(reference => reference?.id === id) ||
+      Object.values(draft.roles || {}).some(reference => reference?.id === id));
   }
   function renderGallery() {
     const manager = getSession()?.canManage === true;
+    const scope = libraryScope;
+    const isOwn = scope === 'own';
+    const libraryFilter = libraryFilters[scope];
     const add = buildFileInput('导入素材', 'image/*,.heic,.heif,video/mp4,video/quicktime,.mov,.m4v,.mp4', async files => {
       for (const file of files) await upload(file, /\.(mov|m4v|mp4)$/i.test(file.name) ? 'video' : 'image');
       await renderLibrary();
       toast('已添加到素材库。');
     }, true);
-    setChildren($('library-options'), [manager ? button(libraryScope === 'own' ? '查看 Mac 结果' : '返回我的素材', action(async () => {
-      libraryScope = libraryScope === 'own' ? 'host' : 'own'; await renderLibrary();
-    })) : null, libraryScope === 'own' ? add : null]);
-    setTabs($('library-filters'), [['all', '全部'], ['image', '图片'], ['video', '视频'], ['uploads', '已上传', libraryScope === 'host']],
-      libraryFilter, filter => { libraryFilter = filter; renderGallery(); });
+    setChildren($('library-options'), [manager ? button(isOwn ? '查看 Mac 结果' : '返回我的素材',
+      action(() => renderLibrary(isOwn ? 'host' : 'own'))) : null, isOwn ? add : null]);
+    setTabs($('library-filters'), [['all', '全部'], ['image', '图片'], ['video', '视频'], ['uploads', '已上传', !isOwn]],
+      libraryFilter, filter => {
+        if (libraryScope !== scope) return;
+        libraryFilters[scope] = filter;
+        renderGallery();
+      });
     const items = [];
     if (libraryFilter !== 'uploads') {
       for (const job of library.outputs) {
@@ -871,13 +1529,31 @@
       }
     }
     for (const asset of library.uploads) {
-      if (['all', 'uploads', asset.kind].includes(libraryFilter)) items.push(galleryCard(asset, asset.name, () => inspect(asset)));
+      if (!['all', 'uploads', asset.kind].includes(libraryFilter)) continue;
+      const workspace = getSession()?.workspace;
+      items.push(galleryCard(asset, asset.name, () => inspect(asset, null, async view => {
+        if (getSession()?.workspace !== workspace) return;
+        const checkUnused = () => {
+          const saved = readStoredDrafts(workspace);
+          if (draftUsesUpload(drafts, asset.id) || draftUsesUpload(saved, asset.id)) {
+            throw new Error('此素材仍被草稿使用。请先在草稿中移除引用。');
+          }
+        };
+        checkUnused();
+        if (!confirm('移除这份上传素材？仍被任务使用的素材会保留。')) return;
+        checkUnused();
+        await studio('remove-upload', { id: asset.id });
+        if (getSession()?.workspace !== workspace) return;
+        if (view.isConnected && $('media-dialog').open) $('media-dialog').close();
+        if (page === 'library') await renderLibrary();
+        toast('已移除上传素材。');
+      })));
     }
-    const isOwn = libraryScope === 'own';
     const empty = () => emptyState('library', libraryFilter === 'all' ? '素材库还是空的' : '这个分类还没有素材',
       isOwn ? '导入图片或视频，生成的作品也会保存在这里。' : 'Mac 和本地 API 的创作结果会出现在这里。',
       isOwn ? button('导入素材', () => add.querySelector('input').click()) : null);
     setChildren($('library-list'), items.length ? items : [empty()]);
+    setChildren($('library-more'), [library.nextCursor ? button('加载更多', action(() => renderLibrary(scope, library.nextCursor))) : null]);
   }
 
   function posewearShowcase(app) {
@@ -967,18 +1643,15 @@
   }
   function selectInstallation(model, installation, upside) {
     const target = upside ? 'upscale' : 'create';
-    const old = page;
-    page = target;
-    drafts[target] = draftDefaults(model, installation);
-    page = old;
-    previewID = null; saveDraft(); location.hash = '#' + target;
+    const operation = model.operations.find(item => item.endsWith('.upscale') === upside);
+    return offerDraftReuse(target, () => draftDefaults(model, installation, operation));
   }
   async function modelCommand(name, payload, notice) {
     await host(name, payload);
     if (notice) toast(notice);
     await refreshDevices();
   }
-  function showModels() {
+  function showModels(requestedModel) {
     if (page !== 'models') return;
     const target = $('models'), currentOpen = new Set([...target.querySelectorAll('details[open]')].map(row => row.dataset.id));
     const admin = getSession()?.canManage === true;
@@ -1004,7 +1677,7 @@
     const installedFirst = [...catalog.models].sort((a, b) => Number(!!b.installations.length) - Number(!!a.installations.length));
     for (const model of installedFirst) {
       const details = node('details'); details.dataset.id = model.id;
-      details.open = currentOpen.has(model.id);
+      details.open = model.id === requestedModel || currentOpen.has(model.id);
       const summary = node('summary', null, 'model-summary');
       const state = node('small', model.installations.length ? model.installations.length + ' 个安装' : '未安装');
       if (model.installations.length) state.className = 'installed';
@@ -1014,7 +1687,7 @@
         const row = node('div', null, 'model-row');
         row.append(node('div', installation.name + (installation.turbo ? ' · Turbo 8 步' : '')), actions(
           button(model.operations.every(value => value.endsWith('.upscale')) ? '用于超分' : '用于创作',
-            () => selectInstallation(model, installation, model.operations.every(value => value.endsWith('.upscale')))),
+            action(() => selectInstallation(model, installation, model.operations.every(value => value.endsWith('.upscale'))))),
           admin ? button('预加载', action(() => modelCommand('preload', { id: installation.id }, '模型已加载。'))) : null,
           admin ? button('设为 Mac 默认', action(() => modelCommand('selectModel', { id: installation.id }, '已在 Mac 上选定。'))) : null,
           admin && !installation.id.startsWith('configured-') ? button('取消登记', action(async () => {
@@ -1081,6 +1754,7 @@
     }
     filterModels();
     showDownload();
+    if (requestedModel) [...rows.children].find(row => row.dataset.id === requestedModel)?.scrollIntoView({ block: 'nearest' });
   }
   function settingRow(title, detail, ...options) {
     const row = node('div', null, 'model-row');
@@ -1106,29 +1780,34 @@
 
   function showSettings() {
     if (page !== 'settings') return;
-    const session = getSession(), admin = session?.canManage === true, status = devices || {};
+    const session = getSession(), admin = session?.canManage === true;
     const panel = node('div', null, 'models-section');
     const summary = node('section', null, 'card device-card');
     const metrics = node('div', null, 'metrics');
-    for (const [label, value] of [['Mac CPU', status.cpu], ['Mac GPU', status.gpu], ['App 驻留内存', formatBytes(status.resident)],
-      ['物理内存', formatBytes(status.memory)]]) {
+    const values = ['Mac CPU', 'Mac GPU', 'App 驻留内存', '物理内存'].map(label => {
       const tile = node('div', null, 'metric');
-      tile.append(node('small', label), node('b', typeof value === 'number' ? Math.round(value) + '%' : value || '—'));
+      const value = node('b');
+      tile.append(node('small', label), value);
       metrics.append(tile);
-    }
-    summary.append(node('h2', '运行状态'), metrics, node('p', (status.busy ? '推理中' : '队列空闲') +
-      ' · ' + (status.queue || 0) + ' 项等待' + (status.loadedModel ? ' · ' + status.loadedModel : ''), 'inline-note'));
+      return value;
+    });
+    const runState = node('p', null, 'inline-note');
+    summary.append(node('h2', '运行状态'), metrics, runState);
+    let release, releasing = false;
     if (admin) {
-      const release = button('释放模型内存', action(() => modelCommand('unload')));
-      release.disabled = !status.canUnload;
+      const unload = action(() => modelCommand('unload'));
+      release = button('释放模型内存', async event => {
+        releasing = true;
+        try { await unload(event); }
+        finally { releasing = false; release.disabled = !devices?.canUnload; }
+      });
       summary.append(actions(release, button('释放超分模型', action(() => modelCommand('releaseUpscaler')))));
     }
     const services = node('section', null, 'card device-card');
-    services.append(node('h2', '本地 API'), node('p', status.apiRunning
-      ? '已在 Mac 的 127.0.0.1:' + status.apiPort + ' 上运行，与网页共用任务队列。'
-      : 'Mac 上的脚本或 ComfyUI 可以通过本地 API 提交任务。', 'inline-note'));
-    if (admin && status.apiAvailable) services.append(actions(button(status.apiRunning ? '停止本地 API' : '启动本地 API',
-      action(() => modelCommand(status.apiRunning ? 'stopAPI' : 'startAPI')))));
+    const serviceState = node('p', null, 'inline-note');
+    services.append(node('h2', '本地 API'), serviceState);
+    const apiControl = admin ? button('', action(() => modelCommand(devices?.apiRunning ? 'stopAPI' : 'startAPI'))) : null;
+    if (apiControl) services.append(actions(apiControl));
     const identity = node('section', null, 'card device-card');
     identity.append(node('h2', '当前连接'), node('p', (session?.name || '浏览器') +
       (session?.direct ? ' · 局域网直连' : admin ? ' · 已授权管理 Mac' : ' · 已配对'), 'inline-note'));
@@ -1140,21 +1819,50 @@
       logout.id = 'logout'; identity.append(actions(logout));
     }
     panel.append(summary, services, identity);
+    let days, cacheSize, cacheMessage, editVersion = 0, savedVersion = 0;
     if (admin) {
       const cache = node('section', null, 'card device-card');
-      const days = select('_days', [0, 7, 14, 30, 60, 90].map(value => [value, value ? value + ' 天' : '关闭自动清理']), status.cacheDays || 0);
+      days = select('_days', [0, 7, 14, 30, 60, 90].map(value => [value, value ? value + ' 天' : '关闭自动清理']), 0);
+      days.addEventListener('change', () => { editVersion++; });
       days.setAttribute('aria-label', '张量缓存保留期限');
-      cache.append(node('h2', '张量缓存'), node('p', (status.cacheEntries ?? '—') + ' 项 · ' + formatBytes(status.cacheBytes), 'inline-note'),
+      cacheSize = node('p', null, 'inline-note'); cacheMessage = node('p', null, 'inline-note');
+      cache.append(node('h2', '张量缓存'), cacheSize,
         actions(days, button('读取统计', action(() => modelCommand('cacheRefresh'))),
-          button('保存保留期限', action(() => modelCommand('cacheRetention', { days: Number(days.value) }))),
+          button('保存保留期限', action(async () => {
+            const chosen = Number(days.value), version = editVersion;
+            await modelCommand('cacheRetention', { days: chosen });
+            if (devices?.cacheDays === chosen && editVersion === version) savedVersion = version;
+          })),
           button('清理缓存', action(async () => {
             if (confirm('清理 Mac 已登记的张量缓存？')) await modelCommand('cachePrune', { days: Number(days.value) });
           })), button('清除计算编译缓存', action(() => modelCommand('clearRuntimeCache')))),
         actions(button('登记 Mac 的张量目录', action(() => modelCommand('pickDiagnosticFolder')))),
-        node('p', status.cacheMessage, 'inline-note'));
+        cacheMessage);
       panel.append(cache);
     }
+    updateSettings = status => {
+      const percent = value => typeof value === 'number' ? Math.round(value) + '%' : '—';
+      [percent(status.cpu), percent(status.gpu), formatBytes(status.resident), formatBytes(status.memory)]
+        .forEach((value, index) => { values[index].textContent = value; });
+      runState.textContent = (status.busy ? '推理中' : '队列空闲') + ' · ' + (status.queue || 0) + ' 项等待' +
+        (status.loadedModel ? ' · ' + status.loadedModel : '');
+      serviceState.textContent = status.apiRunning
+        ? '已在 Mac 的 127.0.0.1:' + status.apiPort + ' 上运行，与网页共用任务队列。'
+        : 'Mac 上的脚本或 ComfyUI 可以通过本地 API 提交任务。';
+      if (release) release.disabled = releasing || !status.canUnload;
+      if (apiControl) {
+        apiControl.hidden = !status.apiAvailable;
+        apiControl.textContent = status.apiRunning ? '停止本地 API' : '启动本地 API';
+      }
+      if (days) {
+        const saved = status.cacheDays ?? 0;
+        if (editVersion === savedVersion) days.value = saved;
+        cacheSize.textContent = (status.cacheEntries ?? '—') + ' 项 · ' + formatBytes(status.cacheBytes);
+        cacheMessage.textContent = status.cacheMessage || '';
+      }
+    };
     $('settings').replaceChildren(heading('设置', '查看当前 Mac 的资源与服务状态。', button('刷新状态', action(refreshDevices))), panel);
+    updateSettings(devices || {});
   }
 
   async function loadCatalog(force = false) {
@@ -1170,28 +1878,59 @@
       return data;
     } finally { if (catalogPromise === pending) catalogPromise = null; }
   }
+  async function refreshRequestedInstallation() {
+    if (!['create', 'upscale', 'template'].includes(page) || !activeDraft || activeDraft.installation) return;
+    const draft = activeDraft, target = key(), workspace = getSession()?.workspace, model = draft.model;
+    const state = catalog?.modelRequests?.[model];
+    if (!['pending', 'reviewing'].includes(state) || Date.now() < nextInstallationCheck) return;
+    nextInstallationCheck = Date.now() + 4000;
+    const updated = await loadCatalog(true);
+    if (getSession()?.workspace !== workspace || key() !== target || drafts[target] !== draft || draft.model !== model) return;
+    if (updated.models.some(row => row.id === model && row.installations.length) || updated.modelRequests?.[model] !== state) {
+      renderComposer(); saveDraft();
+    }
+  }
   async function refreshJobs() {
-    const workspace = getSession()?.workspace, scope = jobScope, version = scopeVersion;
+    const workspace = getSession()?.workspace, version = scopeVersion;
     if (!workspace) return;
-    const reply = await studio('jobs' + (scope === 'host' && page === 'jobs' ? '?scope=host' : ''));
+    const summary = page !== 'jobs' && !composerPages.includes(page);
+    const requestID = currentSubmission()?.requestID;
+    const query = summary ? '?summary=1' : requestID ? '?submission=' + encodeURIComponent(requestID)
+      : page === 'jobs' && jobScope === 'host' ? '?scope=host' : '';
+    const request = ++jobRequest;
+    const reply = await studio('jobs' + query);
     if (getSession()?.workspace !== workspace || scopeVersion !== version) return;
-    jobs = reply.items;
-    $('job-count').textContent = reply.queued;
-    $('job-count').hidden = reply.queued === 0;
-    $('queue').classList.toggle('is-busy', reply.busy);
-    $('queue').classList.remove('is-offline');
-    $('queue-text').textContent = reply.queued ? '排队 ' + reply.queued : reply.busy ? 'Mac 推理中' : 'Mac 已连接';
-    renderJobs(); renderPreview();
+    if (request > queueReply) {
+      queueReply = request;
+      $('job-count').textContent = reply.queued;
+      $('job-count').hidden = reply.queued === 0;
+      $('queue').classList.toggle('is-busy', reply.busy);
+      $('queue').classList.remove('is-offline');
+      $('queue-text').textContent = reply.queued ? '排队 ' + reply.queued : reply.busy ? 'Mac 推理中' : 'Mac 已连接';
+    }
+    if (!summary && request > jobReply) {
+      jobReply = request;
+      jobs = reply.items;
+      if (requestID && currentSubmission()?.requestID === requestID && reply.submission !== undefined) {
+        canvasTask = { requestID, job: reply.submission };
+      }
+      renderJobs(); renderPreview();
+    }
   }
   async function refreshDevices() {
-    if (!getSession()) return;
+    const workspace = getSession()?.workspace;
+    if (!workspace) return;
+    const request = ++deviceRequest;
+    const current = await studio('device');
+    if (getSession()?.workspace !== workspace || request < deviceReply) return;
+    deviceReply = request;
     const previous = devices;
-    devices = await studio('device');
+    devices = current;
     if (previous?.download && !devices.download) {
       await loadCatalog(true);
       if (page === 'models') showModels();
     }
-    if (page === 'settings' && !document.activeElement?.matches('#settings button, #settings select, #settings input')) showSettings();
+    if (page === 'settings') updateSettings?.(devices);
     if (page === 'models') showDownload();
   }
   async function poll() {
@@ -1200,15 +1939,18 @@
     try {
       await refreshJobs();
       if (['models', 'settings'].includes(page)) await refreshDevices();
+      else await refreshRequestedInstallation();
     } catch (error) {
       if (getSession()) { $('queue-text').textContent = '连接中断'; $('queue').classList.remove('is-busy'); $('queue').classList.add('is-offline'); }
     } finally { pollBusy = false; }
   }
 
   async function openPage({ name, parameter }) {
-    if (page !== name || (name === 'template' && templateID !== parameter)) previewID = null;
+    const previousScope = page === 'jobs' ? jobScope : 'own';
+    if (page !== name || (name === 'template' && templateID !== parameter)) hideRecentPreview = false;
+    if (page === 'library' && name !== 'library') libraryScopeVersion++;
     page = name; templateID = name === 'template' ? parameter : undefined;
-    if (name !== 'jobs' && jobScope === 'host') { jobs = []; scopeVersion++; }
+    if ((name === 'jobs' ? jobScope : 'own') !== previousScope) { jobs = []; scopeVersion++; }
     try {
       if (['create', 'upscale', 'template', 'models'].includes(name) && !catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
       const workspace = getSession()?.workspace;
@@ -1216,9 +1958,9 @@
       if (page !== name || getSession()?.workspace !== workspace) return;
       if (['create', 'upscale', 'template'].includes(name)) { renderComposer(); await refreshJobs(); }
       else if (name === 'apps') await renderApps();
-      else if (name === 'jobs') { jobKey = null; await refreshJobs(); }
+      else if (name === 'jobs') { renderJobs(); await refreshJobs(); }
       else if (name === 'library') await renderLibrary();
-      else if (name === 'models') { showModels(); await refreshDevices(); }
+      else if (name === 'models') { showModels(parameter); await refreshDevices(); }
       else if (name === 'settings') { showSettings(); await refreshDevices(); }
     } catch (error) {
       if (getSession() && page === name) toast(error.message || '无法加载工作台。', true);
@@ -1226,9 +1968,18 @@
   }
 
   window.addEventListener('tc-session', ({ detail }) => {
-    drafts = preference('turbocider.drafts.' + detail.workspace) || {};
-    jobs = []; devices = null; catalog = null; previewID = null; busyToken = null;
-    jobScope = libraryScope = 'own'; jobFilter = libraryFilter = 'all'; jobKey = null;
+    drafts = readStoredDrafts(detail.workspace);
+    savedDraftVersions.clear();
+    for (const [target, draft] of Object.entries(drafts)) {
+      if (target !== 'preserved') savedDraftVersions.set(target, JSON.stringify(draft));
+    }
+    jobs = []; devices = null; catalog = null; canvasTask = null; hideRecentPreview = false; busyToken = null;
+    jobScope = libraryScope = 'own'; jobFilter = 'all'; scopeVersion++;
+    jobRows.clear(); $('job-list').replaceChildren();
+    jobTabsKey = jobOptionsKey = jobEmptyKey = null; updateSettings = null;
+    libraryFilters = { own: 'all', host: 'all' };
+    libraryScopeVersion++;
+    pickerVersion++; nextInstallationCheck = 0;
     clearInterval(timer); timer = setInterval(poll, 2100);
   });
   window.addEventListener('tc-disconnect', () => {

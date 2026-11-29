@@ -620,7 +620,7 @@ RunResult Flux::prepare(const Request &requested, bool warmup, const Event &even
             count += (image.shape(1) / 16) * (image.shape(2) / 16);
         }
     auto selection = select_acceleration(r, count, event, cancelled);
-    if (r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
+    if (!r.compile_gpu_explicit && r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
         !std::getenv("TURBOCIDER_FLUX_EAGER_BLOCKS"))
         r.compile_gpu = true;
     plan = make_plan(r);
@@ -742,7 +742,7 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     require(actual_tokens <= 20000, "request exceeds native token workspace budget");
     auto hybrid_start = Clock::now();
     auto selection = select_acceleration(r, actual_tokens, event, cancelled);
-    if (!exact_streaming && r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
+    if (!exact_streaming && !r.compile_gpu_explicit && r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
         !std::getenv("TURBOCIDER_FLUX_EAGER_BLOCKS"))
         r.compile_gpu = true;
     event(r.execution == "gpu_ane" ? "route_gpu_ane" : "route_gpu", 1, 1);

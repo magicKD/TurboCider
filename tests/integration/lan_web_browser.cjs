@@ -138,8 +138,10 @@ async function launchWorkspace(config, safari, browser) {
   await example.click();
   assert.equal(await prompt.inputValue(), combined);
   await phone.screenshot({ path: path.join(state, 'web-iphone-create.png'), fullPage: true });
+  await phone.getByRole('button', { name: '修图', exact: true }).click();
+  const imageWorkflow = phone.locator('#create [name="_operation"]');
+  if (await imageWorkflow.count()) await imageWorkflow.selectOption('image.edit');
   await phone.locator('[name="_model"]').selectOption('qwen-image-2.1');
-  await phone.locator('[name="_operation"]').selectOption('image.edit');
   await phone.locator('#create input[type=file]').setInputFiles([sample('demo-person.webp'), sample('demo-outfit.webp')]);
   await phone.locator('#create .reference').nth(1).waitFor();
   await phone.getByRole('button', { name: '向后移动参考图' }).first().click();
@@ -156,6 +158,8 @@ async function launchWorkspace(config, safari, browser) {
   assert.equal(job.request.residency, 'streamed');
   assert.equal(job.request.width, 384);
   assert.equal(job.request.height, 768);
+  await phone.reload();
+  await phone.getByRole('region', { name: '预览' }).getByRole('heading', { name: '本次结果', exact: true }).waitFor();
   await phone.locator('[data-nav=library]').click();
   await phone.getByRole('button', { name: '查看 参考编辑' }).waitFor();
   await phone.getByRole('button', { name: '查看 参考编辑' }).click();
@@ -213,8 +217,10 @@ async function launchWorkspace(config, safari, browser) {
   }
   if (process.env.TURBOCIDER_WEB_TEST_LTX) {
     await desktop.locator('[data-nav=create]').click();
+    await desktop.getByRole('button', { name: '做视频', exact: true }).click();
+    const videoWorkflow = desktop.locator('#create [name="_operation"]');
+    if (await videoWorkflow.count()) await videoWorkflow.selectOption('video.generate');
     await desktop.locator('#create [name="_model"]').selectOption('ltx-2.5-distilled');
-    await desktop.locator('#create [name="_operation"]').selectOption('video.generate');
     await desktop.locator('#create textarea').fill('A slow cinematic tilt over green leaves on a small houseplant with bright window light.');
     for (const [name, value] of [['width', '256'], ['height', '256'], ['frames', '9']]) {
       await desktop.locator('#create [name="' + name + '"]').fill(value);

@@ -73,7 +73,119 @@ import Foundation
         try check(catalog.allSatisfy { $0.matchesLibrarySearch(" \n ", path: "") }, "Blank search should show all entries")
         let unavailable = StudioModel(id: "fixture", name: "Fixture", executor: false, output: "video", operations: ["video.image"], default_steps: 1, default_frames: 1, default_width: 64, default_height: 64)
         try check(!unavailable.acceptsImageInputs && unavailable.availableOperations.isEmpty, "Disabled executor advertised operations")
+        try checkOriginalGPUReset(in: directory, models: catalog)
         print("PASS: catalog capability gates, text/image distinction, name/path/multilingual search")
+    }
+
+    @MainActor private static func checkOriginalGPUReset(in directory: URL, models: [StudioModel]) throws {
+        func check(_ value: Bool, _ message: String) throws {
+            if !value { throw NativeFailure(message: message) }
+        }
+        func install(_ name: String, modelID: String, files: [String]) throws -> LibraryInstallation {
+            let root = directory.appendingPathComponent(name)
+            for file in files {
+                let target = root.appendingPathComponent(file)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if file.hasSuffix(".safetensors") {
+                    let header = Data(#"{"weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.utf8)
+                    var length = UInt64(header.count).littleEndian
+                    var bytes = withUnsafeBytes(of: &length) { Data($0) }
+                    bytes.append(header)
+                    bytes.append(contentsOf: [0, 0])
+                    try bytes.write(to: target)
+                } else {
+                    try Data(#"{"model":"fixture"}"#.utf8).write(to: target)
+                }
+            }
+            return LibraryInstallation(id: name, modelID: modelID, name: name, path: root.path, managed: false,
+                                       components: [:], createdAt: Date())
+        }
+        let qwenID = "qwen-image-2.1"
+        let qwenSupport = ["vae/qwen_image_2.1_vae_bf16.safetensors", "processor/tokenizer.json"]
+        let qwenInput = try install("qwen-turbo", modelID: qwenID, files: qwenSupport + [
+            "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_8b_int8_convrot.safetensors"])
+        let mixed = try install("qwen-mixed", modelID: qwenID, files: qwenSupport + [
+            "diffusion_models/qwen_image_2.1_bf16.safetensors", "text_encoders/qwen3vl_8b_int8_convrot.safetensors"])
+        let qwenBase = try install("qwen-base", modelID: qwenID, files: qwenSupport + [
+            "diffusion_models/qwen_image_2.1_bf16.safetensors", "text_encoders/qwen3vl_8b_bf16.safetensors"])
+        let truncated = try install("qwen-truncated", modelID: qwenID, files: qwenSupport + [
+            "diffusion_models/qwen_image_2.1_bf16.safetensors", "text_encoders/qwen3vl_8b_bf16.safetensors"])
+        try Data([1]).write(to: URL(fileURLWithPath: truncated.path).appendingPathComponent("diffusion_models/qwen_image_2.1_bf16.safetensors"))
+
+        var draft = StudioDraft()
+        draft.modelID = qwenID
+        draft.modelPaths[qwenID] = qwenInput.path
+        draft.operation = "image.edit"
+        draft.prompt = "Keep the original input"
+        draft.width = 512; draft.height = 768; draft.steps = 8; draft.seedText = "17"
+        let reference = directory.appendingPathComponent("fixture-reference.png")
+        try Data([1]).write(to: reference)
+        draft.assets = [StudioAsset(path: reference.path, name: "reference", width: 512, height: 768)]
+        draft.initImageID = draft.assets[0].id
+        draft.loras = [StudioLoRA(path: "/fixture/example.safetensors", strength: 0.7)]
+        draft.dynamicText = true; draft.residency = "streamed"; draft.streaming.selection = .tier16
+        draft.profilePath = "/fixture/profile.json"
+        draft.acceleration = StudioAcceleration(policy: "gpu_ane", manifest: "/fixture/partition.json",
+            compileGPU: true, qwen21W8A8: true, runtimeAneProfileID: "experiment", runtimeDescriptor: "descriptor")
+        draft.qwen21DiTCache = "fast"; draft.qwen21DiTW8A8 = true
+        draft.qwen21DiTSmoothQuantConvRot = true; draft.qwen21ReferenceSize = 512
+        draft.promptEnhance = true; draft.promptEnhanceEditExperimental = true; draft.upscaleAfterGeneration = true
+        draft.tinyVAEEncoder = "tiny"; draft.tinyVAEDecoder = "tiny"; draft.tinyPreview = true
+        draft.tinyVAEPaths["taeqi2_1"] = "/fixture/tiny.safetensors"
+
+        let baseline = try draft.originalGPUDraft(installations: [mixed, truncated, qwenBase], models: models)
+        try check(baseline.modelPath == qwenBase.path && baseline.steps == 40 &&
+                  baseline.operation == draft.operation && baseline.prompt == draft.prompt &&
+                  baseline.width == draft.width && baseline.height == draft.height && baseline.seedText == draft.seedText &&
+                  baseline.assets == draft.assets && baseline.initImageID == draft.initImageID,
+                  "Restore did not select original Qwen weights or lost edit inputs")
+        let pair = try baseline.publicStreamingRequest(output: directory.appendingPathComponent("unused.png"))
+        let request = pair.legacy
+        try check(pair.v2 == nil && request.execution == "gpu" && request.residency == "resident" &&
+                  request.ane_manifest == nil && request.profile == nil && request.allow_approximation != true &&
+                  request.qwen21_dit_cache == "off" && request.qwen21_dit_w8a8 != true &&
+                  request.qwen21_dit_smoothquant_convrot != true && request.qwen21_reference_size == 1024 &&
+                  !request.dynamic_text && request.compile_gpu == false && request.prompt_enhance != true && request.tiny_vae == nil &&
+                  request.loras == nil && !baseline.upscaleAfterGeneration,
+                  "Original GPU request still enables a draft optimization")
+        try check(baseline.loras.count == 1 && baseline.activeLoRAs.isEmpty &&
+                  baseline.tinyVAEPaths == draft.tinyVAEPaths &&
+                  baseline.acceleration?.knownManifests?.contains("/fixture/partition.json") == true,
+                  "Restore lost the user's configured optimization resources")
+
+        let studio = StudioState(directory: directory.appendingPathComponent("original-gpu"))
+        studio.draft = draft
+        studio.restoreOriginalGPU(installations: [mixed, truncated])
+        try check(studio.draft.modelPath == qwenInput.path && studio.draft.streaming.selection == .tier16 &&
+                  studio.message?.contains("原始权重") == true, "Missing original weights partially reset the draft")
+
+        let z = try install("z-base", modelID: "z-image-turbo", files: [
+            "split_files/diffusion_models/z_image_turbo_bf16.safetensors", "split_files/vae/ae.safetensors",
+            "split_files/text_encoders/qwen_3_4b.safetensors", "tokenizer/tokenizer.json"])
+        try FileManager.default.createDirectory(at: URL(fileURLWithPath: z.path).appendingPathComponent("text_encoder"),
+                                                withIntermediateDirectories: false)
+        draft.modelID = "z-image-turbo-gguf"; draft.operation = "image.generate"
+        draft.height = 512; draft.steps = 8
+        let zBaseline = try draft.originalGPUDraft(installations: [z], models: models)
+        try check(zBaseline.modelID == "z-image-turbo" && zBaseline.modelPath == z.path &&
+                  zBaseline.zImageVariant?.id == "bf16" && zBaseline.residency == "resident",
+                  "GGUF did not switch to the local Z-Image BF16 installation")
+
+        let lladaID = "llada-image-turbo"
+        let lladaFiles = ["text_encoder", "queryformer", "text_projection", "transformer", "vae"]
+            .map { $0 + "/weights.safetensors" } + ["tokenizer/tokenizer.json"]
+        let linked = try install("llada-linked", modelID: lladaID, files: lladaFiles)
+        let lladaBase = try install("llada-base", modelID: lladaID, files: lladaFiles)
+        let transformer = "transformer/weights.safetensors"
+        let shard = URL(fileURLWithPath: linked.path).appendingPathComponent(transformer)
+        try FileManager.default.removeItem(at: shard)
+        try FileManager.default.createSymbolicLink(at: shard,
+            withDestinationURL: URL(fileURLWithPath: lladaBase.path).appendingPathComponent(transformer))
+        draft.modelID = lladaID
+        let lladaBaseline = try draft.originalGPUDraft(installations: [linked, lladaBase], models: models)
+        try check(lladaBaseline.modelPath == lladaBase.path, "Restore chose a linked LLaDA shard skipped by MLX")
+        print("PASS: original GPU restore, source precision, draft and request options, missing weights and GGUF switching")
     }
 }
 
@@ -322,6 +434,7 @@ import Foundation
             ("policy", { $0.setANEEnabled(false) }),
             ("runtime", { $0.draft.acceleration?.runtimeAneProfileID = "new-runtime-profile" }),
             ("quantization", { $0.draft.acceleration?.qwen21W8A8 = true }),
+            ("GPU compilation", { $0.draft.acceleration?.compileGPU = true }),
             ("selection", { $0.draft.acceleration?.manifest = "/fixture/newer-selection.json" })
         ]
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]

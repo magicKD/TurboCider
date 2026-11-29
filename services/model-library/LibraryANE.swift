@@ -13,6 +13,16 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
     var sourceManifest: String?
     var loras: [Adapter]
     var partitionCount: Int
+    var geometry: Geometry? = nil
+    struct Geometry: Codable, Sendable {
+        var mlpWidth: Int
+        var startChannel: Int
+        var endChannel: Int
+        var variant: String
+        var activationPrecision: String
+        var specialized: Bool
+        var hasQwenStagedGraphIdentity: Bool? = nil
+    }
     struct Adapter: Codable, Sendable {
         var path: String
         var strength: Double
@@ -22,7 +32,7 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
         inputMode == "fixed" ? "固定 \(buckets.first ?? 0) 行" : "\(inputMode == "range" ? "范围变长" : "枚举变长") \(buckets.first ?? 0)–\(buckets.last ?? 0) 行"
     }
 
-    static func inspect(modelID: String, manifest: URL) throws -> Self {
+    static func inspect(modelID: String, manifest: URL, compiledGPU: String? = nil) throws -> Self {
         let file = manifest.standardizedFileURL.resolvingSymlinksInPath()
         guard file.pathExtension == "json",
               let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8 * 1024 * 1024,
@@ -32,7 +42,7 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
               let buckets = shape["buckets"] as? [Int], !buckets.isEmpty, buckets.count <= 128,
               buckets == Array(Set(buckets)).sorted(), buckets.allSatisfy({ (1...8192).contains($0) }),
               let source = raw["source"] as? [String: Any], let checkpoint = source["checkpoint"] as? String,
-              checkpoint.hasPrefix("/"), (source["checkpoint_bytes"] as? UInt64 ?? 0) > 0,
+              checkpoint.hasPrefix("/"), let checkpointBytes = source["checkpoint_bytes"] as? UInt64, checkpointBytes > 0,
               let artifacts = raw["artifacts"] as? [String: [String: String]] else {
             throw LibraryFailure(message: "ANE manifest 无效：需要 schema 2、形状、checkpoint 和完整分区列表。")
         }
@@ -52,6 +62,13 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
         guard ["fixed", "range", "enumerated"].contains(mode), mode != "fixed" || buckets.count == 1 else {
             throw LibraryFailure(message: "ANE 形状模式与容量列表不一致。")
         }
+        if compiledGPU != nil {
+            let activeWeights = URL(fileURLWithPath: checkpoint)
+            guard let size = try activeWeights.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0, UInt64(size) == checkpointBytes else {
+                throw LibraryFailure(message: "ANE 预设分区记录的权重文件大小已变化。")
+            }
+        }
         let count = model == "flux2-klein-4b" ? 20 : 32
         guard artifacts.count == count else { throw LibraryFailure(message: "ANE 分区不完整：需要 \(count) 个分区。") }
         var kind: String?
@@ -67,6 +84,17 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
             }
             let current = artifact.pathExtension == "mlpackage" ? "source" : "compiled"
             guard kind == nil || kind == current else { throw LibraryFailure(message: "不能混合源分区与编译分区。") }
+            if current == "compiled", let compiledGPU {
+                let identity = artifact.deletingLastPathComponent().appendingPathComponent("identity.json")
+                if FileManager.default.fileExists(atPath: identity.path) {
+                    guard let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: identity)) as? [String: Any],
+                          let build = raw["os_build"] as? String, !build.isEmpty,
+                          raw["gpu"] as? String == compiledGPU, raw["architecture"] as? String == "arm64",
+                          ProcessInfo.processInfo.operatingSystemVersionString.contains(build) else {
+                        throw LibraryFailure(message: "编译分区对应另一芯片或 macOS 版本，请重新编译。")
+                    }
+                }
+            }
             kind = current
         }
         var adapters: [Adapter] = []
@@ -81,9 +109,25 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
                 adapters.append(Adapter(path: path, strength: strength, role: role))
             }
         }
+        let geometry: Geometry?
+        if let width = shape["mlp_width"] as? Int, let start = shape["ane_mlp_start"] as? Int,
+           let end = shape["ane_mlp_end"] as? Int, let variant = exportIdentity?["variant"] as? String {
+            let checkpointHash = source["checkpoint_sha256"] as? String ?? ""
+            // Keep the preset's compatibility check aligned with HybridMLP's
+            // staged suffix gate. Native still verifies the actual SHA on use.
+            let qwenStagedGraph = qwen && exportIdentity?["a8_graph"] as? String == "sq_v1_both" &&
+                exportIdentity?["projected_weight_granularity"] as? String == "per_tensor" &&
+                (shape["output_scale"] as? Double ?? 1) == 1 &&
+                checkpointHash.utf8.count == 64 && checkpointHash.allSatisfy(\.isHexDigit)
+            geometry = Geometry(mlpWidth: width, startChannel: start, endChannel: end, variant: variant,
+                activationPrecision: exportIdentity?["activation_precision"] as? String ?? "fp16",
+                specialized: ["mlp_output_kind", "image_only_token_rows", "region_image_rows", "calibration_corrections"]
+                    .contains { exportIdentity?[$0] != nil },
+                hasQwenStagedGraphIdentity: qwenStagedGraph)
+        } else { geometry = nil }
         return Self(id: UUID().uuidString, modelID: model, path: file.path, kind: kind!, inputMode: mode,
                     buckets: buckets, checkpoint: checkpoint, sourceManifest: raw["source_manifest"] as? String,
-                    loras: adapters, partitionCount: count)
+                    loras: adapters, partitionCount: count, geometry: geometry)
     }
 
     /// Read only: do not create directories while resolving a generation request.

@@ -142,11 +142,17 @@ private struct NearestPredictor: UpscalePredictor {
             try check(receipt["model_cache_hit"] as? Bool == true, "Image job ignored preloaded model")
             let restored = NativeJobStore(directory: state)
             try check(restored.jobs.first?.id == job.id && restored.jobs.first?.hasOutput == true, "Real upscale history did not survive restart")
-            let work = Task { try await live.upscale(source: image, modelURL: model) }
-            while live.activeJob == nil { await Task.yield() }
-            live.cancel()
+            let id = UUID()
+            let work = Task { try await live.upscale(source: image, modelURL: model, jobID: id) }
+            let deadline = ContinuousClock.now + .seconds(10)
+            while live.activeJob?.id != id && ContinuousClock.now < deadline { await Task.yield() }
+            try check(live.activeID == id && !live.isPreloadingUpscaler, "The upscale task was not identified as its own operation")
+            try live.cancelGeneration(UUID())
+            live.cancelUpscalerPreload()
+            try check(live.activeJob?.state != "cancelling", "An unrelated cancel affected the running upscale")
+            try live.cancelGeneration(id)
             do { _ = try await work.value; throw NativeFailure(message: "Real upscale cancellation ignored") } catch is CancellationError {}
-            try check(!live.busy && live.jobs.first?.state == "cancelled" &&
+            try check(!live.busy && live.activeID == nil && live.jobs.first?.id == id && live.jobs.first?.state == "cancelled" &&
                       !FileManager.default.fileExists(atPath: live.jobs.first!.request.output), "Real cancellation left output or busy state")
             let gpuIdentity = live.upscaleReady!.identity
             try await live.preloadUpscaler(modelURL: model, compute: .ane)

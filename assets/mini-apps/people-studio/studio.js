@@ -12,6 +12,7 @@
   } = C;
   const toast = A.toast;
   const desktop = window.PeopleStudioNative;
+  const modelPicker = desktop?.setupModelPicker();
 
   // ---------- Image Generation Providers ----------
   const { providers, generateImage, testConnection, nice } = window.PoseWearImageProviders;
@@ -103,7 +104,7 @@
   const g0 = LS('wbSel') || {};
   if (desktop) {
     $('#wbTwoStage').checked = !!LS('wbTwoStage');
-    $('#wbTwoStage').onchange = event => SV('wbTwoStage', event.target.checked);
+    $('#wbTwoStage').onchange = event => { SV('wbTwoStage', event.target.checked); updateStart(); };
   }
   const savedDraft = LS('wbDraft');
   if (savedDraft) {
@@ -588,13 +589,30 @@
       $('#wbExtra').value.trim() ||
       (W.dirty && $('#wbPrompt').value.trim()) ||
       (isGen() && W.char === 'custom' && W.charTxt.trim());
-    const need = ready ? [] : ['选择素材或输入提示词'];
+    const { sets, count, splitStages } = batchLayout(W);
+    const outputs = sets.length * count;
+    const estimate = $('#wbEst');
+    const text = `将生成 ${outputs} 张`;
+    if (estimate.textContent !== text) estimate.textContent = text;
+    let limitMessage = '';
+    if (desktop) {
+      const taskCount = outputs * (splitStages ? 2 : 1);
+      const display = $('#wbTaskCount');
+      const tasks = `${taskCount} 个任务`;
+      if (display.textContent !== tasks) display.textContent = tasks;
+      display.hidden = false;
+      if (taskCount > desktop.maxBatchTasks) limitMessage = desktop.batchLimitMessage;
+    }
+    const limit = $('#wbBatchLimit');
+    if (limit.textContent !== limitMessage) limit.textContent = limitMessage;
+    limit.hidden = !limitMessage;
+    const problem = limitMessage || (ready ? '' : '请先选择素材或输入提示词。');
     const button = $('#wbGo');
     if (!W.busy) {
-      button.disabled = !!need.length;
-      button.title = need.length ? '请先' + need.join('、') : '';
+      button.disabled = !!problem;
+      button.title = problem;
     }
-    return need;
+    return problem;
   }
 
   function setMode(mode) {
@@ -604,8 +622,6 @@
     if (mode === 'gen' && W.style === 'keep') W.style = 'studio';
     if (mode === 'tryon' && W.style === 'studio' && !W.dirtyStyle) W.style = 'keep';
   }
-
-  const nJobs = () => (W.bm === 'each' ? Math.max(1, poseGroups(W.poses).length) : 1) * (+$('#wbN').value || 1);
 
   function render() {
     if (autoMode) W.mode = hasPerson() && W.garments.length ? 'tryon' : 'gen';
@@ -654,9 +670,7 @@
     }
 
     $('#wbTwoStage').closest('label').hidden = !desktop || !W.persons.length || !W.garments.length || !W.poses.length;
-    const jobs = nJobs();
     if (!W.busy) $('#wbGo').textContent = '生成';
-    $('#wbEst').textContent = `将生成 ${jobs} 张`;
     updateStart();
     paintBoard();
     SV('wbSel', {
@@ -1444,6 +1458,15 @@
 
   let retryBatch = null;
 
+  function batchLayout(state, opts = {}) {
+    const groups = poseGroups(state.poses);
+    const separated = !opts.quick && groups.length > 1 && state.bm === 'each';
+    const count = Number(opts.n || $('#wbN').value) || 1;
+    const splitStages = !!desktop && !opts.quick && $('#wbTwoStage').checked &&
+      !!state.persons.length && !!state.garments.length && !!state.poses.length;
+    return { sets: separated ? groups : [state.poses], count, splitStages };
+  }
+
   function jobBatch(opts) {
     const state = opts.selection ? selectionState(opts.selection, opts.lang) : { ...W };
     const mode = state.persons.length && state.garments.length ? state.mode : 'gen';
@@ -1451,14 +1474,9 @@
     const garments = state.garments.map(g => ({ ...g }));
     const exprs = state.exprs.map(e => ({ ...e }));
     const poses = state.poses.map(p => ({ ...p }));
-    const groups = poseGroups(poses);
-    const split = !opts.quick && groups.length > 1 && state.bm === 'each';
-    const sets = split ? groups : [poses];
-    const count = Number(opts.n || $('#wbN').value) || 1;
+    const { sets, count, splitStages } = batchLayout({ ...state, poses }, opts);
     const custom = opts.prompt ?? (!opts.selection && W.dirty ? $('#wbPrompt').value.trim() : null);
     const ar = opts.ar || $('#wbAR').value;
-    const splitStages = !!desktop && !opts.quick && $('#wbTwoStage').checked &&
-      !!persons.length && !!garments.length && !!poses.length;
 
     const jobs = [];
     for (const set of sets) {
@@ -1513,8 +1531,8 @@
     const outcome = { got: [], errs: [], warns: [], unsaved: 0, cancelled: false };
     if (W.busy) { outcome.errs.push(Error('已有生成任务正在进行')); return outcome; }
     if (!opts.quick && !opts.retry) {
-      const need = updateStart();
-      if (need.length) return toast('请先' + need.join('、'));
+      const problem = updateStart();
+      if (problem) return toast(problem);
     }
     const batch = opts.retry || jobBatch(opts);
     if (batch.customStagedPrompt) {
@@ -1532,6 +1550,7 @@
     const controller = new AbortController();
     const signal = controller.signal;
     W.busy = controller;
+    modelPicker?.setBusy(true);
     if (!opts.quick) retryBatch = null;
     $('#wbErr').hidden = true;
     $('#wbWarn').hidden = true;
@@ -1656,6 +1675,7 @@
       }
     } finally {
       W.busy = null;
+      modelPicker?.setBusy(false);
       if (!opts.quick) busy(false);
     }
     return outcome;
@@ -1687,7 +1707,7 @@
     el.innerHTML =
       `<b>${head || '生成失败'}</b>` +
       `<p>${esc(nice(e)).replace(/\n/g, '<br>')}</p>` +
-      `<div class="row"><button class="sm" id="wbRetry">重试</button><button class="sm ghost" data-open-cfg>检查 API 设置</button></div>`;
+      `<div class="row"><button class="sm" id="wbRetry">重试</button><button class="sm ghost" data-open-cfg>${modelPicker ? '打开生成设置' : '检查 API 设置'}</button></div>`;
   }
 
   $('#wbStage').addEventListener('click', e => {
@@ -2204,6 +2224,7 @@
   window.WB = {
     copyStudioBrief,
     async show() {
+      void modelPicker?.refresh();
       try {
         await init();
         render();

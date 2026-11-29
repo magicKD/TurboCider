@@ -281,13 +281,7 @@ struct ApplicationsView<NativeTools: View>: View {
                         .font(.headline)
                     Spacer()
                     if package.builtIn {
-                        Button("选择 Turbo 模型…") {
-                            Task {
-                                do {
-                                    if try await runtime.chooseTurboModel() { runtime.message = "已选择本机 Qwen Image 2.1 Turbo。" }
-                                } catch { runtime.message = error.localizedDescription }
-                            }
-                        }
+                        Button("模型中心", action: showModels)
                     }
                     Button("任务", action: showTasks)
                 }.padding(12)

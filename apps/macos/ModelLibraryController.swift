@@ -68,11 +68,14 @@ enum LibraryTool {
     @Published private(set) var installations: [LibraryInstallation] = []
     @Published private(set) var installationGeneration: UInt64 = 0
     @Published private(set) var anePartitions: [LibraryANEPartition] = []
+    let accelerationHardware: AccelerationHardware?
     @Published private(set) var loras: [LibraryLoRA] = []
     @Published private(set) var busy = false
     @Published private(set) var event: LibraryDownloadEvent?
     @Published var message: String?
     @Published private(set) var inspections: [String: InstallationInspection] = [:]
+    private var creationChecks: [String: Task<Bool, Never>] = [:]
+    private var inspectionRequests: [String: UUID] = [:]
     @Published private(set) var componentInventories: [String: LibraryComponentInventory] = [:]
     @Published private(set) var componentErrors: [String: String] = [:]
     func components(modelID: String, path: String) -> LibraryComponentInventory? { componentInventories[modelID + "\n" + path] }
@@ -128,9 +131,10 @@ enum LibraryTool {
     private var cancellationMessage: String?
     var canCancel: Bool { busy }
 
-    init(root: URL = LibraryStore.defaultRoot,
+    init(root: URL = LibraryStore.defaultRoot, accelerationHardware: AccelerationHardware? = .current,
          metadataRunner: @escaping MetadataRunner = { try await LibraryTool.run($0) }) {
         self.root = root.standardizedFileURL.path
+        self.accelerationHardware = accelerationHardware
         self.metadataRunner = metadataRunner
     }
     func cancel() {
@@ -140,10 +144,42 @@ enum LibraryTool {
         }
         operation?.cancel(); compilationStore?.cancel()
     }
-    func inspection(modelID: String, path: String) -> InstallationInspection? { inspections[modelID + "\n" + path] }
+    private func inspectionKey(modelID: String, path: String) -> String {
+        modelID + "\n" + URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+    func inspection(modelID: String, path: String) -> InstallationInspection? {
+        inspections[inspectionKey(modelID: modelID, path: path)]
+    }
+    func canUseForCreation(modelID: String, path: String, downloaded: Bool) async -> Bool {
+        guard !path.isEmpty, FileManager.default.isReadableFile(atPath: path) else { return false }
+        let key = inspectionKey(modelID: modelID, path: path)
+        let report = inspections[key]
+        guard downloaded, UpscaleVariant.from(modelID: modelID) == nil else { return report?.status != "incomplete" }
+        if let check = creationChecks[key] { return await check.value }
+        // Installed files can change outside the model library. Reuse recent reports
+        // across browser polls and recheck incomplete installations sooner.
+        if let report, Date().timeIntervalSince(report.checkedAt) < (report.status == "files_present" ? 60 : 10) {
+            return report.status == "files_present"
+        }
+        let check = Task { (try? await readInspection(modelID: modelID, path: path))?.status == "files_present" }
+        creationChecks[key] = check
+        let ready = await check.value
+        creationChecks.removeValue(forKey: key)
+        return ready
+    }
     @discardableResult private func readInspection(modelID: String, path: String) async throws -> InstallationInspection {
-        let data = try await metadataRunner(["inspect", modelID, path, "--root", root])
+        let key = inspectionKey(modelID: modelID, path: path), request = UUID(), libraryRoot = root
+        inspectionRequests[key] = request
+        defer { if inspectionRequests[key] == request { inspectionRequests.removeValue(forKey: key) } }
+        let data = try await metadataRunner(["inspect", modelID, path, "--root", libraryRoot])
+        try Task.checkCancellation()
+        guard inspectionRequests[key] == request, root == libraryRoot else { throw CancellationError() }
         let report = try LibraryTool.decode(InstallationInspection.self, from: data)
+        guard report.modelID == modelID, report.path == URL(fileURLWithPath: path).standardizedFileURL.path else {
+            throw NativeFailure(message: "安装检查返回了其他模型或路径，请重试。")
+        }
+        inspections[key] = report
+        // The model overview also indexes by the displayed path.
         inspections[modelID + "\n" + path] = report
         return report
     }
@@ -402,10 +438,30 @@ enum LibraryTool {
         } catch { message = error.localizedDescription }
     }
     func registerANE(_ url: URL, modelID: String, studio: StudioState? = nil, select: Bool = false) {
+        registerANE(modelID: modelID, studio: studio, select: select, manifest: { url })
+    }
+    func applyANEManifestPreset(_ preset: ANEManifestPreset, studio: StudioState, store: NativeJobStore) {
+        guard preset.hardware == accelerationHardware, !busy, !store.busy,
+              !store.externalServiceActive, !store.resolvingAcceleration else { return }
+        if let issue = preset.configurationIssue(studio.draft) { message = issue; return }
+        let draft = studio.draft, partitions = anePartitions
+        let cache = draft.acceleration?.coreMLCache.map { URL(fileURLWithPath: $0) } ?? store.compilationDirectory
+        registerANE(modelID: preset.modelID, studio: studio, select: true, manifest: {
+            try preset.resolve(modelPath: draft.modelPath, preferred: draft.acceleration?.manifest ?? "",
+                               partitions: partitions, cache: cache)
+        }, selectionAllowed: { item in
+            !store.busy && !store.externalServiceActive && !store.resolvingAcceleration &&
+                preset.configurationIssue(studio.draft) == nil && preset.matches(item)
+        })
+    }
+    private func registerANE(modelID: String, studio: StudioState?, select: Bool,
+                             manifest: @escaping @Sendable () throws -> URL,
+                             selectionAllowed: ((LibraryANEPartition) -> Bool)? = nil) {
         let libraryRoot = root
         let originalDraft = studio?.draft
         let workspace = studio?.workspaceResetID
         perform { [self] in
+            let url = try await Self.fileIO(manifest)
             // Reinspect registered entries too: inventory metadata can outlive
             // the manifest or one of its compiled partitions.
             let data = try await metadataRunner(["register-ane", modelID, url.path, "--root", libraryRoot])
@@ -425,7 +481,9 @@ enum LibraryTool {
                       studio.draft.acceleration?.manifest == originalDraft.acceleration?.manifest,
                       studio.draft.acceleration?.sourceManifest == originalDraft.acceleration?.sourceManifest,
                       studio.draft.acceleration?.runtimeAneProfileID == originalDraft.acceleration?.runtimeAneProfileID,
-                      studio.draft.acceleration?.qwen21W8A8 == originalDraft.acceleration?.qwen21W8A8 else {
+                      studio.draft.acceleration?.qwen21W8A8 == originalDraft.acceleration?.qwen21W8A8,
+                      studio.draft.acceleration?.compileGPU == originalDraft.acceleration?.compileGPU,
+                      selectionAllowed?(item) != false else {
                     message = "ANE 分区已登记；模型或加速配置已变化，请在当前模型中重新选择分区。"
                     return
                 }

@@ -5,6 +5,7 @@ import SwiftUI
 struct LANWebServiceView: View {
     @ObservedObject var web: LANWebServer
     let exclusiveServiceActive: Bool
+    let openRequestedModel: (String) -> Void
     @State private var mode = LANWebServer.Mode.lan
     @State private var networkInterface = ""
     @State private var port = 8766
@@ -86,6 +87,25 @@ struct LANWebServiceView: View {
                         Button("允许") { web.approve(pending.id) }.buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("approveWebDevice")
                         Button("允许并授权管理") { web.approve(pending.id, canManage: true) }
+                    }
+                }
+                let modelRequests = web.modelRequests.filter { $0.status != .declined }
+                if !modelRequests.isEmpty {
+                    Divider()
+                    Text("网页模型安装请求").font(.headline)
+                    ForEach(modelRequests) { request in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(request.modelName)
+                                Text(request.deviceName).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("拒绝") { web.reviewModelRequest(request.id, approve: false) }
+                            Button(request.status == .reviewing ? "继续查看模型" : "查看并安装") {
+                                web.reviewModelRequest(request.id, approve: true)
+                                openRequestedModel(request.modelID)
+                            }.accessibilityIdentifier("reviewWebModelRequest")
+                        }
                     }
                 }
                 if !web.devices.isEmpty {
