@@ -260,6 +260,21 @@
 
 原始记录在 `build/desktop-first-run-fifteenth.S5tQkXtz/`、`build/qa-web-cancel-pending.ftN2ue4y/`、`build/qa-restart-cancellation.T95D2O/` 和 `build/qa-stale-model-preview.dlLKrTUB/`。
 
+## 第十六轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 超分期间切到历史视频预览 | 在旧解压 App 开始超分后选中原有 9 帧视频。任务完成时，旧版自动切换到新生成的 145 帧视频。 | 最终解压 App 保留当前 9 帧视频的预览和选择，新视频可从历史手动打开。对照测试在提交后保持原预览，完成时自动显示新视频。同步播放切换为暂停，播放进度实际前进。 |
+| 网页模型目录暂时不可用 | Chromium 对首次读取模型目录返回 HTTP 503。素材库无内容，且没有发出健康的素材请求。任务页也受同一依赖影响。 | 素材库、任务和设置独立加载。复用素材或历史任务时按需请求模型目录，失败后可以重试。重连会使等待中的旧复用失效。67 项 Chromium 工作流通过。 |
+| 下载在校验阶段被取消 | 本地回环发送两个合成文件，在第二个文件开始校验时取消。旧版仍写入了第二个文件的缓存。 | 校验分块检查取消。连续三轮确认取消后的安装记录和暂存目录为空；重试复用第一份通过校验的文件，第二份完整重传。模型库、Tiny VAE 和 PrunaVAED 下载回归通过。 |
+| App 重启时已退出的工作进程留下锁定文件 | 无模型工作进程已确认退出，实际暂存图片被锁定。解锁后在同一会话重试，旧版仍无法恢复。 | 锁定期间保留原文件并暂停接单。解锁后通过「检查清理状态」清理暂存文件，保存原任务中断状态，随后完成下一项模拟任务。 |
+
+最终解压 App 的两项新任务均显示「已完成」，当前队列回到 0 项。切换到「网页」来源后仅显示预置的网页历史。独立读取两份新 MP4 均为 128×128、145 帧、24 FPS，旧作品字节与对照组一致。使用本机已有 RelayVSR，没有下载模型。
+
+74 项仓库测试、67 项 Chromium 工作流及 Swift LAN 真实回环集成通过。最终 ZIP 普通解压后通过严格验签和五项无模型自检。临时签名包仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-sixteenth.RJEAYCwZ/`、`build/qa-web-catalog-isolation.pC3UsHhM/`、`build/qa-model-checksum-cancel.0GPSPQDu/` 和 `build/qa-worker-stage-cleanup-retry.sCKtpO/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
