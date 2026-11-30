@@ -6,6 +6,7 @@ struct LocalAPIView: View {
     @ObservedObject var store: NativeJobStore
     @ObservedObject var studio: StudioState
     @ObservedObject var web: LANWebServer
+    let openRequestedModel: (String) -> Void
     @State private var previewJob: LocalAPIJob?
     @State private var importedJobID: String?
     @State private var resultMessage: String?
@@ -39,7 +40,7 @@ struct LocalAPIView: View {
             VStack(alignment: .leading, spacing: 22) {
                 Label("本地 API", systemImage: "network").font(.largeTitle.weight(.semibold))
                 Text("让本机脚本与其他应用通过同一任务服务调用 TurboCider。").foregroundStyle(.secondary)
-                LANWebServiceView(web: web, exclusiveServiceActive: store.externalServiceActive)
+                LANWebServiceView(web: web, exclusiveServiceActive: store.externalServiceActive, openRequestedModel: openRequestedModel)
                 GroupBox {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {

@@ -209,6 +209,10 @@ struct MiniAppTests {
             """, arguments: [:], in: nil, contentWorld: .page) as? [String: Any] ?? [:]
         try require(flow["gallery"] as? Int == 12 && flow["assets"] as? [Int] == [1, 1, 1] &&
                     flow["ready"] as? Bool == true && !(flow["prompt"] as? String ?? "").isEmpty, "Person, outfit and pose should compose: \(flow)")
+        if modelPath == nil {
+            try await testModelPicker(officialView, runtime: runtime, app: official, example: example,
+                                      bundled: root, directory: directory, mediaID: image["id"]!)
+        }
         let paired = try await officialView.callAsyncJavaScript("""
             const sketch = APP.ITEMS['p:studio-standing'];
             const match = APP.poseCounterpart(sketch, 1);
@@ -529,6 +533,339 @@ struct MiniAppTests {
             await HIS.refresh();
             return HIS.getList().map(rec => [rec.tcID, rec.inputs?.poses?.length || 0]);
             """, arguments: [:], in: nil, contentWorld: .page) as? [[Any]] ?? []
+    }
+
+    static func testModelPicker(_ view: WKWebView, runtime: MiniAppRuntime, app: MiniAppPackage, example: MiniAppPackage,
+                                bundled: URL, directory: URL, mediaID: Any) async throws {
+        let original = try unwrap(runtime.studio.draft.modelPaths[Qwen21Installation.modelID], "Missing draft model fixture")
+        let bf16 = directory.appendingPathComponent("turbo-bf16")
+        let manager = FileManager.default
+        try manager.copyItem(at: URL(fileURLWithPath: original), to: bf16)
+        // Keep the ConvRot encoder so both metadata-only plans fit 24 GiB hosts.
+        let transformer = "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"
+        try manager.moveItem(at: bf16.appendingPathComponent(transformer),
+                             to: bf16.appendingPathComponent("diffusion_models/qwen_image_2.1_turbo_bf16.safetensors"))
+        let library = try LibraryStore()
+        try library.register(modelID: Qwen21Installation.modelID, path: bf16)
+        let base = directory.appendingPathComponent("qwen-base")
+        try manager.copyItem(at: URL(fileURLWithPath: original), to: base)
+        try manager.moveItem(at: base.appendingPathComponent(transformer),
+                             to: base.appendingPathComponent("diffusion_models/qwen_image_2.1_bf16.safetensors"))
+        try manager.moveItem(at: base.appendingPathComponent("text_encoders/qwen3vl_8b_int8_convrot.safetensors"),
+                             to: base.appendingPathComponent("text_encoders/qwen3vl_8b_bf16.safetensors"))
+        try library.register(modelID: Qwen21Installation.modelID, path: base)
+        let incomplete = directory.appendingPathComponent("incomplete-turbo")
+        try manager.createDirectory(at: incomplete.appendingPathComponent("diffusion_models"), withIntermediateDirectories: true)
+        try Data("checkpoint fixture".utf8).write(to: incomplete.appendingPathComponent(transformer))
+        try library.register(modelID: Qwen21Installation.modelID, path: incomplete)
+        let emptyVAE = directory.appendingPathComponent("empty-vae-turbo")
+        try manager.copyItem(at: URL(fileURLWithPath: original), to: emptyVAE)
+        try Data().write(to: emptyVAE.appendingPathComponent("vae/qwen_image_2.1_vae_bf16.safetensors"))
+        try library.register(modelID: Qwen21Installation.modelID, path: emptyVAE)
+        let flux = directory.appendingPathComponent("flux")
+        let fluxConfigs: [String: [String: Any]] = [
+            "tokenizer/tokenizer.json": ["model": ["type": "BPE"]],
+            "transformer/config.json": ["attention_head_dim": 128, "in_channels": 128, "num_attention_heads": 24,
+                                        "num_layers": 5, "num_single_layers": 20, "joint_attention_dim": 7680],
+            "text_encoder/config.json": ["hidden_size": 2560, "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8],
+            "vae/config.json": ["latent_channels": 32]
+        ]
+        for (relative, config) in fluxConfigs {
+            let file = flux.appendingPathComponent(relative)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: config).write(to: file)
+        }
+        let header = try JSONSerialization.data(withJSONObject: ["weight": ["dtype": "BF16", "shape": [1], "data_offsets": [0, 2]]])
+        var length = UInt64(header.count).littleEndian
+        var tensor = withUnsafeBytes(of: &length) { Data($0) }
+        tensor.append(header); tensor.append(contentsOf: [0, 0])
+        for component in ["transformer", "text_encoder", "vae"] {
+            try tensor.write(to: flux.appendingPathComponent(component + "/model.safetensors"))
+        }
+        try library.register(modelID: "flux2-klein-4b", path: flux)
+        let fixtureAdapter = directory.appendingPathComponent("bf16-only.safetensors")
+        try Data("planning adapter fixture".utf8).write(to: fixtureAdapter)
+        let adapter = LibraryLoRA(id: "bf16-only", modelID: Qwen21Installation.modelID, path: fixtureAdapter.path, name: "BF16 only",
+                                  targets: [.init(modelID: Qwen21Installation.modelID, variants: [Qwen21Installation.turboID], weightFormats: ["bf16"])])
+        do {
+            let lease = try library.acquireLease()
+            defer { withExtendedLifetime(lease) {} }
+            var index = try library.read()
+            index.loras = [adapter]
+            try library.write(index)
+        }
+
+        let info = try await runtime.call("models.workbenchChoices", payload: [:], app: app) as? [String: Any]
+        let choices = info?["choices"] as? [[String: String]] ?? []
+        let initial = try unwrap(info?["selected"] as? String, "Missing selected model")
+        let turbo = choices.filter { $0["engine"] == Qwen21Installation.turboID }
+        let target = try unwrap(turbo.first { $0["title"]?.contains("BF16") == true }?["id"], "Missing Turbo BF16 choice")
+        let baseID = try unwrap(choices.first { $0["engine"] == Qwen21Installation.modelID && $0["title"]?.contains("BF16") == true }?["id"],
+                                "Missing original Qwen BF16 choice")
+        let fluxID = try unwrap(choices.first { $0["engine"] == "flux2-klein-4b" }?["id"], "Missing FLUX choice")
+        let creationDraft = runtime.studio.draft
+        var editing = creationDraft
+        editing.modelID = Qwen21Installation.modelID
+        editing.modelPaths[Qwen21Installation.modelID] = base.path
+        editing.operation = "image.edit"
+        runtime.studio.draft = editing
+        runtime.studio.draft.qwen21DiTCache = "conservative"
+        runtime.studio.draft.qwen21ReferenceSize = 512
+        runtime.studio.draft.acceleration = StudioAcceleration(policy: "gpu_ane")
+        let optimization = try await runtime.call("models.qwenOptimization", payload: ["workbenchInstallationID": baseID], app: app) as? [String: Any]
+        let inherited = optimization?["inherited"] as? [String: Any]
+        try require(inherited?["ditCache"] as? String == "conservative" && inherited?["referenceSize"] as? Int == 512 &&
+                    (inherited?["unavailable"] as? [String])?.contains(where: { $0.contains("ANE") }) == true,
+                    "Workbench should inherit the installed Qwen variant's image-edit options")
+        runtime.studio.selectInstallation(modelID: Qwen21Installation.modelID, path: bf16.path)
+        let turboOptimization = try await runtime.call("models.qwenOptimization", payload: ["workbenchInstallationID": target], app: app) as? [String: Any]
+        try require(turboOptimization?["inherited"] is NSNull && runtime.studio.draft.qwen21ReferenceSize == 1024,
+                    "Passing through a Turbo install must display its own default editor settings")
+        runtime.studio.changeOperation("image.generate")
+        runtime.studio.draft.qwen21WeightCacheBudget = "gib2"
+        runtime.studio.changeOperation("image.edit")
+        try require(runtime.studio.qwenEditOptimization(for: bf16.path)?.weightCacheMiB == 2048,
+                    "The Turbo streaming budget set through its model-loading controls should follow the same installation")
+        runtime.studio.selectInstallation(modelID: Qwen21Installation.modelID, path: base.path)
+        try require(runtime.studio.draft.qwen21ReferenceSize == 512 && runtime.studio.draft.qwen21DiTCache == "conservative",
+                    "Switching back to the ordinary installation should display its saved preferences in Creation")
+        runtime.studio.changeModel("flux2-klein-4b")
+        runtime.studio.changeModel(Qwen21Installation.modelID)
+        try require(runtime.studio.draft.operation == "image.edit" && runtime.studio.draft.qwen21ReferenceSize == 512 &&
+                    runtime.studio.draft.qwen21DiTCache == "conservative",
+                    "Changing model family and returning to Qwen editing should retain its original edit preferences")
+        runtime.studio.save()
+        runtime.studio.draft = creationDraft
+        let savedStudio = StudioState(directory: runtime.store.directory)
+        try require(savedStudio.qwenEditOptimization(for: base.path)?.ditCache == "conservative" &&
+                    savedStudio.qwenEditOptimization(for: base.path)?.referenceSize == 512 &&
+                    savedStudio.qwenEditOptimization(for: bf16.path)?.referenceSize == 1024 &&
+                    savedStudio.qwenEditOptimization(for: bf16.path)?.weightCacheMiB == 2048,
+                    "Both editor preferences should survive switching variants and reopening")
+        let importedDirectory = directory.appendingPathComponent("import-editor-config")
+        let importedStudio = StudioState(directory: importedDirectory)
+        var imported = StudioDraft()
+        imported.modelID = Qwen21Installation.modelID
+        imported.modelPaths[imported.modelID] = base.path
+        imported.operation = "image.edit"
+        imported.steps = 40
+        imported.residency = "component_staged"
+        imported.qwen21DiTCache = "balanced"
+        imported.qwen21ReferenceSize = 512
+        imported.assets = [StudioAsset(path: bundled.appendingPathComponent("samples/demo-outfit.webp").path,
+                                       name: "Outfit", width: 512, height: 512)]
+        let configuration = directory.appendingPathComponent("edit-config.json")
+        try JSONEncoder().encode(imported).write(to: configuration)
+        try importedStudio.importConfiguration(from: configuration)
+        try require(importedStudio.qwenEditOptimization(for: base.path)?.ditCache == "balanced" &&
+                    importedStudio.qwenEditOptimization(for: base.path)?.referenceSize == 512,
+                    "An imported editing configuration should be available immediately")
+        let importedPreferences = StudioState(directory: importedDirectory).qwenEditOptimization(for: base.path)
+        try require(importedPreferences?.ditCache == "balanced" && importedPreferences?.referenceSize == 512,
+                    "Importing a complete editing configuration from another model should publish both preferences")
+        let legacyDirectory = directory.appendingPathComponent("legacy-generator-draft")
+        try manager.createDirectory(at: legacyDirectory, withIntermediateDirectories: true)
+        imported.operation = "image.generate"
+        try JSONEncoder().encode(imported).write(to: legacyDirectory.appendingPathComponent("studio-draft.json"))
+        let upgradedStudio = StudioState(directory: legacyDirectory)
+        try require(upgradedStudio.qwenEditOptimization(for: base.path)?.referenceSize == 512 &&
+                    upgradedStudio.qwenEditOptimization(for: base.path)?.ditCache == "off",
+                    "Legacy text-to-image drafts preserve their editing-only encoding, without copying the generation cache")
+        upgradedStudio.changeOperation("image.edit")
+        try require(upgradedStudio.draft.qwen21ReferenceSize == 512, "Image editing should restore the migrated encoding")
+        try require(choices.count == 4 && turbo.count == 2 && turbo.first?["id"] == initial && turbo.first?["title"]?.contains("INT8") == true &&
+                    choices.allSatisfy { $0["id"]?.contains("/") == false && !$0.values.contains(original) },
+                    "Only complete edit installations with opaque IDs should be shown, with Turbo still preferred")
+        try await rejected("permissionDenied") {
+            try await runtime.call("models.workbenchChoices", payload: [:], app: app, device: UUID(), managesHost: true)
+        }
+        try await rejected("permissionDenied") {
+            try await runtime.call("models.selectWorkbench", payload: ["id": target], app: example)
+        }
+        try await rejected("modelMissing") {
+            try await runtime.call("models.selectWorkbench", payload: ["id": base.path], app: app)
+        }
+        try await rejected("permissionDenied") {
+            try await runtime.call("adapters.list", payload: ["workbenchInstallationID": target], app: app, device: UUID())
+        }
+        try await rejected("permissionDenied") {
+            try await runtime.call("models.qwenOptimization", payload: ["workbenchInstallationID": baseID], app: app, device: UUID())
+        }
+        try await rejected("unsupportedModel") {
+            try await runtime.call("models.qwenOptimization", payload: ["workbenchInstallationID": fluxID], app: app)
+        }
+
+        let selected = try await view.callAsyncJavaScript("""
+            await APP.setTab('studio');
+            const picker = document.getElementById('wbTurboModel');
+            if (!picker || picker.closest('[hidden]')) return null;
+            const wait = async ready => {
+              for (let i = 0; i < 100 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+            };
+            await wait(() => [...picker.options].some(option => option.value === target));
+            if (picker.value !== initial || ![base, flux].every(id => [...picker.options].some(option => option.value === id))
+                || ![...picker.options].some(option => option.textContent.includes('目录'))) return null;
+            picker.value = target;
+            picker.dispatchEvent(new Event('change', { bubbles: true }));
+            await wait(() => !picker.disabled);
+            return { id: picker.value, error: document.querySelector('#wbTurboModelStatus').textContent };
+            """, arguments: ["target": target, "initial": initial, "base": baseID, "flux": fluxID], in: nil, contentWorld: .page) as? [String: String]
+        try require(selected?["id"] == target, "Workbench must select BF16: \(String(describing: selected))")
+        let dialogChecked = try await view.callAsyncJavaScript("""
+            const element = id => document.getElementById(id);
+            const picker = element('wbTurboModel'), button = element('wbQwenOptimization');
+            const mode = element('tcQwenOptimizationMode'), ref = element('tcQwenReferenceSize');
+            const dit = element('tcQwenDiTCache'), done = element('tcSaveQwenOptimization');
+            const wait = async ready => {
+              for (let i = 0; i < 100 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 20));
+            };
+            const choose = async id => {
+              picker.value = id; picker.dispatchEvent(new Event('change', { bubbles: true }));
+              await wait(() => !picker.disabled);
+            };
+            const open = async () => { button.click(); await wait(() => !done.disabled); };
+            const override = () => { mode.value = 'temporary'; mode.dispatchEvent(new Event('change', { bubbles: true })); };
+            await open();
+            const turboOK = mode.value === 'follow' && dit.disabled && ref.value === '1024' &&
+              element('tcQwenDiTHelp').textContent.includes('八步');
+            element('tcCloseQwenOptimization').click();
+            await choose(base);
+            await open();
+            const baseOK = mode.value === 'follow' && dit.value === 'conservative' && ref.value === '512' &&
+              element('tcQwenUnavailable').textContent.includes('ANE');
+            override(); dit.value = 'off'; ref.value = '1024'; done.click();
+            await choose(flux);
+            const fluxOK = button.hidden;
+            await choose(base);
+            await open();
+            const temporaryOK = mode.value === 'temporary' && dit.value === 'off' && ref.value === '1024';
+            mode.value = 'follow'; mode.dispatchEvent(new Event('change', { bubbles: true })); done.click();
+            await open();
+            const resetOK = mode.value === 'follow' && dit.value === 'conservative' && ref.value === '512';
+            element('tcCloseQwenOptimization').click();
+            await choose(turbo);
+            return [turboOK, baseOK, fluxOK, temporaryOK, resetOK];
+            """, arguments: ["base": baseID, "turbo": target, "flux": fluxID], in: nil, contentWorld: .page) as? [Bool]
+        try require(dialogChecked == [true, true, true, true, true],
+                    "Qwen configuration must follow same-weight settings, isolate temporary overrides, and reset: \(String(describing: dialogChecked))")
+        let reopened = MiniAppRuntime(store: runtime.store, studio: runtime.studio, builtIn: bundled)
+        let persisted = try await reopened.call("models.workbenchChoices", payload: [:], app: app) as? [String: Any]
+        try require(persisted?["selected"] as? String == target && runtime.studio.draft.modelPaths[Qwen21Installation.modelID] == original,
+                    "Workbench choice must survive reopening without altering the Creation draft")
+        _ = try await runtime.call("models.selectWorkbench", payload: ["id": baseID], app: app)
+        let browserAdapters = try await runtime.call("adapters.list", payload: [:], app: app, device: UUID()) as? [[String: Any]]
+        try require(browserAdapters?.first?["id"] as? String == adapter.id, "Choosing ordinary Qwen must preserve the LAN Turbo installation")
+        let baseShot = MiniAppShot(prompt: "Keep both subjects", references: [.init(mediaID: nil, shotIndex: nil, role: .person),
+                                                                             .init(mediaID: nil, shotIndex: nil, role: .garment)],
+                                   width: 512, height: 512, matchReferenceAspect: nil, referencePixelBudget: nil,
+                                   seed: nil, adapters: nil, label: nil, context: nil)
+        let assets = [StudioAsset(path: "/fixture/person.png", name: "Person", width: 512, height: 512),
+                      StudioAsset(path: "/fixture/garment.png", name: "Garment", width: 512, height: 512)]
+        let baseRequest = try baseShot.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.modelID, steps: 40,
+                                              output: directory.appendingPathComponent("base.png"), assets: assets, loras: [], workbenchModel: true)
+        try require(baseRequest.steps == 40 && baseRequest.operation == "image.edit" && baseRequest.allow_approximation == nil &&
+                    baseRequest.qwen21_reference_size == 1024 && baseRequest.qwen21_reference_pixel_budget == nil &&
+                    baseRequest.inputs?.map(\.path) == assets.map(\.path),
+                    "Original BF16 must preserve both references at standard size and use the exact base recipe")
+        let basePreference = try unwrap(runtime.studio.qwenEditOptimization(for: base.path), "Missing saved BF16 editor preference")
+        var tuned = baseRequest
+        let tunedNotes = MiniAppRuntime.applyQwenEditOptimization(basePreference, to: &tuned, installation: base, assets: assets)
+        try require(tuned.qwen21_dit_cache == "conservative" && tuned.qwen21_reference_size == 512 &&
+                    tuned.allow_approximation == true && tunedNotes.count == 2 && tuned.steps == 40 &&
+                    tuned.inputs?.map(\.path) == baseRequest.inputs?.map(\.path),
+                    "Qualified BF16 edits should apply inherited settings with the existing sampler and reference order")
+        var rectangle = baseRequest
+        rectangle.height = 384
+        let rectangleNotes = MiniAppRuntime.applyQwenEditOptimization(basePreference, to: &rectangle, installation: base, assets: assets)
+        try require((rectangle.qwen21_dit_cache ?? "off") == "off" && rectangle.qwen21_reference_size == 1024 &&
+                    rectangle.allow_approximation == nil && rectangleNotes.count == 2 && rectangleNotes.allSatisfy { $0.contains("512×512") },
+                    "Incompatible canvas should preserve the standard route and report each reason")
+        _ = try await runtime.call("models.selectWorkbench", payload: ["id": fluxID], app: app)
+        let outfit = try await runtime.call("media.bundled", payload: ["path": "samples/demo-outfit.webp"], app: app) as! [String: Any]
+        let pose = try await runtime.call("media.bundled", payload: ["path": "samples/demo-pose-front.webp"], app: app) as! [String: Any]
+        let refs = [["mediaID": mediaID, "role": "person"], ["mediaID": outfit["id"]!, "role": "garment"],
+                    ["mediaID": pose["id"]!, "role": "pose"]]
+        var fluxRequest: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.flux", "engine": "flux2-klein-4b",
+            "workbenchInstallationID": fluxID, "shots": [["prompt": "Combine the three subjects", "references": refs]]]
+        let fluxPlan = try await runtime.call("workflow.plan", payload: fluxRequest, app: app) as? [String: Any]
+        let plannedFlux = (fluxPlan?["jobs"] as? [[String: Any]])?.first
+        try require(plannedFlux?["steps"] as? Int == 4 && plannedFlux?["referenceCount"] as? Int == 3 &&
+                    plannedFlux?["referencePixelBudget"] == nil && plannedFlux?["referenceSize"] == nil,
+                    "FLUX must plan three ordered references and four steps using its native resize")
+        fluxRequest["engine"] = Qwen21Installation.turboID
+        try await rejected("unsupportedModel") {
+            try await runtime.call("workflow.plan", payload: fluxRequest, app: app)
+        }
+        do {
+            // A sparse encoder larger than the staged budget remains selectable for the streamed route.
+            let encoder = try FileHandle(forWritingTo: directory.appendingPathComponent("planning-encoder.safetensors"))
+            defer { try? encoder.close() }
+            let originalSize = try encoder.seekToEnd()
+            try encoder.truncate(atOffset: ProcessInfo.processInfo.physicalMemory)
+            _ = try await runtime.call("models.selectWorkbench", payload: ["id": initial], app: app)
+            try encoder.truncate(atOffset: originalSize)
+        }
+        let request: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.model",
+            "engine": Qwen21Installation.turboID, "workbenchInstallationID": target,
+            "shots": [["prompt": "Keep this portrait", "references": [["mediaID": mediaID, "role": "person"]],
+                       "referencePixelBudget": 512 * 512, "adapters": [["id": adapter.id]]]]]
+        let plan = try await runtime.call("workflow.plan", payload: request, app: app) as? [String: Any]
+        try require((plan?["jobs"] as? [[String: Any]])?.first?["residency"] as? String == "component_staged",
+                    "An explicit BF16 choice must accept the BF16-only adapter even after the default changed to INT8")
+        var stagedOverride = request
+        stagedOverride["qwenOptimizationOverride"] = ["referenceSize": 512]
+        let stagedPlan = try await runtime.call("workflow.plan", payload: stagedOverride, app: app) as? [String: Any]
+        let stagedJob = (stagedPlan?["jobs"] as? [[String: Any]])?.first
+        try require(stagedJob?["referenceSize"] as? Int == 512 && stagedJob?["referencePixelBudget"] == nil &&
+                    stagedJob?["steps"] as? Int == 8 && runtime.studio.qwenEditOptimization(for: bf16.path)?.referenceSize == 1024,
+                    "A staged Turbo override should change only the planned reference encoding")
+        var stagedHistoryRequest = baseRequest
+        stagedHistoryRequest.model_variant = Qwen21Installation.turboID
+        stagedHistoryRequest.steps = 8
+        let history = NativeJob(id: UUID(), createdAt: Date(), request: stagedHistoryRequest, state: "succeeded", phase: "complete",
+                                completed: 8, total: 8, elapsed: 1, modelPath: bf16.path)
+        try require(runtime.studio.reuse(history, preservingCurrentDraft: false) &&
+                    runtime.studio.qwenEditOptimization(for: bf16.path)?.weightCacheMiB == 2048,
+                    "Reusing a staged edit should preserve the same Turbo installation's separate streaming budget")
+        var streamedHistoryRequest = stagedHistoryRequest
+        streamedHistoryRequest.operation = "image.generate"
+        streamedHistoryRequest.inputs = nil
+        streamedHistoryRequest.residency = "streamed"
+        streamedHistoryRequest.qwen21_stream_weight_budget_bytes = 1024 << 20
+        let streamedHistory = NativeJob(id: UUID(), createdAt: Date(), request: streamedHistoryRequest,
+                                       state: "succeeded", phase: "complete", completed: 8, total: 8, elapsed: 1,
+                                       modelPath: bf16.path)
+        try require(runtime.studio.reuse(streamedHistory, preservingCurrentDraft: false) &&
+                    runtime.studio.qwenEditOptimization(for: bf16.path)?.weightCacheMiB == 1024,
+                    "Reusing a streamed history with a budget should sync that budget without replacing the edit preferences")
+        runtime.studio.draft = creationDraft
+        var streamedOverride: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.optimize",
+            "engine": Qwen21Installation.turboID, "workbenchInstallationID": initial,
+            "qwenOptimizationOverride": ["referenceSize": 512, "weightCacheMiB": 1024, "ditCache": "fast"],
+            "shots": [["prompt": "Keep this portrait", "references": [["mediaID": mediaID, "role": "person"]],
+                       "referencePixelBudget": 512 * 512]]]
+        let streamedPlan = try await runtime.call("workflow.plan", payload: streamedOverride, app: app) as? [String: Any]
+        let streamedJob = (streamedPlan?["jobs"] as? [[String: Any]])?.first
+        let streamedNotes = streamedJob?["optimizationNotes"] as? [String] ?? []
+        try require(streamedJob?["steps"] as? Int == 8 && streamedJob?["residency"] as? String == "streamed" &&
+                    streamedJob?["referencePixelBudget"] as? Int == 512 * 512 && streamedNotes.count == 3 &&
+                    streamedNotes.contains(where: { $0.contains("1024 MiB") }),
+                    "Streamed Turbo should retain the existing shared budget and explain incompatible overrides")
+        streamedOverride.removeValue(forKey: "workbenchInstallationID")
+        try await rejected("permissionDenied") {
+            try await runtime.call("workflow.plan", payload: streamedOverride, app: app, device: UUID(), managesHost: true)
+        }
+        try await rejected("permissionDenied") {
+            try await runtime.call("workflow.plan", payload: request, app: app, device: UUID(), managesHost: true)
+        }
+        _ = try await runtime.call("models.selectWorkbench", payload: ["id": target], app: app)
+        try manager.removeItem(at: bf16)
+        try await rejected("modelMissing") {
+            try await runtime.call("workflow.plan", payload: request, app: app)
+        }
+        let fallback = try await runtime.call("models.workbenchChoices", payload: [:], app: app) as? [String: Any]
+        try require(fallback?["selected"] as? String == initial && (fallback?["choices"] as? [[String: String]])?.count == 3,
+                    "A removed weight must fall back to an available Turbo installation")
     }
 
     static func unwrap<Value>(_ value: Value?, _ message: String) throws -> Value {

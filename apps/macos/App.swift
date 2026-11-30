@@ -140,7 +140,7 @@ private struct StudioResultThumbnail: View {
     private var video: Bool { StudioMediaKind(path: path) == .video }
     var body: some View {
         if video { VideoThumbnail(path: path, maxPixel: maxPixel) }
-        else { MediaPreview(path: path, maxPixel: maxPixel) }
+        else { MediaPreview(path: path, maxPixel: maxPixel, cacheThumbnail: true) }
     }
 }
 
@@ -156,7 +156,13 @@ struct StudioView: View {
     @State private var page: StudioPage? = .studio
     @State private var selected: UUID?
     @State private var selectedTasks: Set<UUID> = []
+    @State private var taskStatus: HistoryTaskStatus = .all
+    @State private var taskSource: HistoryTaskSource = .all
     @State private var resultSelection = HistorySelection()
+    @State private var resultMedia: HistoryMediaFilter = .all
+    @State private var resultSearch = ""
+    @State private var pendingHistoryReuse: NativeJob?
+    @State private var showingPreservedDrafts = false
     @State private var inspector = true
     @State private var previewAssetID: UUID?
     @State private var referenceDropTarget: UUID?
@@ -168,10 +174,14 @@ struct StudioView: View {
     @State private var compareOriginal = false
     @State private var comparisonInputRole = "first_frame"
     @State private var upscaleSourcePath = ""
+    @State private var imageUpscaleSubmissionID: UUID?
     @State private var imageUpscaling = false
     @State private var preferredUpscaleModels: [String: UpscaleModelChoice] = [:]
     @State private var pendingUpscaleReuseSource: String?
     @State private var librarySelection: String?
+    @State private var showingModelAcceleration = false
+    @State private var starterModelID: String?
+    @State private var checkingStarterModel = false
     @Binding var submitting: Bool
     @State private var studioGenerationTask: Task<Void, Never>?
     @State private var annotationAsset: StudioAsset?
@@ -179,7 +189,7 @@ struct StudioView: View {
     @State private var showingCanvasSizing = false
     @State private var showingVideoImages = false
     @State private var keyframeHistoryRole: StudioKeyframeRole?
-    private var selectedJob: NativeJob? { store.jobs.first { $0.id == selected && $0.hasOutput } }
+    private var selectedJob: NativeJob? { selected.flatMap(store.libraryResult) }
     private var previewAsset: StudioAsset? {
         if videoUpscaling { return studio.draft.activeAssets.first }
         return studio.draft.assets.first { $0.id == previewAssetID } ?? studio.draft.activeAssets.first
@@ -193,7 +203,7 @@ struct StudioView: View {
         selected = nil; compareOriginal = false; resultSelection.clear()
         previewAssetID = asset?.id ?? studio.draft.activeAssets.first?.id
     }
-    private var outputJobs: [NativeJob] { store.jobs.filter { $0.hasOutput } }
+    private var outputJobs: [NativeJob] { store.libraryResults }
     private var outputIDs: [UUID] { outputJobs.map(\.id) }
     private var imageHistoryJobs: [NativeJob] {
         outputJobs.filter { $0.outputMediaKind == .image }
@@ -338,7 +348,12 @@ struct StudioView: View {
                 case .models: modelsPage
                 case .tasks: tasksPage
                 case .library: libraryPage
-                case .api: LocalAPIView(api: api, store: store, studio: studio, web: web)
+                case .api:
+                    LocalAPIView(api: api, store: store, studio: studio, web: web, openRequestedModel: { model in
+                        starterModelID = nil
+                        librarySelection = model
+                        page = .models
+                    })
                 }
             }.background(Color(nsColor: .windowBackgroundColor))
         }
@@ -347,6 +362,18 @@ struct StudioView: View {
 
             ToolbarItem(placement: .automatic) { Text((page == .playground ? playground.saved : studio.saved) ? "草稿已保存" : "草稿尚未保存").font(.caption).foregroundStyle(.secondary) }
             ToolbarItem { Button { studio.newDraft(); focusInput(); imageUpscaling = false; page = .studio } label: { Label("新建创作", systemImage: "square.and.pencil") }.disabled(store.busy || assetControlsLocked) }
+            if !studio.preservedHistoryDrafts.isEmpty {
+                ToolbarItem {
+                    Button { showingPreservedDrafts = true } label: { Label("保留的草稿", systemImage: "doc.on.doc") }
+                        .disabled(assetControlsLocked).accessibilityIdentifier("preservedHistoryDrafts")
+                }
+            }
+            if web.modelRequests.contains(where: { $0.status == .pending }) {
+                ToolbarItem {
+                    Button { page = .api } label: { Label("模型安装请求", systemImage: "tray.and.arrow.down") }
+                        .accessibilityIdentifier("modelInstallRequests")
+                }
+            }
             ToolbarItem {
                 if page == .studio || page == .upscale {
                     Button { inspector.toggle() } label: { Label(inspector ? "收起设置" : "展开设置", systemImage: "sidebar.right") }
@@ -376,13 +403,18 @@ struct StudioView: View {
             focusInput(); annotationAsset = nil; preparationAsset = nil; showingCanvasSizing = false
             showingRecentResults = false; ignoredStatusID = latestCreationJob?.id
             if let source = pendingUpscaleReuseSource {
+                preferredUpscaleModels["image"] = UpscaleModelChoice(rawValue: studio.draft.upscaleVariant.modelID)
                 imageUpscaling = true; upscaleSourcePath = source; pendingUpscaleReuseSource = nil; page = .upscale
             } else {
+                if studio.draft.isNativeUpscale {
+                    preferredUpscaleModels[studio.creationKind] = UpscaleModelChoice(rawValue: studio.draft.modelID)
+                }
                 imageUpscaling = false; page = studio.draft.isNativeUpscale ? .upscale : .studio
             }
         }
         .onChange(of: page) { previous, next in
             showingRecentResults = false
+            if previous == .models && next != .models { starterModelID = nil }
             if next == .studio {
                 if imageUpscaling || studio.draft.operation.hasSuffix(".upscale") {
                     guard !store.busy, !submitting, !studio.imageInputsBusy, !store.externalServiceActive,
@@ -409,12 +441,28 @@ struct StudioView: View {
         .onChange(of: studio.draft.initImageID) { _, id in
             if let asset = studio.draft.assets.first(where: { $0.id == id }) { focusInput(asset) }
         }
-        .onChange(of: library.installationGeneration) { _, _ in studio.invalidateStreamingInstallation() }
+        .onChange(of: library.installationGeneration) { _, _ in
+            studio.invalidateStreamingInstallation()
+            Task { await web.refreshModelRequests() }
+        }
+        .onChange(of: library.busy) { _, busy in
+            if !busy {
+                Task { await resumeStarterIfReady(); await web.refreshModelRequests() }
+            }
+        }
+        .onChange(of: studio.draft.modelPaths) { _, _ in
+            Task { await resumeStarterIfReady(); await web.refreshModelRequests() }
+        }
     }
     var body: some View {
         workspaceState
         .sheet(item: $annotationAsset) { asset in Qwen21AnnotationEditor(asset: asset, studio: studio).tint(ciderAccent) }
         .sheet(item: $preparationAsset) { asset in ReferenceImagePreparationView(asset: asset, studio: studio).tint(ciderAccent) }
+        .sheet(item: $pendingHistoryReuse) { job in historyReuseSheet(job) }
+        .sheet(isPresented: $showingPreservedDrafts) { preservedDraftsSheet }
+        .sheet(isPresented: $showingModelAcceleration) {
+            ModelAccelerationSheet(store: store, studio: studio, library: library, submitting: submitting)
+        }
         .sheet(isPresented: $showingCanvasSizing) {
             EditingCanvasSizingView(studio: studio,
                 initialAssetID: studio.draft.activeAssets.first(where: { $0.id == previewAssetID })?.id,
@@ -450,6 +498,7 @@ struct StudioView: View {
             if page != .upscale { creationModeHeader.padding(.horizontal, 18).padding(.vertical, 12) }
             if imageUpscaling {
                 ImageUpscaleView(store: store, studio: studio, showSettings: inspector, sourcePath: $upscaleSourcePath,
+                                 submissionID: $imageUpscaleSubmissionID,
                                  modelSelection: upscaleModelSelection,
                                  manageModels: { showUpscaleModelLibrary(studio.draft.upscaleVariant.modelID) },
                                  historyContent: imageHistoryJobs.isEmpty ? nil : AnyView(resultStrip), selectedPreviewJob: selectedJob,
@@ -573,6 +622,19 @@ struct StudioView: View {
             if api.running {
                 HStack { Label("本地 API 正在接收任务", systemImage: "network"); Spacer(); Button("管理服务") { page = .api } }
                     .font(.caption).padding(8).background(ciderAccent.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if page == .studio, studio.creationKind == "image", !store.busy, starterNeedsModel {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("开始第一份作品").font(.headline)
+                        Text("先选用途。优先使用本机已有的兼容模型。").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("先做一张图") { Task { await startStillImage(editing: false) } }
+                    Button("先修一张图") { Task { await startStillImage(editing: true) } }
+                }.padding(10).background(ciderAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .disabled(assetControlsLocked || store.externalServiceActive || checkingStarterModel)
+                    .accessibilityIdentifier("starterImageActions")
             }
             GeometryReader { proxy in
                 ScrollView(.vertical) {
@@ -785,6 +847,76 @@ struct StudioView: View {
             imageUpscaling = false; focusInput(); page = .studio
         }
     }
+    private var starterNeedsModel: Bool {
+        let path = studio.draft.modelPath
+        if !FileManager.default.isReadableFile(atPath: path) { return true }
+        let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let model = studio.draft.modelID
+        guard let report = library.inspection(modelID: model, path: canonical) else { return false }
+        let downloaded = library.installations.contains { $0.modelID == model && $0.path == canonical && $0.repository != nil }
+        return downloaded ? report.status != "files_present" : report.status == "incomplete"
+    }
+    private func starterInstallation(_ modelID: String) async -> String? {
+        let registered = library.installations.filter { $0.modelID == modelID }
+        let configured = studio.draft.modelPaths[modelID] ?? ""
+        if !configured.isEmpty {
+            let path = URL(fileURLWithPath: configured).resolvingSymlinksInPath().path
+            let downloaded = registered.contains { $0.path == path && $0.repository != nil }
+            if await library.canUseForCreation(modelID: modelID, path: path, downloaded: downloaded) { return path }
+        }
+        for item in registered {
+            if await library.canUseForCreation(modelID: modelID, path: item.path, downloaded: item.repository != nil) { return item.path }
+        }
+        return nil
+    }
+    private func resumeStarterIfReady() async {
+        guard let starter = starterModelID, page == .models, librarySelection == starter, studio.draft.modelID == starter else { return }
+        let workspace = studio.workspaceResetID
+        guard let path = await starterInstallation(starter), starterModelID == starter, page == .models,
+              librarySelection == starter, studio.draft.modelID == starter, studio.workspaceResetID == workspace,
+              !assetControlsLocked, !store.busy, !store.externalServiceActive else { return }
+        starterModelID = nil
+        studio.selectInstallation(modelID: starter, path: path)
+        page = .studio
+    }
+    private func startStillImage(editing: Bool) async {
+        guard !checkingStarterModel else { return }
+        checkingStarterModel = true
+        defer { checkingStarterModel = false }
+        let workspace = studio.workspaceResetID
+        let originalModel = studio.draft.modelID, originalOperation = studio.draft.operation
+        let operations = editing ? ["image.edit", "image.transform"] : ["image.generate"]
+        let candidates = studio.models.filter { model in model.executor && operations.contains(where: model.supports) }
+        var available: (model: StudioModel, path: String)?
+        for candidate in candidates {
+            if let path = await starterInstallation(candidate.id) {
+                available = (candidate, path)
+                break
+            }
+        }
+        guard page == .studio, studio.workspaceResetID == workspace, studio.draft.modelID == originalModel,
+              studio.draft.operation == originalOperation, !assetControlsLocked, !store.busy, !store.externalServiceActive else { return }
+        guard let model = available?.model
+            ?? candidates.first(where: { $0.id == "flux2-klein-4b" })
+            ?? candidates.first(where: { candidate in LibraryRecipe.all.contains { $0.modelID == candidate.id && $0.downloadVariants.contains(where: \.runnable) } }),
+            let operation = operations.first(where: model.supports) else {
+            page = .models
+            return
+        }
+        if studio.draft.modelID != model.id { studio.selectModel(model.id) }
+        studio.changeOperation(operation)
+        if studio.draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || studio.draft.prompt == StudioDraft().prompt {
+            studio.draft.prompt = editing ? "保留主体和构图，改善自然光与色彩。" : "窗边的一杯咖啡，柔和的晨光，暖色静物摄影。"
+        }
+        studio.save()
+        if let path = available?.path {
+            studio.selectInstallation(modelID: model.id, path: path)
+        } else {
+            starterModelID = model.id
+            librarySelection = model.id
+            page = .models
+        }
+    }
     private func useVideoAsUpscaleSource(_ job: NativeJob) {
         let date = job.createdAt.formatted(date: .abbreviated, time: .shortened)
         openUpscale(kind: "video", source: job.request.output, videoSourceName: "历史视频 · \(date)")
@@ -810,7 +942,7 @@ struct StudioView: View {
                                     } else { useResultForVideo(job) }
                                 } label: {
                                     VStack(spacing: 4) {
-                                        MediaPreview(path: job.request.output, maxPixel: 240).frame(height: 88)
+                                        MediaPreview(path: job.request.output, maxPixel: 240, cacheThumbnail: true).frame(height: 88)
                                         Text(job.request.prompt).font(.caption2).lineLimit(1)
                                     }.frame(maxWidth: .infinity).contentShape(Rectangle())
                                 }.buttonStyle(.plain).disabled(historySourceLocked)
@@ -1225,7 +1357,10 @@ struct StudioView: View {
                 Button(studio.draft.modelPath.isEmpty ? "选择模型…" : "管理模型") { page = .models }
             }
             Divider()
-            if studio.draft.hasQwen21TurboCheckpoint {
+            if studio.draft.modelID == "ltx-2.5-distilled" {
+                LabeledContent("采样步数", value: "\(StudioDraft.ltxSteps) 步（固定）")
+                    .accessibilityIdentifier("ltxFixedSteps")
+            } else if studio.draft.hasQwen21TurboCheckpoint {
                 LabeledContent("采样步数", value: "8 步（Turbo 固定）")
                     .accessibilityIdentifier("qwenTurboFixedSteps")
             } else { VStack(alignment: .leading, spacing: 6) {
@@ -1266,13 +1401,13 @@ struct StudioView: View {
                 HStack {
                     Button("5 秒 · 480p 桶") {
                         studio.draft.width = 768; studio.draft.height = 448
-                        studio.draft.frames = 121; studio.draft.fps = 24
-                        studio.draft.steps = 11
+                        studio.draft.frames = 121; studio.draft.fps = StudioDraft.ltxFPS
+                        studio.draft.steps = StudioDraft.ltxSteps
                     }.font(.caption)
                     Button("5 秒 · 720p 桶") {
                         studio.draft.width = 1280; studio.draft.height = 704
-                        studio.draft.frames = 121; studio.draft.fps = 24
-                        studio.draft.steps = 11
+                        studio.draft.frames = 121; studio.draft.fps = StudioDraft.ltxFPS
+                        studio.draft.steps = StudioDraft.ltxSteps
                     }.font(.caption)
                 }
                 Text("LTX 会使用 64 的倍数；480/720 高度分别向下对齐为 448/704。121 帧约 5.04 秒。")
@@ -1310,9 +1445,23 @@ struct StudioView: View {
                 Text("视频参数").font(.subheadline)
                 HStack {
                     TextField("帧数", value: $studio.draft.frames, format: .number).textFieldStyle(.roundedBorder)
-                    TextField("FPS", value: $studio.draft.fps, format: .number).textFieldStyle(.roundedBorder)
+                    if studio.draft.modelID == "ltx-2.5-distilled" {
+                        Menu("时长预设") {
+                            ForEach(1...5, id: \.self) { seconds in
+                                let frames = seconds * StudioDraft.ltxFPS + 1
+                                Button("约 \(seconds) 秒 · \(frames) 帧") { studio.draft.frames = frames }
+                            }
+                        }.accessibilityIdentifier("ltxDurationPresets")
+                    } else {
+                        TextField("FPS", value: $studio.draft.fps, format: .number).textFieldStyle(.roundedBorder)
+                    }
                 }.disabled(studio.draft.modelID == "seedvr2-3b")
-                if studio.draft.modelID == "seedvr2-3b" {
+                if studio.draft.modelID == "ltx-2.5-distilled" {
+                    LabeledContent("帧率", value: "\(StudioDraft.ltxFPS) FPS（固定）")
+                        .accessibilityIdentifier("ltxFixedFPS")
+                    Text("可自定义 9–361 帧，帧数需满足 8n+1。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if studio.draft.modelID == "seedvr2-3b" {
                     Text("帧数和 FPS 从源视频读取并锁定；更换源视频会自动更新。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1340,24 +1489,29 @@ struct StudioView: View {
                 TextField("42", text: $studio.draft.seedText).textFieldStyle(.roundedBorder).disabled(studio.draft.randomSeed).accessibilityIdentifier("seed")
                 Button { studio.draft.seedText = String(Int.random(in: 0...2147483647)); studio.draft.randomSeed = false } label: { Image(systemName: "dice") }.help("随机一次并固定种子")
             }
-            VStack(alignment: .leading, spacing: 8) {
-                Text("计算设备").font(.caption)
-                Toggle("GPU", isOn: .constant(true)).toggleStyle(.checkbox).disabled(true)
-                let qwenLoRA = studio.draft.modelID == "qwen-image-2.1" && !studio.draft.activeLoRAs.isEmpty && !studio.draft.usesRuntimeANE
-                Toggle("额外启用 ANE", isOn: Binding(get: { studio.draft.usesANE && !qwenLoRA }, set: { studio.setANEEnabled($0) }))
-                    .toggleStyle(.checkbox).disabled(store.busy || submitting || model?.supports_gpu_ane != true ||
-                        studio.draft.zImageVariant?.id == "nvfp4" || qwenLoRA || studio.draft.usesQwen21InstalledRecipe ||
-                        (studio.draft.modelID == "ltx-2.5-distilled" && studio.draft.operation == "video.keyframes"))
-                    .accessibilityIdentifier("enableANE")
-                Text(studio.draft.usesQwen21InstalledRecipe ? "此 Qwen 安装使用 GPU。" :
-                     studio.draft.aneConfigurationNotice ?? (qwenLoRA ? "App 中 Qwen LoRA 使用纯 GPU，基础模型的 ANE 分区不包含适配器。" : (studio.draft.usesANE ? "生成前检查匹配分区。ANE 不保证更快；首次加载较慢，长文本可优先使用 GPU。" : "默认只使用 GPU。"))).font(.caption2).foregroundStyle(.secondary)
-                if studio.draft.modelID == "qwen-image-2.1", (studio.draft.acceleration?.policy ?? "gpu") != "gpu" || !studio.draft.profilePath.isEmpty {
-                    Button("改用纯 GPU") { studio.draft.profilePath = ""; studio.setANEEnabled(false) }
-                        .disabled(store.busy || submitting).accessibilityIdentifier("qwenLoRAUseGPU")
+            if studio.draft.usesImageAccelerationSettings {
+                Button("高级加速与缓存配置") { showingModelAcceleration = true }
+                    .disabled(assetControlsLocked)
+                    .accessibilityIdentifier("openModelAcceleration")
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("计算设备").font(.caption)
+                    Toggle("GPU", isOn: .constant(true)).toggleStyle(.checkbox).disabled(true)
+                    Toggle("额外启用 ANE", isOn: Binding(get: { studio.draft.usesANE }, set: { studio.setANEEnabled($0) }))
+                        .toggleStyle(.checkbox).disabled(store.busy || submitting || model?.supports_gpu_ane != true ||
+                            (studio.draft.modelID == "ltx-2.5-distilled" && studio.draft.operation == "video.keyframes"))
+                        .accessibilityIdentifier("enableANE")
+                    Text(studio.draft.aneConfigurationNotice ?? (studio.draft.usesANE
+                         ? "生成前检查匹配分区。ANE 不保证更快；首次加载较慢，长文本可优先使用 GPU。" : "默认只使用 GPU。"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if studio.draft.usesANE, let status = store.accelerationStatus { Text(status).font(.caption2).foregroundStyle(.secondary) }
                 }
-                if ["z-image-turbo", "qwen-image-2.1"].contains(studio.draft.modelID) { Button("高级加速与缓存配置") { librarySelection = studio.draft.modelID; page = .models } }
-                if studio.draft.usesANE, let status = store.accelerationStatus { Text(status).font(.caption2).foregroundStyle(.secondary) }
             }
+            TinyVAEControls(
+                draft: $studio.draft,
+                locked: store.busy || submitting || studio.imageInputsBusy || store.externalServiceActive,
+                showsUnavailable: studio.draft.usesImageAccelerationSettings
+            )
             if studio.draft.blocksOrdinaryQwenLoRA {
                 Text("LoRA 暂不可用于此 Qwen 安装。已保存的适配器可在兼容模型中使用。")
                     .font(.caption2).foregroundStyle(.secondary).accessibilityIdentifier("qwenInstalledLoRAUnavailable")
@@ -1418,19 +1572,9 @@ struct StudioView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            if studio.draft.modelID == "qwen-image-2.1" {
-                if studio.draft.operation == "image.edit" {
-                    Divider()
-                    Qwen21ReferenceEncodingSettings(draft: studio.draft,
-                        locked: store.busy || submitting || studio.imageInputsBusy || store.externalServiceActive,
-                        setSize: { studio.setQwen21ReferenceSize($0) })
-                }
-                if !studio.draft.usesQwen21InstalledRecipe {
-                    Divider()
-                    qwen21DiTCacheSettings
-                    Divider()
-                    DisclosureGroup("提示词增强") { promptEnhancementSettings.padding(.top, 8) }
-                }
+            if studio.draft.modelID == "qwen-image-2.1", !studio.draft.usesQwen21InstalledRecipe {
+                Divider()
+                DisclosureGroup("提示词增强") { promptEnhancementSettings.padding(.top, 8) }
             }
             if studio.creationKind != "video" && studio.draft.modelID != "seedvr2-3b" {
                 Divider()
@@ -1440,73 +1584,16 @@ struct StudioView: View {
                                     showsVariantPicker: false, manageModels: { librarySelection = studio.draft.upscaleVariant.modelID; page = .models })
                 }
             }
-            TinyVAEControls(draft: $studio.draft, locked: store.busy || submitting || studio.imageInputsBusy || store.externalServiceActive)
-            DisclosureGroup("高级参数") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("动态文本长度", isOn: $studio.draft.dynamicText).controlSize(.small)
-                    if studio.draft.publicStreamingModel {
-                        Picker(studio.draft.modelID == "ltx-2.5-distilled" ? "校准内存预设（可选）" : "流式内存档位", selection: Binding(
-                            get: { studio.draft.streaming.selection },
-                            set: { studio.setStreamingSelection($0) })) {
-                            ForEach(StudioStreamingSelection.allCases) { value in
-                                let option = studio.streamingOption(for: value)
-                                let unavailable = value != .off && option?.status != "available"
-                                Text(value.label + (option?.status == "candidate" ? "（待验证）" : unavailable ? "（不可用）" : option?.release_channel == "public-calibrated" ? "（已校准）" : ""))
-                                    .tag(value)
-                                    .disabled(unavailable)
-                            }
-                        }
-                        .disabled(store.busy || submitting ||
-                                  (studio.draft.modelID == "ltx-2.5-distilled" && studio.draft.operation == "video.keyframes"))
-                        .accessibilityIdentifier("publicStreamingSelection")
-                        if studio.draft.modelID == "ltx-2.5-distilled", studio.draft.operation == "video.keyframes" {
-                            Text("首尾帧使用下方的 GPU 加载方式，暂不支持校准内存档位。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        } else if studio.streamingOptionsLoading {
-                            Text("正在检查当前模型与本机物理内存的可用档位…")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        } else if studio.draft.streaming.selection != .off,
-                                  let option = studio.streamingOption(for: studio.draft.streaming.selection) {
-                            let selection = studio.draft.streaming.selection
-                            let detail = option.status == "available"
-                                ? "已校验本地模型，生成前会再次确认。"
-                                : option.status == "candidate"
-                                    ? "请先选择本地模型，完成档位验证。"
-                                    : "当前模型或任务尚无匹配的已验证档位。"
-                            Text("\(selection.label)：\(detail)")
-                                .font(.caption2)
-                                .foregroundStyle(option.status == "available" ? .green : .orange)
-                            if studio.draft.modelID == "z-image-turbo", option.status != "available" {
-                                Button("恢复常驻加载，保留当前设置") { studio.useZImageResidentLoading() }
-                                    .disabled(store.busy || submitting)
-                                    .accessibilityIdentifier("recoverUnavailableStreamingTarget")
-                            }
-                            if option.release_channel == "public-calibrated" {
-                                Text("此档位已针对匹配的模型、设备和任务校准内存用量；预算不是内存硬上限，也不保证没有交换或一定更快。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        } else if studio.draft.streaming.selection == .off {
-                            let recommendation = studio.recommendedStreamingSelection
-                            if studio.draft.modelID == "ltx-2.5-distilled", studio.draft.residency == "streamed" {
-                                Text("分块流式加载已开启；这里的关闭仅指未选择额外的校准预设。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            } else if studio.draft.modelID == "z-image-turbo", studio.draft.residency == "streamed" {
-                                Text("当前使用下方的实验流式设置；未启用校准档位。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            } else if recommendation != .off {
-                                Text("当前可用档位：\(recommendation.label)；未选择档位时使用下方加载方式。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            } else {
-                                Text(studio.streamingOptions?.targets.contains(where: { $0.status == "candidate" }) == true
-                                     ? "已有候选档位，请先选择本地模型完成验证。"
-                                     : "暂无经过验证的流式档位，使用下方加载方式。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        if let error = studio.streamingOptionsError {
-                            Text(error).font(.caption2).foregroundStyle(.orange)
-                        }
-                    }
+            if !studio.draft.usesImageAccelerationSettings { otherExecutionSettings }
+            Spacer(minLength: 8)
+            Text("一次生成一个结果\n图片、提示词与参数均保存在本机。").font(.caption2).foregroundStyle(.secondary)
+        }.disabled(assetControlsLocked)
+    }
+    @ViewBuilder private var otherExecutionSettings: some View {
+        DisclosureGroup("高级参数") {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("动态文本长度", isOn: $studio.draft.dynamicText).controlSize(.small)
+                ModelLoadingSettings(studio: studio, locked: store.busy || submitting) {
                     if studio.draft.modelID == "ltx-2.5-distilled" {
                         Picker("视频 VAE", selection: Binding(
                             get: { studio.draft.ltxVideoVAE },
@@ -1572,134 +1659,10 @@ struct StudioView: View {
                         Text("近似模式只修改 Stage-2；需要多 prompt/seed 质量回归，720p 自动限制为画质优先。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
-                    if studio.draft.modelID == "z-image-turbo", let profile = StudioLocalStreamingProfile.bundled {
-                        Button("应用本机实验流式配置（512×512 · 9 步）") {
-                            studio.applyLocalStreamingProfile(profile)
-                        }
-                        .disabled(store.busy || submitting || profile.conflict(draft: studio.draft) != nil)
-                        .accessibilityIdentifier("localExperimentalStreamingProfile")
-                        Text(profile.conflict(draft: studio.draft)
-                             ?? "仅本机实验：M4 Pro / 48 GiB、BF16、纯 GPU、无 LoRA。采样预算 10 GiB，不是应用内存上限；尚未通过正式容量认证。")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    if studio.draft.modelID == "z-image-turbo", studio.draft.zImageRequiresResident, !studio.draft.usesPublicStreaming {
-                        LabeledContent("模型驻留", value: "常驻")
-                        Text(studio.draft.zImageVariant?.id == "int8-convrot"
-                             ? "INT8 流式加载仅在 Apple M5、16 GiB 或 Apple M5 Pro、24 GiB 的机器上启用；当前设备使用常驻加载。"
-                             : "此权重版本使用常驻加载。")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    } else if studio.draft.modelID == "z-image-turbo" && !studio.draft.usesPublicStreaming {
-                        Picker("模型驻留", selection: Binding(get: { studio.draft.residency }, set: { value in
-                            studio.setZImageResidency(value)
-                        })) {
-                            Text("常驻").tag("resident")
-                            Text("流式加载（实验）").tag("streamed")
-                        }.disabled(store.busy || submitting).accessibilityIdentifier("zImageResidency")
-                        if studio.draft.residency == "streamed" {
-                            Picker("采样内存预算", selection: $studio.draft.zImageStreamingBudgetGiB) {
-                                ForEach(studio.draft.zImageVariant?.id == "int8-convrot" &&
-                                        AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming") &&
-                                        !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming")
-                                        ? [6, 8] : [6, 8, 10, 12], id: \.self) { Text("\($0) GiB").tag($0) }
-                            }.disabled(store.busy || submitting)
-                            Text(AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming")
-                                 ? "支持 Comfy BF16 / INT8 ConvRot，不支持 LoRA。本机已启用 M5 ANE 流式优化：只加载 GPU 负责的 MLP 权重，首次准备需要整理权重。预算不包含 ANE，也不是整个应用的内存硬上限。"
-                                 : "支持 Comfy BF16 / INT8 ConvRot、纯 GPU、不使用 LoRA。提前读取下一层以降低内存占用；速度取决于磁盘。预算用于采样阶段规划，并非整个应用的内存硬上限。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            if studio.draft.zImageVariant?.id == "int8-convrot" {
-                                Text("INT8 权重能全部放入预算时会自动保留，避免重复读取。")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    } else if studio.draft.supportsQwen21ConvrotStreaming {
-                        Picker("模型驻留", selection: $studio.draft.residency) {
-                            Text("流式加载").tag("streamed")
-                            Text("常驻").tag("resident")
-                        }.disabled(store.busy || submitting).accessibilityIdentifier("qwenConvrotResidency")
-                        if studio.draft.residency == "streamed" {
-                            Picker("权重缓存预算", selection: $studio.draft.qwen21WeightCacheBudget) {
-                                ForEach(Qwen21WeightCacheBudget.allCases,id: \.rawValue) { budget in
-                                    Text(budget.title).tag(budget.rawValue)
-                                }
-                            }.disabled(store.busy || submitting).accessibilityIdentifier("qwenWeightCacheBudget")
-                            if studio.draft.qwen21WeightCacheBudget == Qwen21WeightCacheBudget.custom.rawValue {
-                                HStack {
-                                    Text("自定义预算")
-                                    Spacer()
-                                    TextField("MiB",value:$studio.draft.qwen21WeightCacheCustomMiB,format:.number)
-                                        .frame(width:85).accessibilityLabel("自定义权重缓存预算（MiB）")
-                                        .accessibilityIdentifier("qwenWeightCacheCustomMiB")
-                                        .help("1024–16384 MiB（1–16 GiB）")
-                                    Text("MiB")
-                                }.accessibilityElement(children:.contain).disabled(store.busy || submitting)
-                            }
-                            Text("增加预算会缓存更多 DiT 权重，减少重复读取，不改变计算精度，采样后释放。预算包含固定权重和流式缓冲；激活、预览与 VAE 另计。实际缓存层数受可用内存限制，可在任务详情查看。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            Text("按层读取编码器和 DiT，适用于最大 512×512 的文生图。M5 及更新芯片在 macOS 26.4 或更新版本使用 W8A8。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    } else if studio.draft.modelID == "z-image-turbo-gguf" {
-                        LabeledContent("模型驻留", value: "常驻")
-                            .font(.caption)
-                    } else if studio.draft.modelID == "ltx-2.5-distilled" && !studio.draft.usesPublicStreaming {
-                        Picker("模型加载", selection: Binding(get: { studio.draft.residency }, set: { studio.setLTXResidency($0) })) {
-                            Text("分块流式 · 12 GiB（默认）").tag("streamed")
-                            Text("常驻").tag("resident")
-                            Text("分阶段释放").tag("component_staged")
-                        }.disabled(store.busy || submitting).accessibilityIdentifier("ltxResidency")
-                        if studio.draft.residency == "streamed" {
-                            Text("按预算保留部分权重并预取后续块，支持文生视频、图生视频、首尾帧与同步音频。12 GiB 是采样预算，文本编码、VAE 和系统内存另计，不能保证没有 swap。任务使用独立进程，结束或取消后释放。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    } else if studio.draft.modelID == "seedvr2-3b" {
-                        Picker("模型驻留", selection: $studio.draft.residency) {
-                            Text("常驻（速度优先）").tag("resident")
-                            Text("分阶段（降低活跃内存）").tag("component_staged")
-                        }.disabled(store.busy || submitting).accessibilityIdentifier("seedvr2Residency")
-                        if studio.draft.residency == "component_staged" {
-                            Text("VAE 阶段释放 DiT，采样时重新加载；会增加加载耗时。峰值以实际任务报告为准，并非应用或系统的内存硬上限。")
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                    } else if !studio.draft.usesPublicStreaming {
-                        Picker("模型驻留", selection: $studio.draft.residency) { Text("保留图像权重").tag("resident"); Text("分阶段释放").tag("component_staged") }
-                    }
-                    if !studio.draft.usesQwen21InstalledRecipe {
-                        Button(studio.draft.profilePath.isEmpty ? "选择加速配置…" : "更换加速配置…", action: chooseProfile)
-                    }
-                    if !studio.draft.profilePath.isEmpty {
-                        Text(URL(fileURLWithPath: studio.draft.profilePath).lastPathComponent).font(.caption2)
-                        Button("恢复默认 GPU") { studio.draft.profilePath = ""; studio.setANEEnabled(false) }
-                    }
-                    Text("加速配置由引擎校验。本次请求的真实执行计划可在任务详情中查看。").font(.caption2).foregroundStyle(.secondary)
-                }.padding(.top, 12)
-            }
-            Spacer(minLength: 8)
-            Text("一次生成一个结果\n图片、提示词与参数均保存在本机。").font(.caption2).foregroundStyle(.secondary)
-        }.disabled(assetControlsLocked)
-    }
-    private var qwen21DiTCacheSettings: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("DiT 缓存（实验性）").font(.subheadline.weight(.medium))
-            Picker("缓存档位", selection: $studio.draft.qwen21DiTCache) {
-                ForEach(Qwen21DiTCacheMode.allCases) { mode in Text(mode.title).tag(mode.rawValue) }
-            }.disabled(studio.draft.qwen21DiTCacheUnavailableReason != nil)
-                .accessibilityIdentifier("qwen21DiTCacheMode")
-            if let reason = studio.draft.qwen21DiTCacheUnavailableReason {
-                Text(reason).font(.caption2).foregroundStyle(.secondary).accessibilityIdentifier("qwen21DiTCacheUnavailable")
-                if studio.draft.qwen21DiTCache != "off" {
-                    Button("关闭 DiT 缓存") { studio.draft.qwen21DiTCache = "off" }
-                        .font(.caption).accessibilityIdentifier("disableQwen21DiTCache")
                 }
-            }
-            if let mode = Qwen21DiTCacheMode(rawValue: studio.draft.qwen21DiTCache) {
-                Text(mode.detail).font(.caption2).foregroundStyle(.secondary)
-            } else {
-                Button("恢复默认关闭") { studio.draft.qwen21DiTCache = "off" }.font(.caption)
-            }
-            Text("可先试均衡；优先保留细节选保守，快速用于预览。相同参考图与提示词的重复编辑，额外收益可能较小。")
-                .font(.caption2).foregroundStyle(.secondary)
-            Text("近似复用采样步骤的中间层，可能改变细节；默认关闭。与编辑参考图前缀缓存不同，启用时两者互斥。")
-                .font(.caption2).foregroundStyle(.secondary)
+                ModelAccelerationProfileControls(studio: studio, locked: store.busy || submitting)
+                Text("加速配置由引擎校验。本次请求的真实执行计划可在任务详情中查看。").font(.caption2).foregroundStyle(.secondary)
+            }.padding(.top, 12)
         }
     }
     @ViewBuilder private var runStatus: some View {
@@ -1823,27 +1786,42 @@ struct StudioView: View {
             .disabled(preparingSubmission || studio.imageInputsBusy)
     }
     private var tasksPage: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let deletableJobIDs = store.deletableJobIDs
+        let requiredJobIDs = store.requiredJobIDs
+        let visible = store.jobs.filter { taskStatus.includes($0) && taskSource.includes($0) }
+        let visibleDeletable = deletableJobIDs.intersection(visible.map(\.id))
+        let selected = selectedTasks.intersection(visibleDeletable)
+        return VStack(alignment: .leading, spacing: 16) {
             Text("任务与历史").font(.largeTitle.weight(.medium))
-            Text("删除任务记录保留结果文件；删除图片或视频会移到废纸篓。").foregroundStyle(.secondary)
+            Text("删除任务记录后，图片或视频仍可在素材库找到。删除作品会移到废纸篓。").foregroundStyle(.secondary)
             HStack {
-                Button(selectedTasks == store.deletableJobIDs && !selectedTasks.isEmpty ? "取消全选" : "全选") {
-                    selectedTasks = selectedTasks == store.deletableJobIDs ? [] : store.deletableJobIDs
-                }.disabled(store.deletableJobIDs.isEmpty).accessibilityIdentifier("selectAllTasks")
-                Text("已选择 \(selectedTasks.count) 项").font(.callout).foregroundStyle(.secondary)
-                Button("删除所选任务", role: .destructive) { deleteTasks(selectedTasks) }
-                    .disabled(selectedTasks.isEmpty).accessibilityIdentifier("deleteSelectedTasks")
+                Picker("状态", selection: $taskStatus) {
+                    ForEach(HistoryTaskStatus.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.fixedSize().accessibilityIdentifier("historyStatusFilter")
+                Picker("来源", selection: $taskSource) {
+                    ForEach(HistoryTaskSource.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.fixedSize().accessibilityIdentifier("historySourceFilter")
                 Spacer()
-                Button("清空任务历史", role: .destructive) {
+                Text("显示 \(visible.count) 项").foregroundStyle(.secondary)
+            }
+            HStack {
+                Button(selected == visibleDeletable && !selected.isEmpty ? "取消全选" : "全选当前 \(visibleDeletable.count) 项") {
+                    selectedTasks = selected == visibleDeletable ? [] : visibleDeletable
+                }.disabled(visibleDeletable.isEmpty).accessibilityIdentifier("selectAllTasks")
+                Text("已选择 \(selected.count) 项").font(.callout).foregroundStyle(.secondary)
+                Button("删除所选任务", role: .destructive) { deleteTasks(selected) }
+                    .disabled(selected.isEmpty).accessibilityIdentifier("deleteSelectedTasks")
+                Spacer()
+                Button("清空全部任务历史", role: .destructive) {
                     do { try store.clearHistory(); selectedTasks = [] }
                     catch { studio.message = error.localizedDescription }
-                }.disabled(store.deletableJobIDs.isEmpty).accessibilityIdentifier("clearTaskHistory")
+                }.disabled(deletableJobIDs.isEmpty).accessibilityIdentifier("clearTaskHistory")
             }
-            if store.jobs.contains(where: { !store.deletableJobIDs.contains($0.id) }) {
-                Text("进行中的任务会保留，完成或取消后可删除。").font(.caption).foregroundStyle(.secondary)
+            if deletableJobIDs.count < store.jobs.count {
+                Text("进行中的任务及其依赖的记录会保留。").font(.caption).foregroundStyle(.secondary)
             }
             if !store.deletedJobs.isEmpty { Button("撤销删除 \(store.deletedJobs.count) 项任务") { do { try store.undoDeleteJob() } catch { studio.message = error.localizedDescription } }.accessibilityIdentifier("undoDeleteJob") }
-            List(store.jobs) { job in
+            List(visible) { job in
                 DisclosureGroup {
                     if job.automationRequestJSON != nil {
                         Label("本机 HTTP API", systemImage: "network").font(.caption).foregroundStyle(.secondary)
@@ -1876,7 +1854,7 @@ struct StudioView: View {
                         }
                         if job.outputDeleted == true { Text("\(job.outputMediaKind.title)已删除").foregroundStyle(.secondary) }
                         Button("删除任务记录", role: .destructive) { deleteTasks([job.id]) }
-                            .disabled(!store.deletableJobIDs.contains(job.id)).accessibilityIdentifier("deleteJob")
+                            .disabled(!deletableJobIDs.contains(job.id)).accessibilityIdentifier("deleteJob")
                     }.buttonStyle(.borderless).accessibilityElement(children: .contain)
                     if let json = job.resultJSON { DisclosureGroup("执行与性能详情") { Text(json).font(.system(.caption, design: .monospaced)).textSelection(.enabled) } }
                 } label: {
@@ -1885,31 +1863,55 @@ struct StudioView: View {
                             get: { selectedTasks.contains(job.id) },
                             set: { if $0 { selectedTasks.insert(job.id) } else { selectedTasks.remove(job.id) } }
                         )).toggleStyle(.checkbox).labelsHidden()
-                            .disabled(!store.deletableJobIDs.contains(job.id))
+                            .disabled(!deletableJobIDs.contains(job.id))
                             .accessibilityIdentifier("selectTask-\(job.id)")
                         VStack(alignment: .leading) {
                             Text(job.request.prompt).lineLimit(1)
-                            Text("\(job.workflowName ?? operationName(job.request.operation ?? "image.generate")) · \(job.request.width)×\(job.request.height) · 种子 \(job.request.seed)")
+                            Text("\(HistoryTaskSource(job: job).rawValue) · \(job.workflowName ?? operationName(job.request.operation ?? "image.generate")) · \(job.request.width)×\(job.request.height) · 种子 \(job.request.seed)")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        Spacer(); Text(stateName(job.state)).font(.caption)
+                        Spacer()
+                        if job.isTerminal && requiredJobIDs.contains(job.id) {
+                            Label("后续任务依赖", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text(stateName(job.state)).font(.caption)
                     }
                 }.padding(.vertical, 6)
             }.listStyle(.inset)
+                .overlay {
+                    if visible.isEmpty { ContentUnavailableView(store.jobs.isEmpty ? "还没有任务" : "没有符合筛选的任务", systemImage: "list.bullet.rectangle") }
+                }
             runStatus
-        }.padding(28)
+        }.padding(28).onChange(of: visibleDeletable, initial: true) { _, ids in selectedTasks.formIntersection(ids) }
     }
     private var libraryPage: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let output = outputJobs
+        let query = resultSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = output.filter { resultMedia.includes($0, matching: query) }
+        let orderedIDs = visible.map(\.id)
+        let visibleIDs = Set(orderedIDs)
+        return VStack(alignment: .leading, spacing: 18) {
             Text("素材库").font(.largeTitle.weight(.medium))
             Text("单击选择，Ctrl/⌘ 点击多选，Shift 点击连续选择；双击查看结果。").foregroundStyle(.secondary)
-            resultSelectionControls
+            HStack {
+                Picker("类型", selection: $resultMedia) {
+                    ForEach(HistoryMediaFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.fixedSize().accessibilityIdentifier("historyMediaFilter")
+                TextField("搜索提示词", text: $resultSearch).textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("historyMediaSearch")
+                Text("显示 \(visible.count) 项").foregroundStyle(.secondary)
+            }
+            resultSelectionControls(orderedIDs: orderedIDs, selected: resultSelection.ids.intersection(visibleIDs))
             ScrollView {
-                if outputJobs.isEmpty { ContentUnavailableView("还没有生成结果", systemImage: "photo", description: Text("在创作中生成图片或视频。")) }
+                if output.isEmpty {
+                    ContentUnavailableView("还没有生成结果", systemImage: "photo", description: Text("在创作中生成图片或视频。"))
+                } else if visible.isEmpty {
+                    ContentUnavailableView("没有符合条件的素材", systemImage: "magnifyingglass")
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 180))], spacing: 18) {
-                    ForEach(outputJobs) { job in
+                    ForEach(visible) { job in
                         VStack(alignment: .leading, spacing: 8) {
-                            resultThumbnail(job, height: 180)
+                            resultThumbnail(job, height: 180, orderedIDs: orderedIDs)
                             Label(operationName(job.request.operation ?? (job.outputMediaKind.rawValue + ".generate")), systemImage: job.outputMediaKind.symbol)
                                 .font(.caption2).foregroundStyle(.secondary)
                             Text(job.request.prompt).font(.caption).lineLimit(2)
@@ -1917,8 +1919,8 @@ struct StudioView: View {
                                 Text("种子 \(job.request.seed)").font(.caption2).foregroundStyle(.secondary)
                                 Spacer()
                                 Button { showResult(job) } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }.help("查看结果")
-                                Button { trashResults(resultDeletionIDs(for: job)) } label: { Image(systemName: "trash") }
-                                    .help(resultDeletionTitle(for: job)).disabled(store.busy).accessibilityIdentifier("trashOutput")
+                                Button { trashResults(resultDeletionIDs(for: job, visible: visibleIDs)) } label: { Image(systemName: "trash") }
+                                    .help(resultDeletionTitle(for: job, visible: visibleIDs)).disabled(store.busy).accessibilityIdentifier("trashOutput")
                             }
                         }.padding(8)
                             .background(resultSelection.ids.contains(job.id) ? ciderAccent.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 10))
@@ -1931,22 +1933,25 @@ struct StudioView: View {
                                     Button("超分此视频") { useVideoAsUpscaleSource(job) }.disabled(upscaleControlsLocked)
                                 }
                                 Button("复用参数") { reuseParameters(job) }.disabled(store.busy || assetControlsLocked)
-                                Button(resultDeletionTitle(for: job), role: .destructive) { trashResults(resultDeletionIDs(for: job)) }.disabled(store.busy)
+                                Button(resultDeletionTitle(for: job, visible: visibleIDs), role: .destructive) {
+                                    trashResults(resultDeletionIDs(for: job, visible: visibleIDs))
+                                }.disabled(store.busy)
                             }
                     }
                 }.padding(2)
             }
             runStatus
-        }.padding(28)
+        }.padding(28).onChange(of: visibleIDs, initial: true) { _, ids in resultSelection.retain(ids) }
     }
-    private var resultSelectionControls: some View {
+    private func resultSelectionControls(orderedIDs: [UUID], selected: Set<UUID>) -> some View {
         HStack {
-            Text("已选择 \(resultSelection.ids.count) 项").font(.callout).foregroundStyle(.secondary)
-            Button("全选") { resultSelection.selectAll(outputIDs) }.disabled(outputIDs.isEmpty).accessibilityIdentifier("selectAllOutputs")
-            Button("取消选择") { resultSelection.clear() }.disabled(resultSelection.ids.isEmpty)
+            Text("已选择 \(selected.count) 项").font(.callout).foregroundStyle(.secondary)
+            Button("全选当前 \(orderedIDs.count) 项") { resultSelection.selectAll(orderedIDs) }
+                .disabled(orderedIDs.isEmpty).accessibilityIdentifier("selectAllOutputs")
+            Button("取消选择") { resultSelection.clear() }.disabled(selected.isEmpty)
             Spacer()
-            Button("删除所选结果", role: .destructive) { trashResults(resultSelection.ids) }
-                .disabled(store.busy || resultSelection.ids.isEmpty).help("将所选结果移到废纸篓")
+            Button("删除所选结果", role: .destructive) { trashResults(selected) }
+                .disabled(store.busy || selected.isEmpty).help("将所选结果移到废纸篓")
                 .accessibilityIdentifier("trashSelectedOutputs")
         }
     }
@@ -1975,20 +1980,68 @@ struct StudioView: View {
     }
     private func reuseParameters(_ job: NativeJob) {
         guard !assetControlsLocked else { return }
+        if imageUpscaling || studio.historyReuseReplacesDraft(job) { pendingHistoryReuse = job }
+        else { applyHistoryParameters(job, preserve: true) }
+    }
+    private func historyReuseSheet(_ job: NativeJob) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("复用任务参数").font(.headline)
+            Text("可以保留当前草稿，稍后从工具栏恢复。").foregroundStyle(.secondary)
+            HStack {
+                Button("取消") { pendingHistoryReuse = nil }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("替换草稿", role: .destructive) {
+                    pendingHistoryReuse = nil
+                    applyHistoryParameters(job, preserve: false)
+                }
+                Button("保留草稿并复用") {
+                    pendingHistoryReuse = nil
+                    applyHistoryParameters(job, preserve: true)
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+            }
+        }.padding(22).frame(width: 420)
+    }
+    private var preservedDraftsSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("保留的草稿").font(.headline)
+            List(studio.preservedHistoryDrafts) { entry in
+                let draft = entry.draft
+                HStack {
+                    VStack(alignment: .leading) {
+                        if let source = entry.imageUpscaleSource {
+                            Text(source.isEmpty ? "图片超分" : URL(fileURLWithPath: source).lastPathComponent).lineLimit(1)
+                            Text(draft.upscaleVariant.title).font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text(draft.prompt.isEmpty ? operationName(draft.operation) : draft.prompt).lineLimit(1)
+                            Text("\(draft.modelID) · \(draft.width)×\(draft.height)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("恢复") {
+                        guard !assetControlsLocked,
+                              studio.restorePreservedHistoryDraft(entry.id, imageUpscaleSource: imageUpscaling ? upscaleSourcePath : nil) else { return }
+                        pendingUpscaleReuseSource = entry.imageUpscaleSource
+                        showingPreservedDrafts = false
+                    }.disabled(assetControlsLocked)
+                }
+            }.listStyle(.inset).frame(minHeight: 160, idealHeight: 250, maxHeight: 330)
+            HStack { Spacer(); Button("关闭") { showingPreservedDrafts = false }.keyboardShortcut(.cancelAction) }
+        }.padding(22).frame(width: 470)
+    }
+    private func applyHistoryParameters(_ job: NativeJob, preserve: Bool) {
+        guard !assetControlsLocked,
+              studio.reuse(job, preservingCurrentDraft: preserve, imageUpscaleSource: imageUpscaling ? upscaleSourcePath : nil) else { return }
         pendingUpscaleReuseSource = UpscaleVariant.from(modelID: job.request.model) != nil ? job.request.inputs?.first?.path ?? "" : nil
-        studio.reuse(job)
-        if let choice = UpscaleModelChoice(rawValue: job.request.model), job.request.operation?.hasSuffix(".upscale") == true {
-            preferredUpscaleModels[job.outputMediaKind.rawValue] = choice
-        }
         imageUpscaling = UpscaleVariant.from(modelID: job.request.model) != nil
         if imageUpscaling { upscaleSourcePath = job.request.inputs?.first?.path ?? "" }
         focusInput(); page = job.request.operation?.hasSuffix(".upscale") == true ? .upscale : .studio
     }
-    private func resultDeletionIDs(for job: NativeJob) -> Set<UUID> {
-        resultSelection.ids.contains(job.id) ? resultSelection.ids : [job.id]
+    private func resultDeletionIDs(for job: NativeJob, visible: Set<UUID>? = nil) -> Set<UUID> {
+        let selected = visible.map { resultSelection.ids.intersection($0) } ?? resultSelection.ids
+        return selected.contains(job.id) ? selected : [job.id]
     }
-    private func resultDeletionTitle(for job: NativeJob) -> String {
-        let count = resultDeletionIDs(for: job).count
+    private func resultDeletionTitle(for job: NativeJob, visible: Set<UUID>? = nil) -> String {
+        let count = resultDeletionIDs(for: job, visible: visible).count
         return count > 1 ? "删除所选 \(count) 个结果（移到废纸篓）" : "删除\(job.outputMediaKind.title)（移到废纸篓）"
     }
     private func deleteTasks(_ ids: Set<UUID>) {
@@ -2029,10 +2082,6 @@ struct StudioView: View {
             }
             catch { studio.message = "无法导入生成配置：\(error.localizedDescription)" }
         }
-    }
-    private func chooseProfile() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
-        if panel.runModal() == .OK, let url = panel.url { studio.draft.profilePath = url.path; var acceleration = studio.draft.acceleration ?? StudioAcceleration(); acceleration.policy = "profile"; studio.draft.acceleration = acceleration }
     }
     private func chooseImages() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.image]

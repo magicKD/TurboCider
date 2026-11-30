@@ -130,6 +130,9 @@ label { font-weight: 650; }
 .card { min-width: 0; padding: clamp(16px,1.8vw,26px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); box-shadow: var(--shadow); }
 .composer-grid { display: grid; grid-template-columns: minmax(0,1.45fr) minmax(340px,1fr); gap: clamp(14px,1.75vw,26px); align-items: start; }
 .composer { display: grid; gap: 17px; }
+.creation-choices { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 16px; margin-bottom: 16px; }
+.creation-choices .field { min-width: min(190px,100%); }
+.creation-choices > .inline-note { align-self: center; }
 .composer h2, .canvas h2 { font-size: 1rem; letter-spacing: -.025em; }
 .canvas { padding: clamp(13px,1.4vw,21px); scroll-margin-top: 12px; }
 .canvas-title, .subhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -147,6 +150,7 @@ label { font-weight: 650; }
 .sample-caption button { background: transparent; flex: none; }
 .sample-caption button .glyph { width: 15px; }
 .canvas > .actions, .canvas > progress, .canvas > .form-message { margin-top: 14px; }
+#library-more:not(:empty) { margin-top: 16px; justify-content: center; }
 .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .field { display: grid; align-content: start; gap: 7px; min-width: 0; font-size: .81rem; }
 .field.full { grid-column: 1 / -1; }

@@ -50,8 +50,9 @@ struct InstallationInspection: Codable, Sendable {
         checkedWeightFiles = try c.decode(Int.self, forKey: .checkedWeightFiles)
         referencedWeightBytes = try c.decode(UInt64.self, forKey: .referencedWeightBytes)
     }
-    static func inspect(modelID: String, root: URL) -> Self {
-        var probe = InstallationProbe(report: .init(modelID: modelID, path: root.standardizedFileURL.path))
+    static func inspect(modelID: String, root: URL, originalWeightsOnly: Bool = false) -> Self {
+        var probe = InstallationProbe(report: .init(modelID: modelID, path: root.standardizedFileURL.path),
+                                      originalWeightsOnly: originalWeightsOnly)
         probe.run()
         return probe.report
     }
@@ -59,15 +60,29 @@ struct InstallationInspection: Codable, Sendable {
 
 private struct InstallationProbe {
     var report: InstallationInspection
+    let originalWeightsOnly: Bool
     private var root: URL { URL(fileURLWithPath: report.path) }
     private var seen = Set<String>()
-    init(report: InstallationInspection) { self.report = report }
+    init(report: InstallationInspection, originalWeightsOnly: Bool) {
+        self.report = report
+        self.originalWeightsOnly = originalWeightsOnly
+    }
     private func url(_ relative: String) -> URL { root.appendingPathComponent(relative) }
     private func info(_ relative: String) -> stat? {
         var value = stat()
         return fstatat(AT_FDCWD, url(relative).path, &value, 0) == 0 ? value : nil
     }
     private func exists(_ relative: String) -> Bool { info(relative) != nil }
+    private func containsSafetensors(_ relative: String) -> Bool {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: url(relative), includingPropertiesForKeys: Array(keys))
+        else { return false }
+        return files.contains { file in
+            guard file.pathExtension == "safetensors", let values = try? file.resourceValues(forKeys: keys)
+            else { return false }
+            return values.isRegularFile == true || values.isSymbolicLink == true
+        }
+    }
     private mutating func issue(_ code: String, _ path: String, _ message: String) {
         report.issues.append(.init(code: code, path: path, message: message))
     }
@@ -107,8 +122,12 @@ private struct InstallationProbe {
             for (name, raw) in tensors {
                 guard let tensor = raw as? [String: Any], let offsets = tensor["data_offsets"] as? [Any], offsets.count == 2,
                       let start = integer(offsets[0]), let end = integer(offsets[1]), start <= end, end <= available,
-                      tensor["dtype"] is String, tensor["shape"] is [Any] else {
+                      let dtype = tensor["dtype"] as? String, tensor["shape"] is [Any] else {
                     throw LibraryFailure(message: "张量字节范围或文件头无效（可能下载不完整）：\(name)")
+                }
+                if originalWeightsOnly, name == "weight" || name.hasSuffix(".weight"),
+                   !["BF16", "F16", "F32", "F64"].contains(dtype) {
+                    throw LibraryFailure(message: "需要原始浮点权重，当前张量 \(name) 使用 \(dtype)。")
                 }
             }
             report.checkedWeightFiles += 1
@@ -194,7 +213,8 @@ private struct InstallationProbe {
             let comfy = ZImageVariant.all.filter(\.runnable).map(\.path).first(where: { exists($0) }) ?? ZImageVariant.all[0].path
             if exists(comfy) && exists("split_files/vae/ae.safetensors") {
                 weights(comfy); weights("split_files/vae/ae.safetensors")
-                if exists("text_encoder") { component("text_encoder", mlxDirectory: true, allowSingleLink: true) }
+                let useDirectory = originalWeightsOnly ? containsSafetensors("text_encoder") : exists("text_encoder")
+                if useDirectory { component("text_encoder", mlxDirectory: true, allowSingleLink: true) }
                 else if exists("split_files/text_encoders/qwen_3_4b.safetensors") { weights("split_files/text_encoders/qwen_3_4b.safetensors") }
                 else { component("text_encoder", mlxDirectory: true, allowSingleLink: true) }
             } else {
@@ -218,6 +238,11 @@ private struct InstallationProbe {
             }
             if let v, integer(v["latent_channels"]) != 32 { issue("incompatible_config", "vae/config.json", "FLUX VAE 必须使用 32 个 latent channels。") }
             for path in ["transformer", "text_encoder", "vae"] { component(path, mlxDirectory: true) }
+        case "llada-image-turbo" where originalWeightsOnly:
+            json("tokenizer/tokenizer.json")
+            for path in ["text_encoder", "queryformer", "text_projection", "transformer", "vae"] {
+                component(path, mlxDirectory: true)
+            }
         case "ltx-2.5-distilled":
             for path in LibraryRecipe.all.first(where: { $0.modelID == report.modelID })!.include where path.hasSuffix(".safetensors") { weights(path) }
             json("gemma4-12b-ltx-v1/tokenizer.json")

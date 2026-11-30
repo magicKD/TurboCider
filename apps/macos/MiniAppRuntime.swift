@@ -45,7 +45,8 @@ struct MiniAppShot: Codable, Sendable {
     let context: String?
 
     func native(model: String, variant: String?, steps: Int, output: URL,
-                assets: [StudioAsset], loras: [NativeLoRA], supportsWeightStreaming: Bool = false) throws -> NativeRequest {
+                assets: [StudioAsset], loras: [NativeLoRA], supportsWeightStreaming: Bool = false,
+                workbenchModel: Bool = false) throws -> NativeRequest {
         let qwen = model == Qwen21Installation.modelID
         let matched = matchReferenceAspect == true && !(qwen && !loras.isEmpty) ? matchedCanvas(assets) : nil
         let width = self.width ?? matched?.width ?? 512, height = self.height ?? matched?.height ?? 512
@@ -77,13 +78,13 @@ struct MiniAppShot: Codable, Sendable {
         request.seed = seed ?? Int.random(in: 0...Int(Int32.max))
         request.residency = referencePixelBudget != nil && supportsWeightStreaming && loras.isEmpty ? "streamed" : "component_staged"
         if qwen {
-            request.allow_approximation = true
+            if !workbenchModel || variant != Qwen21Installation.modelID { request.allow_approximation = true }
             request.qwen21_reference_pixel_budget = assets.isEmpty ? nil : referencePixelBudget
             request.qwen21_reference_size = referencePixelBudget == nil ? 1024 : nil
         }
         if !loras.isEmpty {
             request.loras = loras
-            request.lora_strategy = "inference_time"
+            request.lora_strategy = workbenchModel && model == "flux2-klein-4b" ? "in_memory_merge" : "inference_time"
         }
         return request
     }
@@ -129,7 +130,38 @@ final class MiniAppRuntime: ObservableObject {
         let requestID: UUID
         let workflow: String
         let engine: String?
+        let workbenchInstallationID: String?
+        let qwenOptimizationOverride: QwenOptimizationOverride?
         let shots: [MiniAppShot]
+    }
+    private struct QwenOptimizationOverride: Codable {
+        let ditCache: Qwen21DiTCacheMode?
+        let referenceSize: Int?
+        let weightCacheMiB: Int?
+
+        func apply(to inherited: QwenEditOptimization) throws -> QwenEditOptimization {
+            guard [1024, 512].contains(referenceSize ?? 1024),
+                  weightCacheMiB.map({ $0 == 0 || (1024...16384).contains($0) }) ?? true else {
+                throw Failure("invalidRequest", "参考图编码或权重缓存预算超出 Qwen 工作台的支持范围。")
+            }
+            var result = inherited
+            if let ditCache { result.ditCache = ditCache.rawValue }
+            if let referenceSize { result.referenceSize = referenceSize }
+            if let weightCacheMiB { result.weightCacheMiB = weightCacheMiB }
+            return result
+        }
+    }
+    private struct WorkbenchChoice {
+        let engine: String
+        let path: String
+        let title: String
+        var id: String {
+            SHA256.hash(data: Data((engine + "\0" + path).utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+    private struct WorkbenchPreference: Codable {
+        var selectedID: String?
+        var turboPath: String?
     }
     private struct Plan: Sendable {
         let scope: Scope
@@ -159,8 +191,8 @@ final class MiniAppRuntime: ObservableObject {
     private var planningApps = Set<Scope>()
     private var importingApps = Set<Scope>()
     private var panelActive = false
-    private var configuredTurboModel: String?
-    private var modelPreference: URL { root.appendingPathComponent("qwen-turbo.json") }
+    private var workbenchPreference = WorkbenchPreference()
+    private var modelPreference: URL { root.appendingPathComponent("people-workbench-model.json") }
 
     init(store: NativeJobStore, studio: StudioState, builtIn: URL?, materials: PeopleStudioMaterials? = nil) {
         self.store = store
@@ -183,8 +215,11 @@ final class MiniAppRuntime: ObservableObject {
                 } catch { message = "有社区应用未能载入。\(error.localizedDescription)" }
             }
         }
-        if let data = try? Data(contentsOf: modelPreference) {
-            configuredTurboModel = try? JSONDecoder().decode(String.self, from: data)
+        if let data = try? Data(contentsOf: modelPreference),
+           let preference = try? JSONDecoder().decode(WorkbenchPreference.self, from: data) {
+            workbenchPreference = preference
+        } else if let data = try? Data(contentsOf: root.appendingPathComponent("qwen-turbo.json")) {
+            workbenchPreference.turboPath = try? JSONDecoder().decode(String.self, from: data)
         }
     }
 
@@ -213,7 +248,12 @@ final class MiniAppRuntime: ObservableObject {
         try LibraryStore(createIfMissing: false).read()
     }
 
-    private func installation(_ engine: String) throws -> (URL, model: String, variant: String?, steps: Int) {
+    private func candidateModelPaths(_ model: String, preferred: String?) throws -> [String] {
+        let registered = try library().installations.filter { $0.modelID == model }.map(\.path)
+        return [preferred, studio.draft.modelPaths[model]].compactMap { $0 } + registered
+    }
+
+    private func installation(_ engine: String, workbenchInstallationID: String? = nil) throws -> (URL, model: String, variant: String?, steps: Int) {
         let model: String
         let variant: String?
         let steps: Int
@@ -227,10 +267,15 @@ final class MiniAppRuntime: ObservableObject {
             steps = studio.models.first(where: { $0.id == model })?.default_steps ?? 4
         default: throw Failure("unsupportedModel", "应用宿主不支持此图片模型。")
         }
-        let registered = try library().installations.filter { $0.modelID == model }.map(\.path)
-        let primary = variant == Qwen21Installation.turboID ? configuredTurboModel : nil
-        let candidates = [primary, studio.draft.modelPaths[model]].compactMap { $0 } + registered
-        let path = candidates.first { path in
+        if let workbenchInstallationID {
+            let choice = try requireWorkbenchChoice(workbenchInstallationID, in: workbenchChoices().choices)
+            guard choice.engine == engine else {
+                throw Failure("unsupportedModel", "本机权重与所选模型不匹配。")
+            }
+            return (URL(fileURLWithPath: choice.path, isDirectory: true), model, variant, steps)
+        }
+        let primary = variant == Qwen21Installation.turboID ? workbenchPreference.turboPath : nil
+        let path = try candidateModelPaths(model, preferred: primary).first { path in
             guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else { return false }
             if model == Qwen21Installation.modelID {
                 guard Qwen21Installation.checkpointName(at: path) != nil else { return false }
@@ -245,24 +290,114 @@ final class MiniAppRuntime: ObservableObject {
         return (URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath(), model, variant, steps)
     }
 
-    func chooseTurboModel() async throws -> Bool {
+    private func workbenchPaths(for model: String, preferred: String? = nil) throws -> [String] {
+        var seen = Set<String>()
+        return try candidateModelPaths(model, preferred: preferred)
+            .filter { $0.hasPrefix("/") }
+            .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+            .filter { seen.insert($0).inserted }
+    }
+
+    private static func workbenchQwenEngine(_ path: String) -> String? {
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        guard let checkpoint = Qwen21Installation.checkpointName(at: path),
+              let encoder = LibraryComponents.qwen["encoder"]?.first(where: {
+                  Qwen21Installation.isRegularFile(root.appendingPathComponent($0))
+              }), encoder.hasSuffix(".safetensors"),
+              let vae = LibraryComponents.qwen["vae"]?.first else { return nil }
+        let engine: String
+        if checkpoint.hasPrefix("qwen_image_2.1_turbo_") {
+            engine = Qwen21Installation.turboID
+        } else if checkpoint == "qwen_image_2.1_bf16.safetensors", encoder == "text_encoders/qwen3vl_8b_bf16.safetensors" {
+            engine = Qwen21Installation.modelID
+        } else { return nil }
+        let complete = ["diffusion_models/" + checkpoint, encoder, vae, "processor/tokenizer.json"].allSatisfy {
+            let file = root.appendingPathComponent($0).resolvingSymlinksInPath()
+            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
+        }
+        return complete ? engine : nil
+    }
+
+    private func workbenchChoices() throws -> (choices: [WorkbenchChoice], fallbackID: String?) {
+        let qwenPaths = try workbenchPaths(for: Qwen21Installation.modelID, preferred: workbenchPreference.turboPath)
+        let qwen = qwenPaths.compactMap { path -> (path: String, engine: String)? in
+            Self.workbenchQwenEngine(path).map { (path, $0) }
+        }
+        let engines = Dictionary(uniqueKeysWithValues: qwen.map { ($0.path, $0.engine) })
+        let qwenChoices = Qwen21Installation.choices(paths: qwen.map(\.path).sorted()).compactMap { choice -> WorkbenchChoice? in
+            guard let engine = engines[choice.path] else { return nil }
+            let title = choice.title + (engine == Qwen21Installation.modelID ? " · 40 步" : "")
+            return WorkbenchChoice(engine: engine, path: choice.path, title: title)
+        }
+        let fluxID = "flux2-klein-4b"
+        let fluxPaths = try workbenchPaths(for: fluxID).filter {
+            InstallationInspection.inspect(modelID: fluxID, root: URL(fileURLWithPath: $0)).status == "files_present"
+        }
+        let fluxChoices = fluxPaths.sorted().enumerated().map { index, path in
+            let suffix = fluxPaths.count > 1 ? " · 安装 \(index + 1)" : ""
+            return WorkbenchChoice(engine: fluxID, path: path, title: "FLUX.2 Klein 4B · 4 步" + suffix)
+        }
+        let turboPath = qwen.first { $0.engine == Qwen21Installation.turboID }?.path
+        let fallback = qwenChoices.first { $0.path == turboPath } ??
+            fluxChoices.first { $0.path == fluxPaths.first } ?? qwenChoices.first
+        return (qwenChoices + fluxChoices, fallback?.id)
+    }
+
+    private func requireWorkbenchChoice(_ id: String, in choices: [WorkbenchChoice]) throws -> WorkbenchChoice {
+        guard let match = choices.first(where: { $0.id == id }) else {
+            throw Failure("modelMissing", "这个本机模型已不可用，请在工作台重新选择。")
+        }
+        return match
+    }
+
+    private func workbenchPayload(_ choices: [WorkbenchChoice], fallbackID: String?) -> [String: Any] {
+        let selected = choices.first { $0.id == workbenchPreference.selectedID }?.id ?? fallbackID
+        return ["choices": choices.map { ["id": $0.id, "title": $0.title, "engine": $0.engine] },
+                "selected": selected as Any? ?? NSNull()]
+    }
+
+    private func selectWorkbenchModel(_ id: String) async throws -> [String: Any] {
+        var available = try workbenchChoices()
+        var choice = try requireWorkbenchChoice(id, in: available.choices)
+        if choice.engine == Qwen21Installation.turboID {
+            try await validateTurboModel(URL(fileURLWithPath: choice.path, isDirectory: true))
+            available = try workbenchChoices()
+            choice = try requireWorkbenchChoice(id, in: available.choices)
+        }
+        try saveWorkbenchModel(choice)
+        return workbenchPayload(available.choices, fallbackID: available.fallbackID)
+    }
+
+    private func saveWorkbenchModel(_ choice: WorkbenchChoice) throws {
+        var preference = workbenchPreference
+        preference.selectedID = choice.id
+        if choice.engine == Qwen21Installation.turboID { preference.turboPath = choice.path }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try JSONEncoder().encode(preference).write(to: modelPreference, options: .atomic)
+        workbenchPreference = preference
+    }
+
+    private func chooseTurboModel() async throws -> Bool {
         let panel = NSOpenPanel()
         panel.title = "选择 Qwen Image 2.1 Turbo 模型目录"
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
         guard try await runPanel(panel), let url = panel.url else { return false }
         let path = url.resolvingSymlinksInPath().path
-        guard Qwen21Installation.isTurbo(at: path) else {
-            throw Failure("modelMissing", "这个目录没有可识别的 Qwen Image 2.1 Turbo 权重。")
+        guard Self.workbenchQwenEngine(path) == Qwen21Installation.turboID else {
+            throw Failure("modelMissing", "这个目录缺少人物工作室所需的 Turbo 权重、文本编码器、VAE 或 tokenizer。")
         }
+        try await validateTurboModel(URL(fileURLWithPath: path, isDirectory: true))
+        try saveWorkbenchModel(WorkbenchChoice(engine: Qwen21Installation.turboID, path: path, title: Qwen21Installation.title(at: path)))
+        return true
+    }
+
+    private func validateTurboModel(_ url: URL) async throws {
         var probe = NativeRequest(prompt: "A portrait in natural light.", output: store.directory.appendingPathComponent("outputs/mini-app-probe.png").path)
         probe.model = Qwen21Installation.modelID; probe.model_variant = Qwen21Installation.turboID
-        probe.steps = 8; probe.allow_approximation = true; probe.residency = "component_staged"
-        let request = probe
-        _ = try await Task.detached { try NativeEngine.plan(request, installation: url) }.value
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try JSONEncoder().encode(path).write(to: modelPreference, options: .atomic)
-        configuredTurboModel = path
-        return true
+        probe.steps = 8; probe.allow_approximation = true
+        probe.residency = Self.hasConvRotSources(url) ? "streamed" : "component_staged"
+        _ = try await Self.preflight(probe, installation: url)
     }
 
     private func dataDirectory(_ scope: Scope) -> URL {
@@ -529,6 +664,15 @@ final class MiniAppRuntime: ObservableObject {
             !managesHost && ["materials.online", "materials.download", "materials.cancel"].contains(method)) {
             throw Failure("permissionDenied", "请使用此浏览器的文件操作，或在 Mac 上管理模型与素材库。")
         }
+        if ["adapters.list", "workflow.plan"].contains(method), payload["workbenchInstallationID"] != nil,
+           !app.builtIn || device != nil {
+            throw Failure("permissionDenied", "请在 Mac 上的人物工作室中选择模型。")
+        }
+        if method == "models.qwenOptimization" || (method == "workflow.plan" && payload["qwenOptimizationOverride"] != nil) {
+            guard app.builtIn, device == nil else {
+                throw Failure("permissionDenied", "请在 Mac 上的人物工作室中配置本机 Qwen。")
+            }
+        }
         if method.hasPrefix("materials.") { return try await materialCall(method, payload: payload, app: app, scope: scope) }
         switch method {
         case "handshake":
@@ -573,12 +717,37 @@ final class MiniAppRuntime: ObservableObject {
             return [Qwen21Installation.turboID, Qwen21Installation.modelID, "flux2-klein-4b", "z-image-turbo"].map {
                 ["id": $0, "installed": (try? installation($0)) != nil] as [String: Any]
             }
-        case "models.chooseTurbo":
-            guard app.builtIn else { throw Failure("permissionDenied", "请在宿主模型库中管理安装。") }
-            return try await chooseTurboModel()
+        case "models.workbenchChoices", "models.selectWorkbench", "models.chooseTurbo":
+            guard app.builtIn, device == nil else { throw Failure("permissionDenied", "请在 Mac 上的人物工作室中选择模型。") }
+            if method == "models.chooseTurbo" { return try await chooseTurboModel() }
+            if method == "models.selectWorkbench" {
+                guard let id = payload["id"] as? String else { throw Failure("invalidRequest", "缺少要选择的模型。") }
+                return try await selectWorkbenchModel(id)
+            }
+            let available = try workbenchChoices()
+            return workbenchPayload(available.choices, fallbackID: available.fallbackID)
+        case "models.qwenOptimization":
+            guard let id = payload["workbenchInstallationID"] as? String else {
+                throw Failure("invalidRequest", "请选择要配置的 Qwen 权重。")
+            }
+            let choice = try requireWorkbenchChoice(id, in: workbenchChoices().choices)
+            guard [Qwen21Installation.modelID, Qwen21Installation.turboID].contains(choice.engine) else {
+                throw Failure("unsupportedModel", "此选项仅支持 Qwen Image 2.1。")
+            }
+            let inherited: Any
+            if let saved = studio.qwenEditOptimization(for: choice.path) {
+                inherited = ["ditCache": saved.ditCache, "referenceSize": saved.referenceSize,
+                             "weightCacheMiB": saved.weightCacheMiB, "unavailable": saved.unavailable] as [String: Any]
+            } else {
+                inherited = NSNull()
+            }
+            return ["inherited": inherited,
+                    "supportsWeightStreaming": choice.engine == Qwen21Installation.turboID &&
+                        Self.hasConvRotSources(URL(fileURLWithPath: choice.path))] as [String: Any]
         case "adapters.list":
             try authorize(.adapters, app)
-            let selection = try installation(payload["engine"] as? String ?? Qwen21Installation.turboID)
+            let selection = try installation(payload["engine"] as? String ?? Qwen21Installation.turboID,
+                                             workbenchInstallationID: payload["workbenchInstallationID"] as? String)
             return try compatibleAdapters(model: selection.model, path: selection.0).map {
                 ["id": $0.id, "name": $0.name, "strength": $0.defaultStrength ?? 1.0] as [String: Any]
             }
@@ -649,15 +818,27 @@ final class MiniAppRuntime: ObservableObject {
             return preview(app: app, scope: scope, requestID: input.requestID, requestDigest: requestDigest,
                            jobs: submitted, estimates: submitted.map { _ in [:] })
         }
-        let selection = try installation(input.engine ?? Qwen21Installation.turboID)
+        let selection = try installation(input.engine ?? Qwen21Installation.turboID, workbenchInstallationID: input.workbenchInstallationID)
         let supportsWeightStreaming = selection.variant == Qwen21Installation.turboID && Self.hasConvRotSources(selection.0)
+        let workbenchModel = input.workbenchInstallationID != nil
+        let exactBaseQwen = workbenchModel && selection.variant == Qwen21Installation.modelID
+        let qwenWorkbench = workbenchModel && selection.model == Qwen21Installation.modelID
+        if input.qwenOptimizationOverride != nil && !qwenWorkbench {
+            throw Failure("unsupportedModel", "请为工作台当前选择的 Qwen 本机权重配置临时优化。")
+        }
+        let inherited = qwenWorkbench ? studio.qwenEditOptimization(for: selection.0.path) : nil
+        let optimization = try input.qwenOptimizationOverride?.apply(to: inherited ?? QwenEditOptimization()) ?? inherited
+        let referenceLimit = workbenchModel && selection.model == "flux2-klein-4b" ? 8 : 10
         let requestsAdapters = input.shots.contains { !($0.adapters ?? []).isEmpty }
         if requestsAdapters { try authorize(.adapters, app) }
         let registered = requestsAdapters ? try compatibleAdapters(model: selection.model, path: selection.0) : []
         var jobs: [NativeJob] = []
         var estimates: [[String: Int]] = []
+        var optimizationNotes: [[String]] = []
         for shot in input.shots {
-            guard shot.references.count <= 10 else { throw Failure("referenceLimit", "单个任务最多使用 10 张参考图。") }
+            guard shot.references.count <= referenceLimit else {
+                throw Failure("referenceLimit", "当前模型每个任务最多使用 \(referenceLimit) 张参考图。")
+            }
             var assets: [StudioAsset] = []
             var references: [UUID] = []
             var dependencies: [UUID] = []
@@ -697,11 +878,22 @@ final class MiniAppRuntime: ObservableObject {
             }
             let id = UUID()
             let output = store.directory.appendingPathComponent("outputs/\(id.uuidString).png")
-            let candidate = try shot.native(model: selection.model, variant: selection.variant, steps: selection.steps,
-                                          output: output, assets: assets, loras: adapterPaths,
-                                          supportsWeightStreaming: supportsWeightStreaming)
-            let estimate = try await Self.preflight(candidate, installation: selection.0)
+            var candidate = try shot.native(model: selection.model, variant: selection.variant, steps: selection.steps,
+                                           output: output, assets: assets, loras: adapterPaths,
+                                           supportsWeightStreaming: supportsWeightStreaming, workbenchModel: workbenchModel)
+            let notes = optimization.map {
+                Self.applyQwenEditOptimization($0, to: &candidate, installation: selection.0, assets: assets)
+            } ?? []
+            let memoryHint = exactBaseQwen && !assets.isEmpty
+                ? "普通 Qwen Image 2.1 BF16 的参考图任务超出本机内存预算。可在工作台切换到 FLUX.2 Klein 4B 或 Qwen Image 2.1 Turbo。" : nil
+            let estimate: [String: Int]
+            do {
+                estimate = try await Self.preflight(candidate, installation: selection.0, memoryHint: memoryHint)
+            } catch let error as Failure where !notes.isEmpty {
+                throw Failure(error.code, error.message + "\n本次预检：\(notes.joined(separator: "；"))。")
+            }
             estimates.append(estimate)
+            optimizationNotes.append(notes)
             jobs.append(NativeJob(id: id, createdAt: Date(), request: candidate, state: "queued", phase: "queued", completed: 0,
                                   total: candidate.steps, elapsed: 0, modelPath: selection.0.path,
                                   miniAppOrigin: MiniAppJobOrigin(appID: app.id, appVersion: app.manifest.version, appName: app.manifest.name,
@@ -711,25 +903,82 @@ final class MiniAppRuntime: ObservableObject {
                                   inputAssets: assets.isEmpty ? nil : assets))
         }
         try requireCurrent(app)
-        return preview(app: app, scope: scope, requestID: input.requestID, requestDigest: requestDigest, jobs: jobs, estimates: estimates)
+        return preview(app: app, scope: scope, requestID: input.requestID, requestDigest: requestDigest,
+                       jobs: jobs, estimates: estimates, optimizationNotes: optimizationNotes)
+    }
+
+    static func applyQwenEditOptimization(_ optimization: QwenEditOptimization, to request: inout NativeRequest,
+                                         installation: URL, assets: [StudioAsset]) -> [String] {
+        let hasEditOptimization = optimization.ditCache != "off" || optimization.referenceSize == 512 || optimization.weightCacheMiB != 0
+        guard request.operation == "image.edit" else {
+            return hasEditOptimization ? ["图片编辑的优化仅在带参考图的任务中应用"] : []
+        }
+        let turbo = request.model_variant == Qwen21Installation.turboID
+        var candidate = StudioDraft()
+        candidate.modelID = Qwen21Installation.modelID
+        candidate.modelPaths[candidate.modelID] = installation.path
+        candidate.operation = "image.edit"
+        candidate.width = request.width; candidate.height = request.height
+        candidate.steps = request.steps
+        candidate.assets = assets
+        candidate.loras = (request.loras ?? []).map { StudioLoRA(path: $0.path, strength: $0.strength, role: $0.role) }
+        candidate.loraStrategy = request.lora_strategy ?? "auto"
+        var notes: [String] = []
+        if optimization.referenceSize == 512 {
+            if request.residency == "streamed" {
+                notes.append("保留 Turbo 的共享参考图预算；快速 512 仅支持分阶段加载")
+            } else if let reason = candidate.qwen21FastReferenceUnavailableReason {
+                notes.append(reason)
+            } else {
+                candidate.qwen21ReferenceSize = 512
+                request.qwen21_reference_size = 512
+                request.qwen21_reference_pixel_budget = nil
+                request.allow_approximation = true
+                notes.append("参考图使用快速 512")
+            }
+        }
+        if turbo {
+            if optimization.ditCache != "off" { notes.append("Turbo 的八步权重不支持 DiT 计算缓存") }
+        } else {
+            request.qwen21_dit_cache = "off"
+            if let mode = Qwen21DiTCacheMode(rawValue: optimization.ditCache), mode != .off {
+                if let reason = candidate.qwen21DiTCacheIssue() {
+                    notes.append(reason)
+                } else {
+                    request.qwen21_dit_cache = mode.rawValue
+                    request.allow_approximation = true
+                    notes.append("DiT 计算缓存使用\(mode.title)档")
+                }
+            }
+        }
+        if (1024...16384).contains(optimization.weightCacheMiB) {
+            if turbo && request.residency == "streamed" {
+                request.qwen21_stream_weight_budget_bytes = UInt64(optimization.weightCacheMiB) << 20
+                notes.append("流式权重缓存预算为 \(optimization.weightCacheMiB) MiB")
+            } else {
+                notes.append("流式权重缓存仅用于启用 ConvRot 流式加载且未添加 LoRA 的 Turbo 任务")
+            }
+        }
+        return notes
     }
 
     static func hasConvRotSources(_ installation: URL) -> Bool {
         let floatEncoder = installation.appendingPathComponent("text_encoders/qwen3vl_8b_bf16.safetensors")
         let int8Encoder = installation.appendingPathComponent("text_encoders/qwen3vl_8b_int8_convrot.safetensors")
-        let floatAvailable = (try? floatEncoder.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-        let int8Available = (try? int8Encoder.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let floatAvailable = Qwen21Installation.isRegularFile(floatEncoder)
+        let int8Available = Qwen21Installation.isRegularFile(int8Encoder)
         let int8Transformer = Qwen21Installation.checkpointName(at: installation.path) == "qwen_image_2.1_turbo_int8_convrot.safetensors"
         return floatAvailable ? int8Transformer : int8Available
     }
 
-    private nonisolated static func preflight(_ request: NativeRequest, installation: URL) async throws -> [String: Int] {
+    private nonisolated static func preflight(_ request: NativeRequest, installation: URL, memoryHint: String? = nil) async throws -> [String: Int] {
         try await Task.detached {
             let memoryError = "qwen21_memory_budget_exceeded: "
             let data: Data
             do { data = try NativeEngine.plan(request, installation: installation) }
             catch let error as NativeFailure where error.message.hasPrefix(memoryError) {
-                throw Failure("memoryBudgetExceeded", "这次生成超出本机内存预算。可以选更小画幅、减少参考图或分步编辑。\(error.message.dropFirst(memoryError.count))")
+                let hint = memoryHint ?? "这次生成超出本机内存预算。可以选更小画幅、减少参考图或分步编辑。"
+                throw Failure("memoryBudgetExceeded", hint + error.message.dropFirst(memoryError.count))
             }
             let source = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
             return ["estimatedBytes": source["memory_estimate_bytes"] as? Int ?? 0,
@@ -739,7 +988,7 @@ final class MiniAppRuntime: ObservableObject {
     }
 
     private func preview(app: MiniAppPackage, scope: Scope, requestID: UUID, requestDigest: String,
-                         jobs: [NativeJob], estimates: [[String: Int]]) -> [String: Any] {
+                         jobs: [NativeJob], estimates: [[String: Int]], optimizationNotes: [[String]] = []) -> [String: Any] {
         let now = Date()
         plans = plans.filter { now.timeIntervalSince($0.value.created) < 600 }
         let scoped = plans.filter { $0.value.scope == scope }.sorted { $0.value.created < $1.value.created }
@@ -754,6 +1003,12 @@ final class MiniAppRuntime: ObservableObject {
             result["residency"] = job.request.residency
             if let budget = job.request.qwen21_reference_pixel_budget {
                 result["referencePixelBudget"] = budget
+            }
+            if job.request.operation == "image.edit", let referenceSize = job.request.qwen21_reference_size {
+                result["referenceSize"] = referenceSize
+            }
+            if optimizationNotes.indices.contains(index), !optimizationNotes[index].isEmpty {
+                result["optimizationNotes"] = optimizationNotes[index]
             }
             return result
         }]

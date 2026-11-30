@@ -23,6 +23,15 @@ import Foundation
         let code: String
         var id: UUID { device.id }
     }
+    struct ModelInstallRequest: Identifiable {
+        enum Status: String { case pending, reviewing, declined }
+        let id = UUID()
+        let deviceID: UUID
+        let deviceName: String
+        let modelID: String
+        let modelName: String
+        var status: Status = .pending
+    }
     private struct Pending {
         let approval: Approval
         let deadline: Date
@@ -38,6 +47,7 @@ import Foundation
     @Published private(set) var addresses: [Address] = []
     @Published private(set) var devices: [Device] = []
     @Published private(set) var approvals: [Approval] = []
+    @Published private(set) var modelRequests: [ModelInstallRequest] = []
     @Published private(set) var url: URL?
     @Published private(set) var pairingURL: URL?
     @Published private(set) var pairingExpires: Date?
@@ -203,6 +213,41 @@ import Foundation
         catch { self.error = error.localizedDescription }
     }
 
+    func reviewModelRequest(_ id: UUID, approve: Bool) {
+        guard let index = modelRequests.firstIndex(where: { $0.id == id }) else { return }
+        modelRequests[index].status = approve ? .reviewing : .declined
+    }
+
+    func refreshModelRequests() async {
+        for id in Set(modelRequests.map(\.modelID)) {
+            if (try? await studio.setupModel(id)?.installed) == true {
+                modelRequests.removeAll { $0.modelID == id }
+            }
+        }
+    }
+
+    private func requestModel(_ request: LocalHTTPGateway.Request, from device: Device) async throws -> LocalHTTPGateway.Response {
+        guard let key = credential(request), registered[key]?.id == device.id else {
+            throw Self.failure(403, "请先在 Mac 上配对，再申请安装。")
+        }
+        let run = generation
+        let value = try LocalHTTPGateway.object(request.body)
+        guard let modelID = value["model"] as? String, let model = try await studio.setupModel(modelID) else {
+            throw Self.failure(400, "所选模型没有可用的安装方案。")
+        }
+        guard generation == run, let registeredDevice = registered[key], registeredDevice.id == device.id,
+              registeredDevice.expires > Date() else {
+            throw Self.failure(401, "设备配对已失效，请在 Mac 上重新配对。")
+        }
+        if model.installed { return try json(["status": "installed"]) }
+        if let index = modelRequests.firstIndex(where: { $0.deviceID == device.id && $0.modelID == modelID }) {
+            if modelRequests[index].status == .declined { modelRequests[index].status = .pending }
+            return try json(["status": modelRequests[index].status.rawValue])
+        }
+        modelRequests.append(.init(deviceID: device.id, deviceName: device.name, modelID: modelID, modelName: model.title))
+        return try json(["status": "pending"])
+    }
+
     private func save(_ updated: [String: Device]) throws {
         try FileManager.default.createDirectory(at: deviceFile.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
@@ -231,6 +276,10 @@ import Foundation
     private func publishDevices() {
         devices = registered.values.sorted { $0.expires > $1.expires }
         approvals = pending.values.sorted { $0.deadline < $1.deadline }.map(\.approval)
+        if !modelRequests.isEmpty {
+            let paired = Set(registered.values.map(\.id))
+            modelRequests.removeAll { !paired.contains($0.deviceID) }
+        }
     }
 
     private static func interfaceAddresses() -> [Address] {
@@ -371,8 +420,18 @@ import Foundation
             throw Self.failure(401, "请在 Mac 上配对此设备。")
         }
         do {
+            if request.method == "POST", path == "/api/studio/model-request" { return try await requestModel(request, from: device) }
             if path.hasPrefix("/api/studio/") {
-                return try await studio.route(request, path: path, device: device)
+                let run = generation
+                let statuses = path == "/api/studio/catalog" ? Dictionary(uniqueKeysWithValues: modelRequests
+                    .filter { $0.deviceID == device.id }.map { ($0.modelID, $0.status.rawValue) }) : [:]
+                return try await studio.route(request, path: path, device: device, modelRequests: statuses) {
+                    guard self.generation == run else { throw Self.failure(503, "网页服务已关闭。") }
+                    guard let current = self.device(request), current.id == device.id else {
+                        throw Self.failure(401, "设备配对已失效，请在 Mac 上重新配对。")
+                    }
+                    return current
+                }
             }
             if request.method == "GET", path == "/api/apps" {
                 return try json(runtime.packages.map { app in [

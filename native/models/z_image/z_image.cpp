@@ -4110,7 +4110,8 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
                     !nvfp4_transformer_ && active_lora_strategy_ != "inference_time",
                 "routed Z-Image BF16 GPU + W8A8 ANE requires resident BF16 weights");
     event(r.execution == "gpu_ane" ? "route_gpu_ane" : "route_gpu", 1, 1);
-    r.compile_gpu = convrot_gpu_recipe_!="legacy" || quantized_bf16 || quantized_raw_gpu || gguf_compile_packed_ || (!exact_streaming && r.execution == "gpu" &&
+    const bool allow_compile = !r.compile_gpu_explicit || r.compile_gpu;
+    r.compile_gpu = convrot_gpu_recipe_!="legacy" || quantized_bf16 || quantized_raw_gpu || gguf_compile_packed_ || (allow_compile && !exact_streaming && r.execution == "gpu" &&
                     !gguf_transformer_ && !convrot_transformer_ && !nvfp4_transformer_ &&
                     active_lora_strategy_ != "inference_time" &&
                     !std::getenv("TURBOCIDER_Z_EAGER_BLOCKS"));

@@ -5,6 +5,7 @@ import AppKit
 struct TinyVAEControls: View {
     @Binding var draft: StudioDraft
     var locked = false
+    var showsUnavailable = false
     var body: some View {
         if draft.supportsTinyVAE {
             DisclosureGroup("Tiny VAE 与实时预览") {
@@ -57,6 +58,11 @@ struct TinyVAEControls: View {
                     }
                 }.padding(.top, 8)
             }.disabled(locked)
+        } else if showsUnavailable {
+            LabeledContent("Tiny VAE 与实时预览", value: "当前模型暂不支持")
+                .font(.caption)
+                .help("支持 Z-Image Turbo（含 GGUF）和 Qwen Image 2.1。")
+                .accessibilityIdentifier("tinyVAEUnavailable")
         }
     }
 }

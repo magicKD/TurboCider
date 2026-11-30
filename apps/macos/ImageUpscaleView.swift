@@ -7,15 +7,15 @@ struct ImageUpscaleView: View {
     @ObservedObject var studio: StudioState
     var showSettings = true
     @Binding var sourcePath: String
+    @Binding var submissionID: UUID?
     var modelSelection: Binding<String>? = nil
     var manageModels: () -> Void
     var historyContent: AnyView? = nil
     var selectedPreviewJob: NativeJob? = nil
     var usePreviewAsSource: ((NativeJob) -> Void)? = nil
     var onResult: (NativeJob) -> Void
-    @State private var submitting = false
     @State private var resultID: UUID?
-    private var locked: Bool { store.busy || submitting || studio.imageInputsBusy || store.externalServiceActive }
+    private var locked: Bool { store.busy || submissionID != nil || studio.imageInputsBusy || store.externalServiceActive }
     private var result: NativeJob? {
         if let selectedPreviewJob, selectedPreviewJob.hasOutput { return selectedPreviewJob }
         guard !sourcePath.isEmpty else { return nil }
@@ -95,14 +95,19 @@ struct ImageUpscaleView: View {
                     .buttonStyle(.borderedProminent).disabled(sourcePath.isEmpty || studio.draft.upscaleModelPath.isEmpty)
                     .accessibilityIdentifier("upscaleStart")
             }.disabled(locked)
-            if store.busy {
+            if let submissionID, store.activeID == submissionID {
                 HStack {
                     ProgressView().controlSize(.small)
                     if let job = store.activeJob { Text("超分分块 \(job.completed)/\(job.total)") }
-                    else { Text(store.sessionState) }
+                    else { Text("正在准备图像超分…") }
                     Spacer()
-                    Button("取消") { store.cancel() }
+                    Button("取消") {
+                        do { try store.cancelGeneration(submissionID) }
+                        catch { studio.message = error.localizedDescription }
+                    }.disabled(store.activeJob?.state == "cancelling").accessibilityIdentifier("cancelImageUpscale")
                 }.font(.caption)
+            } else if store.busy {
+                Text(store.sessionState).font(.caption).foregroundStyle(.secondary)
             } else if let message = studio.message {
                 Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
@@ -112,11 +117,12 @@ struct ImageUpscaleView: View {
         guard !locked else { return }
         let source = URL(fileURLWithPath: sourcePath), model = URL(fileURLWithPath: studio.draft.upscaleModelPath)
         let compute = studio.draft.upscaleCompute
-        submitting = true; studio.message = nil
+        let id = UUID()
+        submissionID = id; studio.message = nil
         Task {
-            defer { submitting = false }
+            defer { submissionID = nil }
             do {
-                let job = try await store.upscale(source: source, modelURL: model, compute: compute)
+                let job = try await store.upscale(source: source, modelURL: model, compute: compute, jobID: id)
                 if let info = store.upscaleReady { studio.rememberUpscaleModel(info) }
                 resultID = job.id; onResult(job)
             } catch { studio.message = error is CancellationError ? "超分已取消，原图已保留。" : error.localizedDescription }
@@ -192,8 +198,8 @@ struct UpscaleSettingsView: View {
                 Text("ANE 首次准备较慢；预加载后通常更快。不支持的算子可能使用 CPU。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if store.busy && store.activeJob == nil {
-                HStack { ProgressView().controlSize(.small); Button("取消预加载") { store.cancel() } }
+            if store.isPreloadingUpscaler {
+                HStack { ProgressView().controlSize(.small); Button("取消预加载") { store.cancelUpscalerPreload() } }
             }
         }
     }

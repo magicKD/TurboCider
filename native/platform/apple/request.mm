@@ -340,6 +340,7 @@ Request request_from_json(NSDictionary *d) {
         r.seed = number(d, @"seed", 42);
         r.fps = number(d, @"fps", r.model == rv::kModelID ? 0 : (model_descriptor.fps ? model_descriptor.fps : 24));
         r.compile_gpu = boolean(d, @"compile_gpu", false);
+        r.compile_gpu_explicit = d[@"compile_gpu"] != nil;
         r.dynamic_text = boolean(d, @"dynamic_text", true);
         r.allow_approximation = boolean(d, @"allow_approximation", false);
         r.audio = boolean(d, @"audio", model_descriptor.default_audio);
@@ -448,6 +449,7 @@ Request request_from_json(NSDictionary *d) {
                             @"vsa_dense_first_n_steps", @"vsa_dense_layers",
                             @"vsa_impl" ]);
         r.compile_gpu = boolean(parameters, @"compile_gpu", false);
+        r.compile_gpu_explicit = parameters[@"compile_gpu"] != nil;
         r.dynamic_text = boolean(parameters, @"dynamic_text", true);
         if (parameters[@"tiny_vae"]) parse_tiny_vae(parameters[@"tiny_vae"], r);
         r.noise_path = string_value(parameters, @"noise_path");

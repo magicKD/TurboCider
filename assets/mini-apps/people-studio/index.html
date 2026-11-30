@@ -381,6 +381,20 @@
       </main>
 
       <aside class="st-r">
+        <div class="quick tc-model-picker" id="wbLocalModel" hidden>
+          <div class="tc-model-heading">
+            <label for="wbTurboModel">模型</label>
+            <button id="wbLocalSettings" class="sm ghost" type="button">生成设置</button>
+          </div>
+          <select id="wbTurboModel" aria-describedby="wbTurboModelStatus">
+            <option value="" selected disabled>正在读取本机模型…</option>
+            <option value="directory">选择 Turbo 模型目录…</option>
+          </select>
+          <small id="wbTurboModelStatus" role="status" hidden></small>
+          <small id="wbTurboAdapterHint" role="status" hidden>部分已选 LoRA 与当前模型不兼容，请在「生成设置」中确认。</small>
+          <button id="wbQwenOptimization" class="sm ghost" type="button" hidden>高级加速与缓存配置</button>
+          <small id="wbQwenOptimizationStatus" role="status" hidden></small>
+        </div>
         <button id="wbCfg" class="cfg">
           <span class="dot" id="wbDot"></span>
           <span id="wbProv">未配置 API</span>
@@ -483,13 +497,17 @@
 
         <div class="gobar">
           <div class="gb-i">
-            <span><b id="wbEst">将生成 1 张</b></span>
+            <span>
+              <b id="wbEst">将生成 1 张</b>
+              <small id="wbTaskCount" hidden></small>
+              <small id="wbBatchLimit" role="status" hidden></small>
+            </span>
             <button class="cfgchip" id="wbCfg2" type="button">
               <span class="dot" id="wbDot2"></span>
               <span id="wbProv2">未配置</span>
             </button>
           </div>
-          <button id="wbGo" class="pri big">生成</button>
+          <button id="wbGo" class="pri big" aria-describedby="wbBatchLimit">生成</button>
         </div>
       </aside>
     </div>
@@ -986,13 +1004,55 @@
   <dialog id="tcSettings" aria-labelledby="tcSettingsTitle">
     <h2 id="tcSettingsTitle">本机生成设置</h2>
     <p id="tcModelStatus" role="status"></p>
-    <button id="tcChooseModel" type="button">选择模型目录…</button>
-    <p><small>参考图按原比例缩放，每次生成共享 512×512 像素预算。</small></p>
+    <p><small id="tcReferenceInfo"></small></p>
     <h3>LoRA</h3>
     <div id="tcAdapters"></div>
     <div class="tc-settings-actions">
       <button id="tcCloseSettings" type="button">取消</button>
       <button id="tcSaveAdapters" class="pri" type="button">完成</button>
+    </div>
+  </dialog>
+  <dialog id="tcQwenOptimization" aria-labelledby="tcQwenOptimizationTitle">
+    <h2 id="tcQwenOptimizationTitle">高级加速与缓存配置</h2>
+    <p id="tcQwenOptimizationModel"></p>
+    <p id="tcQwenOptimizationSource" role="status"></p>
+    <label class="tc-qwen-field" for="tcQwenOptimizationMode">
+      配置来源
+      <select id="tcQwenOptimizationMode">
+        <option value="follow">跟随图片编辑</option>
+        <option value="temporary">临时覆盖</option>
+      </select>
+    </label>
+    <small>临时覆盖仅在本次打开的工作台内生效。</small>
+    <label class="tc-qwen-field" for="tcQwenDiTCache">
+      DiT 计算缓存
+      <select id="tcQwenDiTCache" aria-describedby="tcQwenDiTHelp">
+        <option value="off">关闭</option>
+        <option value="conservative">保守</option>
+        <option value="balanced">均衡</option>
+        <option value="fast">快速</option>
+      </select>
+    </label>
+    <small id="tcQwenDiTHelp"></small>
+    <label class="tc-qwen-field" for="tcQwenReferenceSize">
+      参考图编码
+      <select id="tcQwenReferenceSize" aria-describedby="tcQwenReferenceHelp">
+        <option value="1024">标准 1024</option>
+        <option value="512">快速 512</option>
+      </select>
+    </label>
+    <small id="tcQwenReferenceHelp"></small>
+    <div id="tcQwenWeightSettings">
+      <label class="tc-qwen-field" for="tcQwenWeightCache">
+        流式权重缓存（MiB）
+        <input type="number" id="tcQwenWeightCache" min="0" max="16384" step="1" aria-describedby="tcQwenWeightHelp">
+      </label>
+      <small id="tcQwenWeightHelp"></small>
+    </div>
+    <ul id="tcQwenUnavailable" hidden></ul>
+    <div class="tc-settings-actions">
+      <button id="tcCloseQwenOptimization" type="button">取消</button>
+      <button id="tcSaveQwenOptimization" class="pri" type="button">完成</button>
     </div>
   </dialog>
   <script src="i18n.js" defer></script>

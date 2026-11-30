@@ -115,6 +115,27 @@ private struct PreviewBitmap {
     }
 }
 
+actor ImageThumbnailCache {
+    static let shared = ImageThumbnailCache()
+    private let images = NSCache<NSString, CGImage>()
+
+    init() {
+        images.countLimit = 96
+        images.totalCostLimit = 24 * 1024 * 1024
+    }
+
+    func thumbnail(path: String, maxPixel: Int) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { return nil }
+        let key = "\(url.path)#\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)#\(values.fileSize ?? 0)#\(maxPixel)" as NSString
+        if let cached = images.object(forKey: key) { return cached }
+        guard let decoded = await PreviewBitmap.decode(path: url.path, data: nil, maxPixel: maxPixel), !Task.isCancelled else { return nil }
+        images.setObject(decoded, forKey: key, cost: decoded.bytesPerRow * decoded.height)
+        return decoded
+    }
+}
+
 /// Shared image pixels, clipping and divider geometry use the result viewport
 /// so both sides stay aligned through zoom, pan and window resizing.
 struct UpscaleComparisonSplit<Original: View, Restored: View>: View {
@@ -473,6 +494,7 @@ final class ResultSelectionView: NSView {
 struct MediaPreview: View {
     let path: String
     var maxPixel = 1600
+    var cacheThumbnail = false
     @State private var image: NSImage?
     @State private var failed = false
     @State private var transparent = false
@@ -484,9 +506,10 @@ struct MediaPreview: View {
             }
             else if failed { Label("无法读取图片", systemImage: "photo.badge.exclamationmark").font(.caption).foregroundStyle(.secondary) }
             else { ProgressView().controlSize(.small) }
-        }.task(id: "\(path)#\(maxPixel)") {
+        }.task(id: "\(path)#\(maxPixel)#\(cacheThumbnail)") {
             image = nil; failed = false; transparent = false
-            let decoded = await PreviewBitmap.decode(path: path, data: nil, maxPixel: maxPixel)
+            let decoded = cacheThumbnail ? await ImageThumbnailCache.shared.thumbnail(path: path, maxPixel: maxPixel)
+                : await PreviewBitmap.decode(path: path, data: nil, maxPixel: maxPixel)
             guard !Task.isCancelled else { return }
             image = decoded.map { NSImage(cgImage: $0, size: .zero) }; failed = decoded == nil
             if let decoded {

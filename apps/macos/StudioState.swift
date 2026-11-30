@@ -239,7 +239,7 @@ struct StudioAcceleration: Codable, Sendable {
     var runtimeAneProfileID: String?
     var runtimeDescriptor: String?
 }
-enum Qwen21DiTCacheMode: String, CaseIterable, Identifiable {
+enum Qwen21DiTCacheMode: String, CaseIterable, Identifiable, Codable {
     case off, conservative, balanced, fast
     var id: String { rawValue }
     var title: String {
@@ -259,12 +259,56 @@ enum Qwen21DiTCacheMode: String, CaseIterable, Identifiable {
         }
     }
 }
+
+struct QwenEditOptimization: Codable, Equatable {
+    var ditCache = "off"
+    var referenceSize = 1024
+    var weightCacheMiB = 0
+    var unavailable: [String] = []
+
+    init() {}
+
+    init(draft: StudioDraft) {
+        ditCache = Qwen21DiTCacheMode(rawValue: draft.qwen21DiTCache)?.rawValue ?? "off"
+        referenceSize = draft.qwen21ReferenceSize == 512 ? 512 : 1024
+        weightCacheMiB = Int((try? draft.qwen21WeightCacheBytes()) ?? 0) >> 20
+        if draft.usesANE {
+            unavailable.append("ANE 编译分区和 Runtime ANE 需要匹配任务路线，人物工作室的 Qwen 编辑使用 GPU。")
+        }
+        if !draft.profilePath.isEmpty || draft.acceleration?.policy == "profile" {
+            unavailable.append("设备配置可能指定固定画幅或采样方式，工作台按任务和所选权重安排执行。")
+        }
+        if draft.qwen21DiTW8A8 || draft.qwen21DiTSmoothQuantConvRot || draft.acceleration?.qwen21W8A8 == true {
+            unavailable.append("图片编辑的 DiT 量化实验需要特定文生图或 ANE 路线，当前工作台 GPU 编辑不支持。")
+        }
+        if draft.residency == "streamed" || draft.streaming.selection != .off {
+            unavailable.append("创作页的模型加载档位仅用于该页；工作台按权重与 LoRA 选择加载方式。")
+        }
+        if draft.promptEnhance {
+            unavailable.append("工作台已按参考图角色编排提示词，图片编辑的提示词增强不参与。")
+        }
+        if draft.tinyVAEEncoder == "tiny" || draft.tinyVAEDecoder == "tiny" || draft.tinyPreview {
+            unavailable.append("工作台使用原始 VAE 并展示整张结果，Tiny VAE 与逐步预览沿用创作页自己的设置。")
+        }
+    }
+
+    mutating func recordChanges(from old: Self, to current: Self) {
+        if old.ditCache != current.ditCache { ditCache = current.ditCache }
+        if old.referenceSize != current.referenceSize { referenceSize = current.referenceSize }
+        if old.weightCacheMiB != current.weightCacheMiB { weightCacheMiB = current.weightCacheMiB }
+        if old.unavailable != current.unavailable { unavailable = current.unavailable }
+    }
+}
+
 enum StudioKeyframeRole: String, CaseIterable {
     case first, last
     var title: String { self == .first ? "首帧" : "尾帧" }
 }
 
 struct StudioDraft: Codable, Sendable {
+    static let ltxSteps = 11
+    static let ltxFPS = 24
+
     var modelID = "flux2-klein-4b"
     var modelPaths: [String: String] = [:]
     var operation = "image.generate"
@@ -408,6 +452,10 @@ struct StudioDraft: Codable, Sendable {
         residency = "streamed"
         ltxStreamingDefaultVersion = 1
     }
+    fileprivate mutating func normalizeLTXTiming() {
+        guard modelID == "ltx-2.5-distilled" else { return }
+        steps = Self.ltxSteps; fps = Self.ltxFPS
+    }
     mutating func applyModelDefaults(_ model: StudioModel) {
         modelID = model.id
         operation = model.availableOperations.first ?? (model.isVideo ? "video.generate" : "image.generate")
@@ -416,6 +464,7 @@ struct StudioDraft: Codable, Sendable {
         height = square ? 512 : model.default_height
         steps = model.default_steps; frames = model.default_frames
         fps = model.default_fps ?? (model.isVideo ? 24 : 1)
+        normalizeLTXTiming()
         audio = model.default_audio ?? false
         ltxBackend = "auto"; ltxFastAV = true
         ltxVideoAttentionBatch = false; ltxAccelerationMode = "quality"
@@ -854,6 +903,82 @@ struct StudioDraft: Codable, Sendable {
     }
     var isRelayVSR: Bool { modelID == UpscaleModelChoice.relayVSR.rawValue }
     var isNativeUpscale: Bool { UpscaleModelChoice(rawValue: modelID)?.supportsVideo == true }
+    var usesImageAccelerationSettings: Bool {
+        ["image.generate", "image.edit", "image.transform"].contains(operation)
+    }
+
+    func originalGPUDraft(installations: [LibraryInstallation], models: [StudioModel]) throws -> StudioDraft {
+        let originalID = modelID == "z-image-turbo-gguf" ? "z-image-turbo" : modelID
+        guard usesImageAccelerationSettings,
+              let model = models.first(where: { $0.id == originalID && $0.supports(operation) }) else {
+            throw NativeFailure(message: "当前创作方式没有可用的原模型 GPU 配置。")
+        }
+        let paths = [modelPaths[originalID]].compactMap { $0 } +
+            installations.filter { $0.modelID == originalID }.map(\.path)
+        guard let path = paths.first(where: { Self.hasOriginalImageInstallation(modelID: originalID, path: $0) }) else {
+            throw NativeFailure(message: "请先在模型中心安装或绑定 \(model.displayName) 的完整原始权重。")
+        }
+
+        var result = self
+        if originalID != modelID {
+            result.modelLoRAs[modelID] = loras
+            result.loras = modelLoRAs[originalID] ?? []
+        }
+        result.modelID = originalID
+        result.modelPaths[originalID] = path
+        if hasQwen21TurboCheckpoint || hasQwen21TurboAdapter {
+            result.steps = model.default_steps
+        }
+        for index in result.loras.indices { result.loras[index].enabled = false }
+        result.modelLoRAs[originalID] = result.loras
+        result.loraStrategy = "auto"
+
+        var execution = acceleration ?? StudioAcceleration()
+        if !execution.manifest.isEmpty {
+            execution.knownManifests = Array(Set((execution.knownManifests ?? []) + [execution.manifest])).sorted()
+        }
+        execution.policy = "gpu"
+        execution.automaticVersion = 1
+        execution.manifest = ""; execution.sourceManifest = ""
+        execution.compileGPU = false; execution.qwen21W8A8 = false
+        execution.runtimeAneProfileID = nil; execution.runtimeDescriptor = nil
+        result.acceleration = execution
+        result.profilePath = ""
+        result.streaming = StudioStreamingState()
+        result.streaming.userSelected = true
+        result.streaming.status = "off"
+        result.residency = "resident"
+        result.dynamicText = false
+        result.promptEnhance = false; result.promptEnhanceEditExperimental = false
+        result.qwen21DiTCache = "off"; result.qwen21DiTW8A8 = false
+        result.qwen21DiTSmoothQuantConvRot = false; result.qwen21ReferenceSize = 1024
+        result.tinyVAEEncoder = "original"; result.tinyVAEDecoder = "original"
+        result.tinyPreview = false; result.tinyPreviewInterval = 2
+        result.upscaleAfterGeneration = false
+        return result
+    }
+
+    private static func hasOriginalImageInstallation(modelID: String, path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        let root = URL(fileURLWithPath: path)
+        let fm = FileManager.default
+        func readableFile(_ relative: String) -> Bool {
+            let url = root.appendingPathComponent(relative)
+            var isDirectory: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &isDirectory) &&
+                !isDirectory.boolValue && fm.isReadableFile(atPath: url.path)
+        }
+        if modelID == Qwen21Installation.modelID {
+            guard readableFile("diffusion_models/qwen_image_2.1_bf16.safetensors"),
+                  readableFile("text_encoders/qwen3vl_8b_bf16.safetensors") else { return false }
+        }
+        if modelID == "z-image-turbo", readableFile("split_files/vae/ae.safetensors"),
+           let split = ZImageVariant.all.first(where: { readableFile($0.path) }),
+           split.id != "bf16" {
+            return false
+        }
+        return InstallationInspection.inspect(modelID: modelID, root: root, originalWeightsOnly: true).issues.isEmpty
+    }
 
     func validate(model: StudioModel, systemJSON: String? = nil) throws {
         guard !modelPath.isEmpty else { throw NativeFailure(message: "请先在模型中心选择模型文件夹。") }
@@ -920,13 +1045,13 @@ struct StudioDraft: Codable, Sendable {
             guard width % 64 == 0, height % 64 == 0 else {
                 throw NativeFailure(message: "LTX 2.5 的宽高必须是 64 的倍数。")
             }
-            guard steps == 11 else {
+            guard steps == Self.ltxSteps else {
                 throw NativeFailure(message: "LTX 2.5 Distilled 固定使用 8+3，共 11 步。")
             }
             guard frames >= 9, frames % 8 == 1 else {
                 throw NativeFailure(message: "LTX 2.5 帧数必须满足 8n+1，例如 97 或 121 帧。")
             }
-            guard fps == 24 else {
+            guard fps == Self.ltxFPS else {
                 throw NativeFailure(message: "LTX 2.5 Distilled 当前固定使用 24 FPS。")
             }
             if ltxBackend == "cpp_mlx" && operation == "video.image" {
@@ -1159,8 +1284,10 @@ struct StudioDraft: Codable, Sendable {
         request.lora_strategy = activeLoRAs.isEmpty ? "auto" : loraStrategy
         request.profile = profilePath.isEmpty ? nil : profilePath
         let acceleration = self.acceleration ?? (profilePath.isEmpty ? StudioAcceleration() : StudioAcceleration(policy: "profile"))
-        request.compile_gpu = acceleration.policy == "gpu" && modelID.hasPrefix("flux2-")
-            ? acceleration.compileGPU : nil
+        if acceleration.policy == "gpu",
+           modelID.hasPrefix("flux2-") || (usesImageAccelerationSettings && acceleration.compileGPU == false) {
+            request.compile_gpu = acceleration.compileGPU
+        }
         if acceleration.policy != "profile" {
             request.profile = nil
             request.execution = acceleration.policy == "gpu_ane" && model.supports_gpu_ane != true
@@ -1517,9 +1644,26 @@ enum Qwen21PromptExample: String, CaseIterable {
     }
 }
 
+struct PreservedHistoryDraft: Codable, Identifiable {
+    let id: UUID
+    let draft: StudioDraft
+    let imageUpscaleSource: String?
+
+    init(draft: StudioDraft, imageUpscaleSource: String?) {
+        id = UUID()
+        self.draft = draft
+        self.imageUpscaleSource = imageUpscaleSource
+    }
+}
+
 @MainActor
 final class StudioState: ObservableObject {
-    @Published var draft = StudioDraft() { didSet { scheduleSave() } }
+    @Published var draft = StudioDraft() {
+        didSet {
+            recordQwenEditOptimization(previous: oldValue)
+            scheduleSave()
+        }
+    }
     @Published var message: String?
     @Published private(set) var streamingOptions: NativeStreamingOptions?
     @Published private(set) var streamingOptionsLoading = false
@@ -1534,13 +1678,20 @@ final class StudioState: ObservableObject {
     @Published private(set) var cancellingImageImport = false
     var imageInputsBusy: Bool { importing || imageImportTask != nil }
     @Published private(set) var workspaceResetID = UUID()
+    @Published private(set) var preservedHistoryDrafts: [PreservedHistoryDraft] = []
     @Published var saved = true
     @Published var lastSeed: Int?
     let models: [StudioModel]
     let importer: StudioAssetImporter
     private let file: URL
     private let creationFile: URL
+    private let qwenEditOptimizationsFile: URL
+    private let preservedHistoryFile: URL
+    private var preservedHistoryReadError: Error?
     private var creationDraft: StudioDraft?
+    private var qwenEditOptimizations: [String: QwenEditOptimization] = [:]
+    private var qwenEditOptimizationsDirty = false
+    private var changingInstallation = false
     private var saveTask: Task<Void, Never>?
     private var undoAssets: [([StudioAsset], UUID?, UUID?)] = []
     /// Importing may suspend while a provider or disk is slow. Only inputs that
@@ -1580,12 +1731,42 @@ final class StudioState: ObservableObject {
         self.models = models
         file = directory.appendingPathComponent("studio-draft.json")
         creationFile = directory.appendingPathComponent("creation-draft.json")
+        qwenEditOptimizationsFile = directory.appendingPathComponent("qwen-edit-optimizations.json")
+        preservedHistoryFile = directory.appendingPathComponent("preserved-history-drafts.json")
         creationDraft = (try? Data(contentsOf: creationFile)).flatMap { try? JSONDecoder().decode(StudioDraft.self, from: $0) }
         importer = StudioAssetImporter(directory: directory.appendingPathComponent("inputs"))
+        if FileManager.default.fileExists(atPath: preservedHistoryFile.path) {
+            do { preservedHistoryDrafts = try JSONDecoder().decode([PreservedHistoryDraft].self, from: Data(contentsOf: preservedHistoryFile)) }
+            catch { preservedHistoryReadError = error; message = "无法读取保留的草稿。\(error.localizedDescription)" }
+        }
+        creationDraft?.normalizeLTXTiming()
         if FileManager.default.fileExists(atPath: file.path) {
             do { draft = try JSONDecoder().decode(StudioDraft.self, from: Data(contentsOf: file)) }
             catch { message = "无法恢复草稿：\(error.localizedDescription)" }
         }
+        if let data = try? Data(contentsOf: qwenEditOptimizationsFile),
+           let records = try? JSONDecoder().decode([String: QwenEditOptimization].self, from: data) {
+            qwenEditOptimizations = records
+        } else {
+            // Migrate preferences from the last editor draft on existing installs.
+            for legacy in [creationDraft, draft].compactMap({ $0 }) where legacy.modelID == Qwen21Installation.modelID {
+                guard let key = Qwen21Installation.editOptimizationKey(at: legacy.modelPath) else { continue }
+                if legacy.operation == "image.edit" {
+                    qwenEditOptimizations[key] = QwenEditOptimization(draft: legacy)
+                } else if legacy.operation == "image.generate" {
+                    // Old drafts kept the editing-only encoding while composing text-to-image.
+                    if legacy.qwen21ReferenceSize == 512 {
+                        qwenEditOptimizations[key, default: QwenEditOptimization()].referenceSize = 512
+                    }
+                    if legacy.supportsQwen21ConvrotStreaming && legacy.hasQwen21TurboCheckpoint,
+                       let bytes = try? legacy.qwen21WeightCacheBytes(), bytes > 0 {
+                        qwenEditOptimizations[key, default: QwenEditOptimization()].weightCacheMiB = Int(bytes >> 20)
+                    }
+                }
+            }
+            qwenEditOptimizationsDirty = !qwenEditOptimizations.isEmpty
+        }
+        draft.normalizeLTXTiming()
         if draft.profilePath.isEmpty, draft.acceleration == nil || draft.acceleration?.policy == "auto" {
             var configuration = draft.acceleration ?? StudioAcceleration()
             configuration.policy = "gpu"; configuration.automaticVersion = 1; draft.acceleration = configuration
@@ -1738,6 +1919,70 @@ final class StudioState: ObservableObject {
             self?.save()
         }
     }
+    func qwenEditOptimization(for modelPath: String) -> QwenEditOptimization? {
+        Qwen21Installation.editOptimizationKey(at: modelPath).flatMap { qwenEditOptimizations[$0] }
+    }
+    private func rememberQwenEditOptimization() {
+        guard draft.modelID == Qwen21Installation.modelID,
+              let key = Qwen21Installation.editOptimizationKey(at: draft.modelPath) else { return }
+        var value = qwenEditOptimizations[key] ?? QwenEditOptimization()
+        if draft.operation == "image.edit" {
+            value = QwenEditOptimization(draft: draft)
+        } else if draft.residency == "streamed", draft.supportsQwen21ConvrotStreaming, draft.hasQwen21TurboCheckpoint {
+            value.weightCacheMiB = Int((try? draft.qwen21WeightCacheBytes()) ?? 0) >> 20
+        } else {
+            return
+        }
+        guard qwenEditOptimizations[key] != value else { return }
+        qwenEditOptimizations[key] = value
+        qwenEditOptimizationsDirty = true
+    }
+    private func recordQwenEditOptimization(previous: StudioDraft) {
+        // Installation switching can carry controls over or normalize them.
+        // Only an edit setting changed while this installation is active belongs to it.
+        guard !changingInstallation, draft.modelID == Qwen21Installation.modelID,
+              previous.operation == draft.operation, previous.modelID == draft.modelID, previous.modelPath == draft.modelPath else { return }
+        if draft.operation != "image.edit" {
+            guard draft.qwen21WeightCacheBudget != previous.qwen21WeightCacheBudget ||
+                    draft.qwen21WeightCacheCustomMiB != previous.qwen21WeightCacheCustomMiB,
+                  draft.supportsQwen21ConvrotStreaming, draft.hasQwen21TurboCheckpoint,
+                  let key = Qwen21Installation.editOptimizationKey(at: draft.modelPath) else { return }
+            qwenEditOptimizations[key, default: QwenEditOptimization()].weightCacheMiB = Int((try? draft.qwen21WeightCacheBytes()) ?? 0) >> 20
+            qwenEditOptimizationsDirty = true
+            return
+        }
+        let old = QwenEditOptimization(draft: previous)
+        let current = QwenEditOptimization(draft: draft)
+        guard old != current, let key = Qwen21Installation.editOptimizationKey(at: draft.modelPath) else { return }
+        qwenEditOptimizations[key, default: QwenEditOptimization()].recordChanges(from: old, to: current)
+        qwenEditOptimizationsDirty = true
+    }
+    private func restoreQwenEditOptimization(in value: inout StudioDraft) {
+        guard value.modelID == Qwen21Installation.modelID,
+              let key = Qwen21Installation.editOptimizationKey(at: value.modelPath) else { return }
+        let saved = qwenEditOptimizations[key] ?? QwenEditOptimization()
+        if value.operation == "image.edit" {
+            value.qwen21ReferenceSize = saved.referenceSize
+            value.qwen21DiTCache = value.usesQwen21InstalledRecipe ? "off" : saved.ditCache
+        }
+        if value.hasQwen21TurboCheckpoint && value.hasQwen21ConvrotCheckpoint {
+            Self.applyQwenWeightCacheBudget(saved.weightCacheMiB, to: &value)
+        }
+    }
+    private func restoreActiveQwenEditOptimization() {
+        guard draft.modelID == Qwen21Installation.modelID else { return }
+        let wasChanging = changingInstallation
+        changingInstallation = true
+        defer { changingInstallation = wasChanging }
+        var restored = draft
+        restoreQwenEditOptimization(in: &restored)
+        draft = restored
+    }
+    private static func applyQwenWeightCacheBudget(_ miB: Int, to value: inout StudioDraft) {
+        let preset = Qwen21WeightCacheBudget.allCases.first { $0 != .custom && $0.fixedMiB == miB }
+        value.qwen21WeightCacheBudget = (preset ?? .custom).rawValue
+        if preset == nil { value.qwen21WeightCacheCustomMiB = miB }
+    }
     func save() {
         saveTask?.cancel()
         if isCreationDraft(draft) { creationDraft = draft }
@@ -1745,7 +1990,16 @@ final class StudioState: ObservableObject {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let creationDraft { try JSONEncoder().encode(creationDraft).write(to: creationFile, options: .atomic) }
             try JSONEncoder().encode(draft).write(to: file, options: .atomic); saved = true
-        } catch { saved = false; message = "草稿保存失败：\(error.localizedDescription)" }
+        } catch {
+            saved = false; message = "草稿保存失败：\(error.localizedDescription)"
+            return
+        }
+        if qwenEditOptimizationsDirty {
+            do {
+                try JSONEncoder().encode(qwenEditOptimizations).write(to: qwenEditOptimizationsFile, options: .atomic)
+                qwenEditOptimizationsDirty = false
+            } catch { message = "Qwen 图片编辑配置同步失败。\(error.localizedDescription)" }
+        }
     }
     func applySeedVR2MemoryAdvice() {
         guard draft.modelID == "seedvr2-3b" else { return }
@@ -1795,6 +2049,7 @@ final class StudioState: ObservableObject {
         var selected = imported
         selected.modelPaths = draft.modelPaths.merging(imported.modelPaths.filter { !$0.value.isEmpty }) { _, incoming in incoming }
         draft = selected
+        rememberQwenEditOptimization()
         undoAssets = []
         message = nil
         save()
@@ -1838,6 +2093,43 @@ final class StudioState: ObservableObject {
         message = "已切换常驻加载，提示词、LoRA 和加速设置已保留。常驻加载会使用更多内存。"
         save()
     }
+    func restoreOriginalGPU(installations: [LibraryInstallation]) {
+        guard !imageInputsBusy else { return }
+        do {
+            let restored = try draft.originalGPUDraft(installations: installations, models: models)
+            var preflight = restored
+            // A user may reset the execution settings before composing the job.
+            if preflight.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                preflight.prompt = "A blue teapot"
+            }
+            preflight.seedText = "42"
+            if preflight.activeAssets.isEmpty { preflight.operation = "image.generate" }
+            let request = try preflight.request(output: file.deletingLastPathComponent().appendingPathComponent("preflight.png"))
+            let plan = try NativeEngine.plan(request)
+            // Mirror the resident budget enforced by these executors. Z-Image's
+            // advisory estimate is not an admission gate and overestimates the
+            // observed resident BF16 working set on M5 Pro 24 GiB.
+            if ["flux2-klein-4b", "flux2-klein-9b", "llada-image-turbo", Qwen21Installation.modelID].contains(restored.modelID) {
+                struct MemoryEstimate: Decodable { let memory_estimate_bytes: UInt64 }
+                let estimate = try JSONDecoder().decode(MemoryEstimate.self, from: plan)
+                let required = estimate.memory_estimate_bytes + (UInt64(4) << 30)
+                if required > physicalMemoryBytes {
+                    let needed = ByteCountFormatter.string(fromByteCount: Int64(clamping: required), countStyle: .memory)
+                    let available = ByteCountFormatter.string(fromByteCount: Int64(clamping: physicalMemoryBytes), countStyle: .memory)
+                    throw NativeFailure(message: "当前画幅的原模型常驻预计需要 \(needed) 统一内存（含系统预留），本机有 \(available)。")
+                }
+            }
+            if restored.modelID == Qwen21Installation.modelID {
+                _ = try NativeEngine.plan(request, installation: URL(fileURLWithPath: restored.modelPath))
+            }
+            draft = restored
+            rememberQwenEditOptimization()
+            message = "已切换原始权重与纯 GPU，关闭流式加载与其他可配置优化。"
+            save()
+        } catch {
+            message = "\(error.localizedDescription) 已保留当前设置。"
+        }
+    }
     func applyLocalStreamingProfile(_ profile: StudioLocalStreamingProfile,
                                     systemJSON: String = NativeEngine.system()) {
         if let conflict = profile.conflict(draft: draft, systemJSON: systemJSON) {
@@ -1877,6 +2169,7 @@ final class StudioState: ObservableObject {
                 draft.operation = sameKind
             }
             draft.normalizeQwen21CheckpointRecipe()
+            restoreActiveQwenEditOptimization()
             synchronizeUpscaleSource()
             return
         }
@@ -1896,6 +2189,7 @@ final class StudioState: ObservableObject {
         guard !imageInputsBusy else { message = "请等待素材导入完成。"; return false }
         if isCreationDraft(draft) { return true }
         if var restored = creationDraft, isCreationDraft(restored) {
+            let parkedModelPath = restored.modelPath
             // Registrations and auxiliary-upscaler preferences may have changed
             // while the creation draft was parked. Keep those shared settings.
             restored.modelPaths = draft.modelPaths
@@ -1910,6 +2204,7 @@ final class StudioState: ObservableObject {
             restored.seedvr2VAE = draft.seedvr2VAE
             restored.promptEnhancerPath = draft.promptEnhancerPath
             restored.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+            if restored.modelPath != parkedModelPath { restoreQwenEditOptimization(in: &restored) }
             draft = restored
         } else {
             // Older versions saved only the SeedVR2 draft. Recover a usable
@@ -2001,6 +2296,7 @@ final class StudioState: ObservableObject {
         if operationChanged {
             if draft.isRelayVSR { draft.audio = operation == "video.upscale" }
             draft.normalizeQwen21CheckpointRecipe()
+            if operation == "image.edit" { restoreActiveQwenEditOptimization() }
         }
         if draft.initImageID == nil { draft.initImageID = draft.assets.first?.id }
         if operation == "video.keyframes" {
@@ -2023,6 +2319,8 @@ final class StudioState: ObservableObject {
         guard !imageInputsBusy, !path.isEmpty else { return }
         if draft.modelID != modelID { selectModel(modelID) }
         guard draft.modelID == modelID, draft.modelPath != path else { return }
+        changingInstallation = true
+        defer { changingInstallation = false }
         let wasQwenTurbo = draft.hasQwen21TurboCheckpoint
         draft.modelPaths[modelID] = path
         draft.profilePath = ""
@@ -2042,6 +2340,7 @@ final class StudioState: ObservableObject {
             }
         }
         draft.normalizeQwen21CheckpointRecipe()
+        restoreActiveQwenEditOptimization()
         let title = draft.hasQwen21TurboCheckpoint ? "Qwen Image 2.1 Turbo（8 步）" : draft.zImageVariant?.title ?? "所选安装"
         message = "已切换至 \(title)。" + (draft.usesANE ? "生成时自动匹配此版本的 ANE 分区。" : "")
         save()
@@ -2206,10 +2505,12 @@ final class StudioState: ObservableObject {
             : model.supports("image.edit") ? "image.edit"
             : model.supports("video.image") ? "video.image" : nil
         guard let operation else { message = "当前模型不支持编辑图片。"; return }
+        let operationChanged = draft.operation != operation
         rememberAssets()
         if operation == "image.edit" { draft.assets = [asset] }
         draft.operation = operation; draft.initImageID = asset.id
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+        if operationChanged { restoreActiveQwenEditOptimization() }
         message = operation == "image.edit" ? "已使用这张图片进行单图编辑，其他参考图可撤销恢复。" : nil
     }
     @discardableResult
@@ -2240,6 +2541,9 @@ final class StudioState: ObservableObject {
             if model.id == job.request.model, let path = job.modelPath { draft.modelPaths[model.id] = path }
             draft.assets = [asset]; draft.initImageID = asset.id; draft.operation = operation
             draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+            if context.operation != operation || context.modelID != draft.modelID || context.modelPath != draft.modelPath {
+                restoreActiveQwenEditOptimization()
+            }
             if draft.prompt == previousPrompt { draft.prompt = "" }
             message = "已将结果副本设为编辑原图，请输入修改要求。原结果已保留，参考图替换可撤销。"
             save()
@@ -2422,6 +2726,7 @@ final class StudioState: ObservableObject {
         acceleration.policy = "gpu"
         draft.acceleration = acceleration
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: operationChanged)
+        if operationChanged && operation == "image.edit" { restoreActiveQwenEditOptimization() }
         message = "已替换为可编辑的示例提示词，使用 GPU / \(steps) 步 / \(size.0)×\(size.1)。这不是模型提示词重写；蒙版与标注作为视觉参考，不保证逐像素锁定未编辑区。"
     }
     func applyQwen21TurboPreset() {
@@ -2488,6 +2793,7 @@ final class StudioState: ObservableObject {
             }
             draft.operation = "image.edit"
             draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+            if context.operation != draft.operation { restoreActiveQwenEditOptimization() }
             return true
         } catch {
             await importer.discard(staged)
@@ -2647,8 +2953,83 @@ final class StudioState: ObservableObject {
                 ? "图片已保留。请选择「图片编辑」让它们参与生成。"
                  : "图片已保留。请选择「单图修改」或「参考编辑」让它们参与生成。") : nil
     }
-    func reuse(_ job: NativeJob) {
-        guard !imageInputsBusy else { message = "请等待素材导入完成。"; return }
+    private func replacedDrafts(for job: NativeJob) -> [StudioDraft] {
+        let operation = job.request.operation ?? "image.generate"
+        if operation == "image.upscale", UpscaleVariant.from(modelID: job.request.model) != nil { return [draft] }
+        if operation.hasSuffix(".upscale") { return isCreationDraft(draft) ? [] : [draft] }
+        if isCreationDraft(draft) { return [draft] }
+        return [draft] + [creationDraft].compactMap { $0 }
+    }
+
+    func historyReuseReplacesDraft(_ job: NativeJob) -> Bool { !replacedDrafts(for: job).isEmpty }
+
+    private func historySnapshots(_ drafts: [StudioDraft], imageUpscaleSource: String?) -> [PreservedHistoryDraft] {
+        drafts.enumerated().map { index, draft in
+            PreservedHistoryDraft(draft: draft, imageUpscaleSource: index == 0 ? imageUpscaleSource : nil)
+        }
+    }
+
+    @discardableResult private func writePreservedHistory(_ entries: [PreservedHistoryDraft]) -> Bool {
+        do {
+            if let preservedHistoryReadError { throw preservedHistoryReadError }
+            try FileManager.default.createDirectory(at: preservedHistoryFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(entries).write(to: preservedHistoryFile, options: .atomic)
+            preservedHistoryDrafts = entries
+            return true
+        } catch {
+            message = "无法保存保留的草稿。\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult func restorePreservedHistoryDraft(_ id: UUID, imageUpscaleSource: String? = nil) -> Bool {
+        guard !imageInputsBusy, let entry = preservedHistoryDrafts.first(where: { $0.id == id }) else { return false }
+        var restored = entry.draft
+        var replaced = [draft]
+        if !isCreationDraft(draft), isCreationDraft(restored), let creationDraft { replaced.append(creationDraft) }
+        let retained = historySnapshots(replaced, imageUpscaleSource: imageUpscaleSource) + preservedHistoryDrafts
+        guard writePreservedHistory(retained) else { return false }
+
+        let savedInstallation = restored.modelPath
+        restored.modelPaths = draft.modelPaths
+        if !savedInstallation.isEmpty, FileManager.default.isReadableFile(atPath: savedInstallation) {
+            restored.modelPaths[restored.modelID] = savedInstallation
+        }
+        restored.modelLoRAs = draft.modelLoRAs
+        restored.modelLoRAs[restored.modelID] = restored.loras
+        restored.tinyVAEPaths = draft.tinyVAEPaths
+        restored.ltxPrunaVAEPath = draft.ltxPrunaVAEPath
+        restored.promptEnhancerPath = draft.promptEnhancerPath
+        let savedUpscaleModel = restored.upscaleModelPath
+        restored.upscaleModelPaths = draft.upscaleModelPaths
+        if !draft.upscaleModelPath.isEmpty { restored.upscaleModelPaths[draft.upscaleVariant.rawValue] = draft.upscaleModelPath }
+        if !savedUpscaleModel.isEmpty, FileManager.default.isReadableFile(atPath: savedUpscaleModel) {
+            restored.upscaleModelPaths[restored.upscaleVariant.rawValue] = savedUpscaleModel
+        }
+        restored.upscaleModelPath = restored.upscaleModelPaths[restored.upscaleVariant.rawValue] ?? ""
+        restored.normalizeLTXTiming()
+        restored.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+        if isCreationDraft(draft), !isCreationDraft(restored) { creationDraft = draft }
+        draft = restored
+        rememberQwenEditOptimization()
+        undoAssets = []; lastSeed = nil
+        message = "已恢复保留的草稿。"
+        save()
+        if saved { writePreservedHistory(retained.filter { $0.id != id }) }
+        workspaceResetID = UUID()
+        return true
+    }
+
+    @discardableResult func reuse(_ job: NativeJob, preservingCurrentDraft: Bool = true, imageUpscaleSource: String? = nil) -> Bool {
+        guard !imageInputsBusy else { message = "请等待素材导入完成。"; return false }
+        if preservingCurrentDraft {
+            var replaced = replacedDrafts(for: job)
+            if replaced.isEmpty, imageUpscaleSource != nil { replaced.append(draft) }
+            let snapshots = historySnapshots(replaced, imageUpscaleSource: imageUpscaleSource)
+            if !snapshots.isEmpty, !writePreservedHistory(snapshots + preservedHistoryDrafts) {
+                return false
+            }
+        }
         let request = job.request
         if request.operation?.hasSuffix(".upscale") == true, isCreationDraft(draft) { save() }
         if UpscaleVariant.from(modelID: request.model) != nil, request.operation == "image.upscale" {
@@ -2657,13 +3038,16 @@ final class StudioState: ObservableObject {
             draft.upscaleVariant = request.model == "real-esrgan-x2plus" ? .x2plus : .x4plus
             draft.upscaleModelPaths[draft.upscaleVariant.rawValue] = draft.upscaleModelPath
             message = "已恢复超分模型；点击图片超分可重新选择原图。"
-            save(); workspaceResetID = UUID(); return
+            save(); workspaceResetID = UUID(); return true
         }
+        changingInstallation = true
+        defer { changingInstallation = false }
         draft.modelLoRAs[draft.modelID] = draft.loras
         draft.modelID = request.model
         if let path = job.modelPath { draft.modelPaths[request.model] = path }
         draft.prompt = request.prompt; draft.width = request.width; draft.height = request.height
         draft.steps = request.steps; draft.frames = request.frames; draft.fps = request.fps ?? 24
+        draft.normalizeLTXTiming()
         draft.audio = request.audio ?? false; draft.seedText = String(request.seed); draft.randomSeed = false
         draft.operation = request.operation ?? "image.generate"
         draft.streaming = StudioStreamingState()
@@ -2698,15 +3082,13 @@ final class StudioState: ObservableObject {
         draft.promptEnhanceEditExperimental = request.prompt_enhance_edit_experimental ?? false
         draft.promptEnhancerPath = request.prompt_enhancer_path ?? ""
         draft.qwen21DiTCache = request.qwen21_dit_cache ?? "off"
-        let cacheBudget=request.qwen21_stream_weight_budget_bytes ?? 0
-        if let preset=Qwen21WeightCacheBudget.allCases.first(where: {
-            $0 != .custom && UInt64($0.fixedMiB)<<20 == cacheBudget
-        }) {
-            draft.qwen21WeightCacheBudget=preset.rawValue
+        let cacheMiB: Int
+        if request.model == Qwen21Installation.modelID, request.residency != "streamed" {
+            cacheMiB = qwenEditOptimization(for: draft.modelPath)?.weightCacheMiB ?? 0
         } else {
-            draft.qwen21WeightCacheBudget=Qwen21WeightCacheBudget.custom.rawValue
-            draft.qwen21WeightCacheCustomMiB=Int(min(cacheBudget>>20,16384))
+            cacheMiB = Int(min((request.qwen21_stream_weight_budget_bytes ?? 0) >> 20, 16384))
         }
+        Self.applyQwenWeightCacheBudget(cacheMiB, to: &draft)
         draft.qwen21DiTW8A8 = request.qwen21_dit_w8a8 ?? false
         draft.qwen21DiTSmoothQuantConvRot = request.qwen21_dit_smoothquant_convrot ?? false
         draft.tinyVAEEncoder = request.tiny_vae?.encoder ?? "original"
@@ -2746,6 +3128,7 @@ final class StudioState: ObservableObject {
         draft.strength = request.inputs?.first?.strength ?? 0.75
         draft.applyLTXStreamingDefault()
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+        rememberQwenEditOptimization()
         undoAssets = []
         message = "已恢复此任务的模型、输入顺序与生成参数，请核对后重新生成。"
         if request.model == "ltx-2.5-distilled", draft.residency == "streamed",
@@ -2754,6 +3137,7 @@ final class StudioState: ObservableObject {
         }
         save()
         workspaceResetID = UUID()
+        return true
     }
     func selectUpscaleVariant(_ variant: UpscaleVariant) {
         draft.upscaleModelPaths[draft.upscaleVariant.rawValue] = draft.upscaleModelPath

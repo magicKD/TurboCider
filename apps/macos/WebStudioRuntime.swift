@@ -13,6 +13,7 @@ import UniformTypeIdentifiers
         let name: String
         let path: String
         let configured: Bool
+        let downloaded: Bool
     }
 
     private struct Request: Codable, Sendable {
@@ -101,6 +102,7 @@ import UniformTypeIdentifiers
     private let cache = TensorCacheController()
     private let thumbnails = NSCache<NSString, NSData>()
     private var hostPickerOpen = false
+    private var pinnedAssetFiles: [URL: Int] = [:]
 
     init(runtime: MiniAppRuntime, library: ModelLibraryController, api: LocalAPIController?) {
         self.runtime = runtime
@@ -109,32 +111,39 @@ import UniformTypeIdentifiers
         thumbnails.totalCostLimit = 32 * 1024 * 1024
     }
 
-    func route(_ request: LocalHTTPGateway.Request, path: String, device: LANWebServer.Device) async throws -> LocalHTTPGateway.Response {
+    func route(_ request: LocalHTTPGateway.Request, path: String, device: LANWebServer.Device,
+               modelRequests: [String: String], authorize: () throws -> LANWebServer.Device) async throws -> LocalHTTPGateway.Response {
         do {
             switch (request.method, path) {
             case ("GET", "/api/studio/catalog"):
-                return try json(catalog(managing: device.canManage == true))
+                var result = try await catalog { try authorize().canManage == true }
+                result["modelRequests"] = modelRequests
+                return try json(result)
             case ("GET", "/api/studio/jobs"):
-                let host = request.path.hasSuffix("?scope=host") && device.canManage == true
-                return try json(jobs(device: device, host: host))
+                if request.path == path + "?summary=1" { return try json(queueStatus()) }
+                let query = URLComponents(string: request.path)?.queryItems ?? []
+                let host = device.canManage == true && query.contains { $0.name == "scope" && $0.value == "host" }
+                let submission = query.first { $0.name == "submission" }?.value
+                return try json(jobs(device: device, host: host, submission: submission.flatMap { UUID(uuidString: $0) }))
             case ("GET", "/api/studio/library"):
-                let host = request.path.hasSuffix("?scope=host") && device.canManage == true
-                let recent = visibleJobs(device: device, host: host).lazy.filter(\.hasOutput).prefix(120)
-                let uploads = host ? [] : try Array(records(device.id).suffix(120).reversed()).map(media)
-                return try json(["outputs": recent.map(jobInfo), "uploads": uploads])
+                return try json(libraryPage(request.path, device: device))
             case ("GET", "/api/studio/device"):
                 return try json(deviceStatus())
             case ("POST", "/api/studio/submit"):
                 let input = try decode(Request.self, request)
-                return try json(await submit(input, device: device), status: 201)
+                return try json(await submit(input, device: device, authorize: authorize), status: 201)
             case ("POST", "/api/studio/upload"):
                 return try json(await upload(request, device: device.id), status: 201)
             case ("POST", "/api/studio/prepare"):
                 return try json(await prepare(decode(PreparationRequest.self, request), device: device), status: 201)
+            case ("POST", "/api/studio/remove-upload"):
+                try removeUpload(decode(IDRequest.self, request).id, device: device)
+                return try json(true)
             case ("POST", "/api/studio/cancel"), ("POST", "/api/studio/delete"),
                  ("POST", "/api/studio/trash"), ("POST", "/api/studio/reuse"):
                 let input = try decode(IDRequest.self, request)
-                guard let job = store.jobs.first(where: { $0.id == input.id && canRead($0, device: device) }) else {
+                let candidate = path == "/api/studio/trash" ? store.libraryResult(input.id) : store.jobs.first { $0.id == input.id }
+                guard let job = candidate, canRead(job, device: device) else {
                     throw failure(404, "找不到这项任务。")
                 }
                 switch path {
@@ -146,7 +155,7 @@ import UniformTypeIdentifiers
                 return try json(true)
             case ("POST", "/api/studio/host"):
                 try requireManagement(device)
-                return try json(await host(decode(HostRequest.self, request)))
+                return try json(await host(decode(HostRequest.self, request), authorize: { try requireManagement(authorize()) }))
             case ("POST", "/api/studio/host/upload"):
                 try requireManagement(device)
                 return try json(await uploadPackage(request), status: 201)
@@ -186,7 +195,8 @@ import UniformTypeIdentifiers
     private func installIndex() throws -> (LibraryIndex, [Installation]) {
         let index = try LibraryStore(createIfMissing: false).read()
         var candidates = index.installations.map { item in
-            Installation(id: item.id, model: item.modelID, name: item.name, path: item.path, configured: false)
+            Installation(id: item.id, model: item.modelID, name: item.name, path: item.path,
+                         configured: false, downloaded: item.repository != nil)
         }
         var configured = studio.draft.modelPaths
         for variant in UpscaleVariant.allCases {
@@ -194,16 +204,32 @@ import UniformTypeIdentifiers
                 ?? (studio.draft.upscaleVariant == variant ? studio.draft.upscaleModelPath : "")
         }
         for (model, path) in configured.sorted(by: { $0.key < $1.key }) where !path.isEmpty {
-            if let position = candidates.firstIndex(where: { $0.model == model && $0.path == path }) {
+            let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            if let position = candidates.firstIndex(where: { $0.model == model && $0.path == canonical }) {
                 let item = candidates.remove(at: position)
-                candidates.insert(.init(id: item.id, model: model, name: item.name, path: path, configured: true), at: 0)
+                candidates.insert(.init(id: item.id, model: model, name: item.name, path: item.path,
+                                        configured: true, downloaded: item.downloaded), at: 0)
             } else {
                 let id = "configured-" + SHA256.hash(data: Data((model + "\n" + path).utf8)).description
                 let name = URL(fileURLWithPath: path).lastPathComponent
-                candidates.insert(.init(id: id, model: model, name: name, path: path, configured: true), at: 0)
+                candidates.insert(.init(id: id, model: model, name: name, path: path,
+                                        configured: true, downloaded: false), at: 0)
             }
         }
         return (index, candidates.filter { FileManager.default.isReadableFile(atPath: $0.path) })
+    }
+
+    private func ready(_ item: Installation) async -> Bool {
+        await library.canUseForCreation(modelID: item.model, path: item.path, downloaded: item.downloaded)
+    }
+
+    func setupModel(_ id: String) async throws -> (title: String, installed: Bool)? {
+        guard let model = studio.models.first(where: { $0.id == id && $0.executor }),
+              LibraryRecipe.all.first(where: { $0.modelID == id })?.downloadVariants.contains(where: \.runnable) == true else { return nil }
+        for item in try installIndex().1 where item.model == id {
+            if await ready(item) { return (model.displayName, true) }
+        }
+        return (model.displayName, false)
     }
 
     private func modelDraft(_ model: StudioModel, installation: Installation) -> StudioDraft {
@@ -221,8 +247,14 @@ import UniformTypeIdentifiers
         return draft
     }
 
-    private func catalog(managing: Bool) throws -> [String: Any] {
-        let (index, installations) = try installIndex()
+    private func catalog(canManage: () throws -> Bool) async throws -> [String: Any] {
+        let (index, candidates) = try installIndex()
+        let modelIDs = Set(studio.models.filter(\.executor).map(\.id) + UpscaleVariant.allCases.map(\.modelID))
+        var installations: [Installation] = []
+        for item in candidates where modelIDs.contains(item.model) {
+            if await ready(item) { installations.append(item) }
+        }
+        let managing = try canManage()
         var models: [[String: Any]] = studio.models.filter(\.executor).map { model in
             let installRows: [[String: Any]] = installations.filter { $0.model == model.id }.map { item in
                 let draft = modelDraft(model, installation: item)
@@ -313,13 +345,79 @@ import UniformTypeIdentifiers
     }
 
     private func save(_ asset: StudioAsset, device: UUID) throws {
-        let folder = workspace(device)
         var updated = try records(device)
         guard updated.count < 2_000 else { throw failure(429, "素材库已达上限。") }
         updated.append(asset)
+        try writeRecords(updated, device: device)
+    }
+
+    private func writeRecords(_ assets: [StudioAsset], device: UUID) throws {
+        let folder = workspace(device)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(updated).write(to: folder.appendingPathComponent("assets.json"), options: .atomic)
+        try JSONEncoder().encode(assets).write(to: folder.appendingPathComponent("assets.json"), options: .atomic)
+    }
+
+    private func assetFiles(_ asset: StudioAsset) -> [URL] {
+        [asset.path, asset.originalImage.path].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL }
+    }
+
+    private func pinAssetFiles(_ assets: [StudioAsset]) -> Set<URL> {
+        let paths = Set(assets.flatMap(assetFiles))
+        for path in paths { pinnedAssetFiles[path, default: 0] += 1 }
+        return paths
+    }
+
+    private func unpinAssetFiles(_ paths: Set<URL>) {
+        for path in paths {
+            let count = (pinnedAssetFiles[path] ?? 1) - 1
+            pinnedAssetFiles[path] = count > 0 ? count : nil
+        }
+    }
+
+    private func removeUpload(_ id: UUID, device: LANWebServer.Device) throws {
+        var remaining = try records(device.id)
+        guard let position = remaining.firstIndex(where: { $0.id == id }) else { throw failure(404, "找不到此工作区的上传素材。") }
+        let removed = remaining.remove(at: position)
+        let jobs = store.jobs + store.libraryResults
+        let referenced = jobs.contains { job in
+            guard let origin = job.webOrigin, origin.deviceID == device.id else { return false }
+            if origin.mediaIDs.contains(id) { return true }
+            guard let raw = origin.recipe, let settings = try? JSONDecoder().decode(Request.self, from: raw) else { return false }
+            return settings.roles?.values.contains(id) == true
+        }
+        let candidates = Set(assetFiles(removed))
+        guard !referenced, candidates.isDisjoint(with: pinnedAssetFiles.keys) else {
+            throw failure(409, "这份素材仍被任务使用或正在处理。")
+        }
+        var kept = Set(remaining.flatMap(assetFiles))
+        for job in jobs {
+            kept.formUnion((job.inputAssets ?? []).flatMap(assetFiles))
+            kept.formUnion((job.request.inputs ?? []).map { URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().standardizedFileURL })
+        }
+        let ownFolder = store.directory.resolvingSymlinksInPath()
+            .appendingPathComponent("lan-web/workspaces/\(device.id.uuidString)/assets").standardizedFileURL
+        let disposable = candidates.subtracting(kept).filter { file in
+            file.deletingLastPathComponent() == ownFolder &&
+                (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+        var moved: [(original: URL, trash: URL)] = []
+        do {
+            for file in disposable {
+                var trash: NSURL?
+                try FileManager.default.trashItem(at: file, resultingItemURL: &trash)
+                if let trash { moved.append((file, trash as URL)) }
+            }
+            try writeRecords(remaining, device: device.id)
+        } catch {
+            var unrestored = false
+            for file in moved.reversed() {
+                do { try FileManager.default.moveItem(at: file.trash, to: file.original) }
+                catch { unrestored = true }
+            }
+            if unrestored { throw failure(409, "移除未完成。请在 Mac 废纸篓找回素材。") }
+            throw error
+        }
     }
 
     private func importer(_ id: UUID) -> StudioAssetImporter {
@@ -360,6 +458,8 @@ import UniformTypeIdentifiers
     private func prepare(_ request: PreparationRequest, device: LANWebServer.Device) async throws -> [String: Any] {
         var original = try asset(request.id, device: device)
         guard original.mediaKind == "image" else { throw failure(400, "只有图片可以预处理。") }
+        let pins = pinAssetFiles([original])
+        defer { unpinAssetFiles(pins) }
         original.id = UUID()
         let reader = importer(device.id)
         let prepared = try await reader.prepare(asset: original, preset: request.preset)
@@ -384,12 +484,63 @@ import UniformTypeIdentifiers
         store.jobs.filter { host ? isHost($0) : owns($0, device: device.id) }
     }
 
-    private func jobs(device: LANWebServer.Device, host: Bool) -> [String: Any] {
+    private func libraryPage(_ requestPath: String, device: LANWebServer.Device) throws -> [String: Any] {
+        let query = URLComponents(string: requestPath)?.queryItems ?? []
+        let host = query.contains { $0.name == "scope" && $0.value == "host" } && device.canManage == true
+        let anchors = query.first { $0.name == "cursor" }?.value?.split(separator: ".", omittingEmptySubsequences: false)
+        guard (anchors?.count ?? 2) == 2 else { throw failure(400, "素材分页参数无效。") }
+        let limit = 120
+        func page<Item: Identifiable>(_ source: [Item], after anchor: Substring?) throws -> (ArraySlice<Item>, UUID?) where Item.ID == UUID {
+            if anchor == "-" { return ([], nil) }
+            let start: Int
+            if let anchor {
+                guard let id = UUID(uuidString: String(anchor)) else { throw failure(400, "素材分页参数无效。") }
+                guard let index = source.firstIndex(where: { $0.id == id }) else {
+                    throw failure(409, "素材库已变化，请重新加载。")
+                }
+                start = index + 1
+            } else { start = 0 }
+            let items = source.dropFirst(start).prefix(limit)
+            return (items, source.count - start > limit ? items.last?.id : nil)
+        }
+        let results = store.libraryResults.filter { host ? isHost($0) : owns($0, device: device.id) }
+        let uploads = host ? [] : Array(try records(device.id).reversed())
+        let (outputPage, nextOutput) = try page(results, after: anchors?[0])
+        let (uploadPage, nextUpload) = try page(uploads, after: anchors?[1])
+        let next: Any = nextOutput != nil || nextUpload != nil
+            ? [nextOutput, nextUpload].map { $0?.uuidString ?? "-" }.joined(separator: ".")
+            : NSNull()
+        return ["outputs": outputPage.map(jobInfo), "uploads": uploadPage.map(media), "nextCursor": next]
+    }
+
+    private func queueStatus() -> [String: Any] {
+        ["queued": store.jobs.lazy.filter { $0.state == "queued" }.count, "busy": store.busy]
+    }
+
+    private func jobs(device: LANWebServer.Device, host: Bool, submission: UUID?) -> [String: Any] {
         let visible = visibleJobs(device: device, host: host)
         let active = visible.filter { !$0.isTerminal }
         let recent = visible.lazy.filter(\.isTerminal).prefix(120)
-        return ["items": (active + Array(recent)).map(jobInfo), "queued": store.jobs.lazy.filter { $0.state == "queued" }.count,
-                "busy": store.busy]
+        let deletable = store.deletableJobIDs
+        let required = store.requiredJobIDs
+        var status = queueStatus()
+        status["items"] = (active + Array(recent)).map { job in
+            var row = jobInfo(job)
+            row["canDelete"] = deletable.contains(job.id)
+            if job.isTerminal && !deletable.contains(job.id) {
+                row["deleteBlockedReason"] = required.contains(job.id) ? "后续任务依赖此记录" : "任务尚未完成收尾"
+            }
+            return row
+        }
+        if let submission, !host {
+            func matches(_ job: NativeJob) -> Bool {
+                guard let origin = job.webOrigin else { return false }
+                return origin.deviceID == device.id && origin.requestID == submission && origin.afterJob == nil
+            }
+            let job = visible.first(where: matches) ?? store.libraryResults.first(where: matches)
+            status["submission"] = job.map(jobInfo) as Any? ?? NSNull()
+        }
+        return status
     }
 
     private func media(_ asset: StudioAsset) -> [String: Any] {
@@ -413,6 +564,7 @@ import UniformTypeIdentifiers
             "steps": request.steps, "source": job.automationRequestJSON != nil ? "API" : job.miniAppOrigin != nil ? "应用" : job.webOrigin != nil ? "网页" : "Mac"
         ]
         result["fps"] = request.fps
+        result["template"] = job.webOrigin?.template
         result["route"] = job.routeSummary
         result["error"] = job.error.map(MiniAppRuntime.redact)
         if job.state == "queued" {
@@ -456,14 +608,19 @@ import UniformTypeIdentifiers
     }
 
     private func asset(_ id: UUID, device: LANWebServer.Device) throws -> StudioAsset {
-        if let asset = try records(device.id).first(where: { $0.id == id }), ownedFile(asset.path) != nil { return asset }
-        if let job = store.jobs.first(where: { $0.id == id && canRead($0, device: device) }), let asset = outputAsset(job) { return asset }
+        if let asset = resolvedAsset(id, device: device, uploaded: try records(device.id).first { $0.id == id }) { return asset }
         throw failure(404, "找不到这个工作区的素材。")
+    }
+
+    private func resolvedAsset(_ id: UUID, device: LANWebServer.Device, uploaded: StudioAsset?) -> StudioAsset? {
+        if let uploaded, ownedFile(uploaded.path) != nil { return uploaded }
+        if let job = store.libraryResult(id), canRead(job, device: device), let asset = outputAsset(job) { return asset }
+        return nil
     }
 
     private func mediaResponse(id: UUID, kind: String, device: LANWebServer.Device, download: Bool,
                                thumbnail: Bool) async throws -> LocalHTTPGateway.Response {
-        let job = store.jobs.first { $0.id == id && canRead($0, device: device) }
+        let job = (store.jobs.first { $0.id == id } ?? store.libraryResult(id)).flatMap { canRead($0, device: device) ? $0 : nil }
         if kind == "preview", let job, store.activeJob?.id == job.id, let current = store.livePreview {
             return .init(status: 200, data: current, mime: "image/png")
         }
@@ -516,44 +673,89 @@ import UniformTypeIdentifiers
             var replay = value
             replay.removeValue(forKey: "requestID")
             replay["seed"] = job.request.seed
-            return replay
+            return try reuseReferences(replay, device: device)
         }
         let request = job.request
         var result: [String: Any] = ["prompt": request.prompt, "operation": request.operation ?? "image.generate", "width": request.width,
             "height": request.height, "steps": request.steps, "seed": request.seed, "frames": request.frames]
         result["fps"] = request.fps
         result["audio"] = request.audio
-        result["installation"] = try installIndex().1.first { $0.path == job.modelPath && $0.model == request.model }?.id
+        if let path = job.modelPath {
+            let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            result["installation"] = try installIndex().1.first {
+                $0.model == request.model && URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == canonical
+            }?.id
+        }
         // Import trusted App input copies into this workspace before recreating bindings.
+        let inputs = (request.inputs ?? []).filter { $0.kind == "image" || $0.kind == "video" }
+        let frameRoles = ["first_frame", "last_frame"]
+        let hasFrameRoles = request.operation == "video.keyframes" && inputs.contains { frameRoles.contains($0.role) }
         var ids: [String] = []
-        for input in request.inputs ?? [] {
-            guard input.kind == "image" || input.kind == "video", let file = ownedFile(input.path) else { continue }
+        var missing: [String] = []
+        var referenceOrder: [String?] = []
+        var framesByRole: [String: String] = [:]
+        for input in inputs {
+            let original = job.inputAssets?.first { $0.path == input.path }
+            guard let file = ownedFile(input.path) else {
+                missing.append(original?.name ?? URL(fileURLWithPath: input.path).lastPathComponent)
+                referenceOrder.append(nil)
+                continue
+            }
             let existing = try records(device.id).first { $0.path == file.path }
-            var source = job.inputAssets?.first { $0.path == input.path }
-                ?? StudioAsset(path: file.path, name: file.lastPathComponent, width: 0, height: 0, kind: input.kind)
+            var source = original ?? StudioAsset(path: file.path, name: file.lastPathComponent, width: 0, height: 0, kind: input.kind)
             if source.width <= 0 && input.kind == "image",
                let reader = CGImageSourceCreateWithURL(file as CFURL, nil),
                let props = CGImageSourceCopyPropertiesAtIndex(reader, 0, nil) as? [CFString: Any] {
                 source.width = props[kCGImagePropertyPixelWidth] as? Int ?? 0
                 source.height = props[kCGImagePropertyPixelHeight] as? Int ?? 0
             }
-            if let existing { ids.append(existing.id.uuidString) }
-            else { source.id = UUID(); try save(source, device: device.id); ids.append(source.id.uuidString) }
+            if let existing { source.id = existing.id }
+            else { source.id = UUID(); try save(source, device: device.id) }
+            let id = source.id.uuidString
+            ids.append(id)
+            referenceOrder.append(id)
+            if hasFrameRoles { framesByRole[input.role] = id }
         }
         result["media"] = ids
+        if request.operation == "image.edit" || request.operation == "video.keyframes" {
+            let order = hasFrameRoles ? frameRoles.map { framesByRole[$0] } : referenceOrder
+            result["referenceOrder"] = order.map { $0 as Any? ?? NSNull() }
+        }
+        return try reuseReferences(result, device: device, missing: missing)
+    }
+
+    private func reuseReferences(_ recipe: [String: Any], device: LANWebServer.Device,
+                                 missing: [String] = []) throws -> [String: Any] {
+        let roles = (recipe["roles"] as? [String: String]) ?? [:]
+        let ids = ((recipe["media"] as? [String]) ?? []) + roles.sorted(by: { $0.key < $1.key }).map(\.value)
+        let uploads = ids.isEmpty ? [] : try records(device.id)
+        var visited = Set<UUID>()
+        var found: [[String: Any]] = []
+        var unavailable = missing
+        for raw in ids {
+            guard let id = UUID(uuidString: raw), visited.insert(id).inserted else { continue }
+            let uploaded = uploads.first { $0.id == id }
+            if let asset = resolvedAsset(id, device: device, uploaded: uploaded) { found.append(media(asset)) }
+            else { unavailable.append(uploaded?.name ?? id.uuidString) }
+        }
+        var result = recipe
+        result["referenceAssets"] = found
+        result["missingReferences"] = unavailable
         return result
     }
 
-    private func submit(_ input: Request, device: LANWebServer.Device) async throws -> [[String: Any]] {
+    private func submit(_ input: Request, device requestDevice: LANWebServer.Device,
+                        authorize: () throws -> LANWebServer.Device) async throws -> [[String: Any]] {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let recipe = try encoder.encode(input)
         let digest = SHA256.hash(data: recipe).description
-        if let existing = try priorSubmission(input.requestID, device: device.id, digest: digest) { return existing }
+        if let existing = try priorSubmission(input.requestID, device: requestDevice.id, digest: digest) { return existing }
         let (index, installations) = try installIndex()
-        guard let installation = installations.first(where: { $0.id == input.installation }) else {
+        guard let installation = installations.first(where: { $0.id == input.installation }), await ready(installation) else {
             throw failure(404, "所选模型安装不可用，请在模型中心选择或下载模型。")
         }
+        let device = try authorize()
         let mediaIDs = input.media ?? []
         guard mediaIDs.count <= 10, Set(mediaIDs).count == mediaIDs.count,
               (input.prompt?.utf8.count ?? 0) <= 12_000, input.prompt?.contains("\0") != true else {
@@ -575,6 +777,8 @@ import UniformTypeIdentifiers
                 throw failure(400, "当前模型不支持此创作方式。")
             }
             var draft = try configure(input, model: model, installation: installation, index: index, assets: assets, device: device)
+            let pins = pinAssetFiles(draft.assets)
+            defer { unpinAssetFiles(pins) }
             let id = UUID()
             let output = outputURL(id, kind: draft.operation.hasPrefix("video.") ? "mp4" : "png")
             let referenceMode = input.qwenReference ?? (draft.hasQwen21TurboCheckpoint ? "budget" : "standard")
@@ -625,6 +829,12 @@ import UniformTypeIdentifiers
         }
 
         try Task.checkCancellation()
+        let current = try authorize()
+        if device.canManage == true, current.canManage != true {
+            var references = mediaIDs
+            if input.template != nil, let roles = input.roles { references.append(contentsOf: roles.values) }
+            for id in Set(references) { _ = try asset(id, device: current) }
+        }
         if let existing = try priorSubmission(input.requestID, device: device.id, digest: digest) { return existing }
         try store.enqueueGenerationJobs(batch)
         return batch.map(jobInfo)
@@ -836,7 +1046,7 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func host(_ request: HostRequest) async throws -> Any {
+    private func host(_ request: HostRequest, authorize: () throws -> Void) async throws -> Any {
         switch request.action {
         case "download", "planDownload":
             guard !library.busy, let model = request.model, let variant = request.variant,
@@ -862,7 +1072,12 @@ import UniformTypeIdentifiers
             guard !library.busy, let item else { throw failure(404, "找不到 LoRA 登记。") }
             library.removeLoRA(item)
         case "selectModel":
-            guard let selected = try installIndex().1.first(where: { $0.id == request.id }) else { throw failure(404, "找不到模型安装。") }
+            guard let selected = try installIndex().1.first(where: { $0.id == request.id }) else {
+                throw failure(404, "找不到可用的模型安装。")
+            }
+            let available = await ready(selected)
+            try authorize()
+            guard available else { throw failure(404, "找不到可用的模型安装。") }
             if let variant = UpscaleVariant.from(modelID: selected.model) {
                 studio.draft.upscaleModelPaths[variant.rawValue] = selected.path
                 studio.selectUpscaleVariant(variant)
@@ -890,8 +1105,12 @@ import UniformTypeIdentifiers
             try await pickHostFile(request)
         case "unload": try await store.unload()
         case "preload":
-            guard !store.busy, !store.hasQueuedGeneration,
-                  let selected = try installIndex().1.first(where: { $0.id == request.id }) else {
+            guard let selected = try installIndex().1.first(where: { $0.id == request.id }) else {
+                throw failure(409, "请选取可用安装并等待任务结束。")
+            }
+            let available = await ready(selected)
+            try authorize()
+            guard available, !store.busy, !store.hasQueuedGeneration else {
                 throw failure(409, "请选取可用安装并等待任务结束。")
             }
             let url = URL(fileURLWithPath: selected.path)
@@ -901,6 +1120,7 @@ import UniformTypeIdentifiers
                 let draft = modelDraft(model, installation: selected)
                 let output = outputURL(UUID(), kind: model.isVideo ? "mp4" : "png")
                 let native = try await Task.detached { try draft.request(output: output) }.value
+                try authorize()
                 try await store.prepare(modelURL: url, request: native, warmup: false)
             }
         case "releaseUpscaler": await store.releaseUpscaler()

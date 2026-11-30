@@ -34,6 +34,58 @@ class RuntimeAneIntegrationTests(unittest.TestCase):
                 source = (ROOT / "tools/native" / f"build_qwen21_{name}_probe.sh").read_text()
                 self.assertIn('LIB="${TURBOCIDER_NATIVE_LIBRARY_DIR:-$PWD/build/native}"', source)
 
+    def test_creation_acceleration_button_opens_the_current_model_settings(self):
+        app = (ROOT / "apps/macos/App.swift").read_text()
+        self.assertRegex(app, r'Button\("高级加速与缓存配置"\)\s*\{ showingModelAcceleration = true \}')
+        self.assertRegex(app, r'\.sheet\(isPresented: \$showingModelAcceleration\)\s*\{\s*ModelAccelerationSheet\(')
+
+    def test_image_generation_and_editing_share_one_acceleration_entry(self):
+        app = (ROOT / "apps/macos/App.swift").read_text()
+        panel = (ROOT / "apps/macos/AccelerationView.swift").read_text()
+        draft = (ROOT / "apps/macos/StudioState.swift").read_text()
+        self.assertNotIn("Qwen21DiTCacheView(", app)
+        self.assertIn("Qwen21DiTCacheView(", panel)
+        self.assertRegex(draft, r'var usesImageAccelerationSettings: Bool\s*\{\s*'
+                              r'\["image.generate", "image.edit", "image.transform"\]\.contains\(operation\)')
+        self.assertRegex(app, r'if studio\.draft\.usesImageAccelerationSettings\s*\{\s*'
+                            r'Button\("高级加速与缓存配置"\)')
+
+    def test_image_acceleration_panel_has_specific_text_and_loading_groups(self):
+        panel = (ROOT / "apps/macos/AccelerationView.swift").read_text()
+        self.assertIn('DisclosureGroup("提示词处理")', panel)
+        self.assertIn('DisclosureGroup("模型加载与内存")', panel)
+        self.assertIn('accessibilityIdentifier("dynamicTextLength")', panel)
+
+    def test_image_draft_settings_are_editable_with_an_idle_local_api(self):
+        panel = (ROOT / "apps/macos/AccelerationView.swift").read_text()
+        self.assertRegex(panel, r'var draftControlsLocked: Bool\s*\{\s*'
+                                r'store\.busy \|\| submitting \|\| studio\.imageInputsBusy\s*\}')
+        self.assertIn("Qwen21DiTCacheView(studio: studio, locked: draftControlsLocked)", panel)
+        self.assertIn("ModelLoadingSettings(studio: studio, locked: draftControlsLocked)", panel)
+
+    def test_image_acceleration_offers_an_original_gpu_reset(self):
+        panel = (ROOT / "apps/macos/AccelerationView.swift").read_text()
+        self.assertRegex(panel, r'Button\("还原所有优化"\)\s*\{\s*'
+                                r'studio\.restoreOriginalGPU\(installations: library\.installations\)')
+
+    def test_tiny_vae_controls_are_on_the_creation_inspector(self):
+        app = (ROOT / "apps/macos/App.swift").read_text()
+        panel = (ROOT / "apps/macos/AccelerationView.swift").read_text()
+        self.assertNotIn("TinyVAEControls(", panel)
+        self.assertRegex(app, r'TinyVAEControls\(\s*draft: \$studio\.draft,[^)]*\)\s*'
+                              r'if studio\.draft\.blocksOrdinaryQwenLoRA')
+
+    def test_tiny_vae_home_explains_incompatible_image_models(self):
+        app = (ROOT / "apps/macos/App.swift").read_text()
+        tiny_vae = (ROOT / "apps/macos/TinyVAEViews.swift").read_text()
+        self.assertIn("showsUnavailable: studio.draft.usesImageAccelerationSettings", app)
+        self.assertRegex(tiny_vae, r'else if showsUnavailable\s*\{\s*'
+                                  r'LabeledContent\("Tiny VAE 与实时预览", value: "当前模型暂不支持"\)')
+
+    def test_macos_build_includes_the_hardware_scoped_manifest_presets(self):
+        self.assertTrue((ROOT / "apps/macos/AccelerationPresets.swift").is_file())
+        self.assertIn("apps/macos/AccelerationPresets.swift", (ROOT / "tools/native/build_app.sh").read_text())
+
     def test_default_host_suite_excludes_live_native_and_checkpoint_tests(self):
         filename = ROOT / "tests/native/runtime_ane_integration_suite.py"
         spec = importlib.util.spec_from_file_location("runtime_ane_host_suite", filename)

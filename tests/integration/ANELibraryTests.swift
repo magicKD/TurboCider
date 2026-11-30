@@ -86,6 +86,120 @@ import Foundation
         raw["export_identity"] = ["owner":"turbocider.qwen21.dit.coreml.v1","tensor_layout":"qwen21"]
         raw["source"] = ["checkpoint":checkpoint.path,"checkpoint_bytes":16,"blocks":Array(0..<31)]
         try write(); try rejects { _ = try store.registerANE(modelID: "qwen-image-2.1", manifest: manifest) }
+        try testManifestPresets(root: root, model: model, checkpoint: checkpoint, store: store)
         print("PASS: ANE registration, alias deduplication, model/LoRA/capacity matching, dynamic source discovery, refresh, import, stale-artifact checks and non-destructive removal")
+    }
+
+    private static func testManifestPresets(root: URL, model: URL, checkpoint: URL, store: LibraryStore) throws {
+        func check(_ valid: Bool, _ message: String) throws { if !valid { throw NativeFailure(message: message) } }
+        let hardware = AccelerationHardware(systemJSON: #"{"gpu":"Apple M5 Pro","physical_memory_bytes":25769803776}"#)
+        let noMetal = AccelerationHardware(systemJSON: #"{"gpu":"unavailable","physical_memory_bytes":25769803776}"#,
+                                           cpuFallback: "Apple M5 Pro")
+        try check(hardware != nil && noMetal == hardware, "A missing Metal device name broke Apple chip detection")
+        guard let preset = ANEManifestPreset.available(for: hardware, modelID: "z-image-turbo").first else {
+            throw NativeFailure(message: "Missing M5 Pro 24 GiB Z-Image manifest preset")
+        }
+        try check(ANEManifestPreset.available(for: hardware, modelID: "qwen-image-2.1").map(\.rows) == [1024],
+                  "The detected device did not offer the Qwen W8A8 preset")
+        for other in [nil, AccelerationHardware(chip: "Apple M5", memoryGiB: 24),
+                      AccelerationHardware(chip: "Apple M5 Pro", memoryGiB: 48)] {
+            try check(ANEManifestPreset.available(for: other, modelID: "z-image-turbo").isEmpty,
+                      "A different chip, memory amount, or undetected device inherited M5 Pro 24 GiB presets")
+        }
+        var draft = StudioDraft()
+        draft.modelID = "z-image-turbo"; draft.operation = "image.generate"
+        draft.modelPaths[draft.modelID] = model.path
+        draft.width = 512; draft.height = 512; draft.steps = 8; draft.residency = "streamed"
+        try check(preset.configurationIssue(draft) == nil, "The measured draft could not use its preset")
+        draft.width = 768
+        try check(preset.configurationIssue(draft) != nil, "A different canvas was treated as the measured workload")
+        draft.width = 512
+        draft.loras = [StudioLoRA(path: "/fixture/adapter.safetensors")]
+        try check(preset.configurationIssue(draft) != nil, "A base partition accepted an active adapter")
+        if let flux = ANEManifestPreset.available(for: hardware, modelID: "flux2-klein-4b").first {
+            draft.modelID = flux.modelID; draft.steps = 4; draft.residency = "resident"; draft.loras = []
+            draft.modelPaths[flux.modelID] = model.path
+            draft.dynamicText = true
+            try check(flux.configurationIssue(draft) == nil, "FLUX preset rejected dynamic text")
+            draft.dynamicText = false
+            try check(flux.configurationIssue(draft) != nil, "1088-row FLUX preset accepted a padded 1536-row request")
+        } else {
+            throw NativeFailure(message: "Missing FLUX M5 Pro 24 GiB preset")
+        }
+
+        let fm = FileManager.default
+        let cache = root.appendingPathComponent("preset-cache")
+        let alternate = root.appendingPathComponent("another-model")
+        let alternateCheckpoint = alternate.appendingPathComponent("z_image_turbo_bf16.safetensors")
+        try fm.createDirectory(at: alternate, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 16).write(to: alternateCheckpoint)
+        func fixture(_ folder: String, precision: String, weights: URL,
+                     specialized: Bool = false, foreignGPU: Bool = false, enumerated: Bool = false) throws -> URL {
+            let directory = root.appendingPathComponent(folder)
+            var artifacts: [String: [String: String]] = [:]
+            for index in 0..<32 {
+                let name = "block\(index)/model.mlmodelc"
+                try fm.createDirectory(at: directory.appendingPathComponent(name), withIntermediateDirectories: true)
+                artifacts[String(index)] = ["int8_pc": name]
+            }
+            if foreignGPU {
+                try JSONEncoder().encode(["gpu":"Apple M4 Max", "os_build":"fixture", "architecture":"arm64"])
+                    .write(to: directory.appendingPathComponent("block0/identity.json"))
+            }
+            var identity: [String: Any] = ["variant": "int8_pc", "activation_precision": precision]
+            if specialized { identity["image_only_token_rows"] = 1024 }
+            let testedBuckets = Array(stride(from: 1056, through: 1536, by: 32))
+            let raw: [String: Any] = [
+                "schema_version": 2,
+                "shape": ["K": 3840, "N": 3840, "mlp_width": 10240, "ane_mlp_start": 0, "ane_mlp_end": 4096,
+                          "buckets": enumerated ? testedBuckets : [1120], "input_mode": enumerated ? "enumerated" : "fixed"],
+                "source": ["checkpoint": weights.path, "checkpoint_bytes": 16],
+                "export_identity": identity, "artifacts": artifacts
+            ]
+            let file = directory.appendingPathComponent("manifest.json")
+            try JSONSerialization.data(withJSONObject: raw).write(to: file)
+            return file
+        }
+        let wrongPrecision = try fixture("a-w8a8", precision: "int8", weights: checkpoint)
+        let wrongWeights = try fixture("b-other-weights", precision: "fp16", weights: alternateCheckpoint)
+        let specialized = try fixture("c-specialized", precision: "fp16", weights: checkpoint, specialized: true)
+        let oldDevice = try fixture("d-foreign-device", precision: "fp16", weights: checkpoint, foreignGPU: true)
+        let correct = try fixture("z-compatible", precision: "fp16", weights: checkpoint, enumerated: true)
+        let rows = try [wrongPrecision, wrongWeights, specialized, oldDevice, correct].map {
+            try store.registerANE(modelID: preset.modelID, manifest: $0)
+        }
+        var legacyRows = rows
+        legacyRows[4].geometry = nil
+        let chosen = try preset.resolve(modelPath: model.path, preferred: wrongPrecision.path, partitions: legacyRows, cache: cache)
+        try check(chosen == correct, "A preferred mismatch or legacy inventory overrode the compatible compiled preset")
+        try fm.removeItem(at: correct.deletingLastPathComponent().appendingPathComponent("block0/model.mlmodelc"))
+        let stale = try? preset.resolve(modelPath: model.path, preferred: "", partitions: rows, cache: cache)
+        try check(stale == nil, "A stale artifact or wrong precision survived preset resolution")
+
+        guard let qwen = ANEManifestPreset.available(for: hardware, modelID: "qwen-image-2.1").first else {
+            throw NativeFailure(message: "Missing M5 Pro Qwen manifest preset")
+        }
+        let qwenCheckpoint = root.appendingPathComponent("qwen_image_2.1_bf16.safetensors")
+        try Data(repeating: 0, count: 16).write(to: qwenCheckpoint)
+        let qwenFile = try fixture("qwen-preset", precision: "int8", weights: qwenCheckpoint)
+        guard var qwenRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: qwenFile)) as? [String: Any] else {
+            throw NativeFailure(message: "Invalid Qwen fixture")
+        }
+        func qwenGraph(boundary: String = "sq_v1_both", granularity: String = "per_tensor",
+                       scale: Double = 1, hash: String = String(repeating: "a", count: 64)) throws -> Bool {
+            qwenRaw["shape"] = ["K": 4096, "N": 4096, "mlp_width": 12288,
+                                "ane_mlp_start": 0, "ane_mlp_end": 6144, "buckets": [1024], "output_scale": scale]
+            qwenRaw["source"] = ["checkpoint": qwenCheckpoint.path, "checkpoint_bytes": 16,
+                                 "checkpoint_sha256": hash, "blocks": Array(0..<32)]
+            qwenRaw["export_identity"] = ["owner": "turbocider.qwen21.dit.coreml.v1", "tensor_layout": "qwen21",
+                "variant": "int8_pc", "activation_precision": "int8", "a8_graph": boundary,
+                "projected_weight_granularity": granularity]
+            try JSONSerialization.data(withJSONObject: qwenRaw).write(to: qwenFile)
+            return try qwen.matches(LibraryANEPartition.inspect(modelID: qwen.modelID, manifest: qwenFile))
+        }
+        try check(try qwenGraph(), "The Qwen preset rejected its tested W8A8 graph")
+        try check(try !qwenGraph(boundary: "sq_v1_input") && !qwenGraph(granularity: "per_channel") &&
+                  !qwenGraph(scale: 2) && !qwenGraph(hash: ""), "Qwen preset accepted a graph that cannot run verified quantization")
+        print("PASS: ANE presets match exact chip and memory, workload and live compiled partition identity")
     }
 }

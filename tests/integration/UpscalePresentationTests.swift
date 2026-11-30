@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Render only our own views; this is not OS screen capture or GUI-click QA.
 @main struct UpscalePresentationTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         guard CommandLine.arguments.count == 2 else { throw NativeFailure(message: "OUTPUT_DIRECTORY required") }
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         guard !FileManager.default.fileExists(atPath: root.path) else { throw NativeFailure(message: "fresh output required") }
@@ -73,6 +73,21 @@ import SwiftUI
                                 completed: completed,total: total,elapsed: 160,phaseStartedElapsed: 100)
             try render(phase,width: 480,height: 170,SeedVR2RunProgressView(job: job,cancel: {}))
         }
-        print("PASS own-view offscreen render: model headers, compact settings, comparison clipping and 97-frame stage progress; no GUI clicks")
+        let cache = ImageThumbnailCache()
+        let thumbnailSource = root.appendingPathComponent("thumbnail-input.png")
+        try FileManager.default.copyItem(at: root.appendingPathComponent("comparison-0.5.png"), to: thumbnailSource)
+        guard let first = await cache.thumbnail(path: thumbnailSource.path, maxPixel: 160),
+              let repeated = await cache.thumbnail(path: thumbnailSource.path, maxPixel: 160),
+              let smaller = await cache.thumbnail(path: thumbnailSource.path, maxPixel: 96),
+              first === repeated, first.width == 160, smaller.width == 96 else {
+            throw NativeFailure(message: "History image thumbnails did not reuse decoded sizes independently")
+        }
+        let changed = try Data(contentsOf: root.appendingPathComponent("video-header.png"))
+        try changed.write(to: thumbnailSource, options: .atomic)
+        guard let updated = await cache.thumbnail(path: thumbnailSource.path, maxPixel: 160),
+              updated !== first, updated.height < first.height else {
+            throw NativeFailure(message: "History thumbnails retained a replaced file")
+        }
+        print("PASS offscreen render: model headers, comparison, stage progress and image thumbnail cache reuse and invalidation")
     }
 }

@@ -40,8 +40,22 @@ struct Qwen21Installation {
         return ["qwen_image_2.1_bf16.safetensors", "qwen_image_2.1_int8_convrot.safetensors",
                 "qwen_image_2.1_turbo_bf16.safetensors", "qwen_image_2.1_turbo_int8_convrot.safetensors",
                 "qwen-image-2.1-Q4_K_M.gguf"].first {
-            FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
+            isRegularFile(root.appendingPathComponent($0))
         }
+    }
+
+    static func isRegularFile(_ url: URL) -> Bool {
+        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+
+    static func editOptimizationKey(at path: String) -> String? {
+        guard !path.isEmpty else { return nil }
+        let root = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let checkpoint = checkpointName(at: root.path),
+              let encoder = LibraryComponents.qwen["encoder"]?.first(where: {
+                  isRegularFile(root.appendingPathComponent($0))
+              }) else { return nil }
+        return [root.path, checkpoint, encoder].joined(separator: "\0")
     }
 
     static func isTurbo(at path: String) -> Bool {
@@ -61,10 +75,14 @@ struct Qwen21Installation {
 
     static func choices(_ installations: [LibraryInstallation], currentPath: String) -> [Choice] {
         let entries = installations.filter { $0.modelID == modelID }.map(\.path) + (currentPath.isEmpty ? [] : [currentPath])
+        return choices(paths: entries, currentPath: currentPath)
+    }
+
+    static func choices(paths: [String], currentPath: String = "") -> [Choice] {
         let current = currentPath.isEmpty ? "" : URL(fileURLWithPath: currentPath).resolvingSymlinksInPath().path
         var seen = Set<String>()
         var result: [Choice] = []
-        for path in entries {
+        for path in paths {
             let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
             guard seen.insert(canonical).inserted else { continue }
             result.append(Choice(path: canonical == current ? currentPath : path, title: title(at: path)))

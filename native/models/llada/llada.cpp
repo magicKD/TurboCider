@@ -177,7 +177,8 @@ class LLaDAImageNative final : public ModelSession {
                 "LLaDA dimensions must be multiples of 16");
         require(request.steps == 4, "LLaDA-Image-Turbo requires 4 steps");
         require(request.loras.empty(), "native LLaDA LoRA is not implemented yet");
-        request.compile_gpu = request.execution == "gpu";
+        request.compile_gpu = request.execution == "gpu" &&
+            (!request.compile_gpu_explicit || request.compile_gpu);
 
         auto begin = Clock::now();
         auto plan = make_plan(request);

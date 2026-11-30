@@ -51,6 +51,19 @@ import Foundation
         let reopenedHistory = NativeJobStore(directory: historyRoot)
         try check(reopenedHistory.jobs.filter { $0.hasOutput && $0.outputMediaKind == .video }.map(\.id) == [video.id],
                   "Video history did not survive reopening")
+        var pending = image; pending.state = "queued"
+        pending.webOrigin = WebJobOrigin(deviceID: UUID(), requestID: UUID(), digest: "fixture", mediaIDs: [], template: nil, afterJob: nil)
+        var apiFailure = failed; apiFailure.automationRequestJSON = "{}"
+        try check(HistoryTaskStatus.active.includes(pending) && HistoryTaskSource.browser.includes(pending) &&
+                  HistoryTaskStatus.stopped.includes(apiFailure) && HistoryTaskSource.api.includes(apiFailure) &&
+                  !HistoryTaskStatus.succeeded.includes(pending) && !HistoryTaskSource.desktop.includes(pending),
+                  "Task history filters did not distinguish active Web and failed API tasks")
+        let visibleImages = mixed.filter { $0.hasOutput && HistoryMediaFilter.image.includes($0, matching: "IMAGE PROMPT") }
+        let visibleVideos = mixed.filter { $0.hasOutput && HistoryMediaFilter.video.includes($0, matching: "") }
+        var visibleSelection = HistorySelection()
+        visibleSelection.selectAll(visibleImages.map(\.id))
+        try check(visibleSelection.ids == [image.id] && visibleVideos.map(\.id) == [video.id],
+                  "Filtering mixed history did not restrict result selection to displayed matches")
         let studio = StudioState(directory: root.appendingPathComponent("studio"))
         studio.selectModel("qwen-image-2.1")
         studio.draft.modelPaths["ltx-2.5-distilled"] = root.appendingPathComponent("video-model").path
@@ -73,6 +86,93 @@ import Foundation
         let restored = StudioState(directory: root.appendingPathComponent("studio"))
         try check(restored.draft.operation == "video.image" && restored.draft.activeAssets.first?.path == copied.path,
                   "First-frame handoff was not durable")
+
+        var legacyLTX = studio.draft
+        legacyLTX.steps = 8; legacyLTX.fps = 16; legacyLTX.frames = 33
+        let legacyFolder = root.appendingPathComponent("legacy-ltx")
+        try FileManager.default.createDirectory(at: legacyFolder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(legacyLTX).write(to: legacyFolder.appendingPathComponent("studio-draft.json"))
+        let restoredLTX = StudioState(directory: legacyFolder)
+        let restoredRequest = try? restoredLTX.draft.request(output: root.appendingPathComponent("restored-ltx.mp4"))
+        try check(restoredRequest?.steps == 11 && restoredRequest?.fps == 24 && restoredRequest?.frames == 33 &&
+                  restoredLTX.draft.prompt == legacyLTX.prompt && restoredLTX.draft.assets == legacyLTX.assets,
+                  "Restoring a legacy LTX draft left invalid fixed parameters or changed the editable settings")
+        var invalidRequest = videoRequest
+        invalidRequest.steps = 8; invalidRequest.fps = 16; invalidRequest.frames = 41
+        let invalidHistory = NativeJob(id: UUID(), createdAt: Date(), request: invalidRequest, state: "failed",
+            phase: "complete", completed: 0, total: 8, elapsed: 0, modelPath: legacyLTX.modelPath)
+        restoredLTX.reuse(invalidHistory)
+        try check(restoredLTX.draft.steps == 11 && restoredLTX.draft.fps == 24 && restoredLTX.draft.frames == 41,
+                  "Reusing a legacy LTX task left invalid fixed parameters or reset its frame count")
+
+        let reuseFolder = root.appendingPathComponent("reuse-drafts")
+        let reuseStudio = StudioState(directory: reuseFolder)
+        reuseStudio.selectModel("qwen-image-2.1")
+        reuseStudio.draft.prompt = "Unfinished desktop draft"
+        reuseStudio.draft.width = 768
+        await reuseStudio.addFiles([source])
+        reuseStudio.reuse(image)
+        let archivedPath = reuseFolder.appendingPathComponent("preserved-history-drafts.json")
+        let archives = (try? Data(contentsOf: archivedPath)).flatMap {
+            (try? JSONSerialization.jsonObject(with: $0)) as? [[String: Any]]
+        }
+        let kept = archives?.first?["draft"] as? [String: Any]
+        try check(reuseStudio.draft.prompt == image.request.prompt && kept?["prompt"] as? String == "Unfinished desktop draft" &&
+                  kept?["width"] as? Int == 768 && (kept?["assets"] as? [[String: Any]])?.count == 1,
+                  "Reusing desktop history discarded the current prompt, canvas, or reference")
+        let reloadedReuse = StudioState(directory: reuseFolder)
+        let archive = try checkArchive(reloadedReuse)
+        reloadedReuse.draft.modelPaths["ltx-2.5-distilled"] = "/other/model-installed-after-reuse"
+        try check(reloadedReuse.restorePreservedHistoryDraft(archive.id) && reloadedReuse.draft.prompt == "Unfinished desktop draft" &&
+                  reloadedReuse.draft.width == 768 && reloadedReuse.draft.assets == archive.draft.assets &&
+                  reloadedReuse.draft.modelPaths["ltx-2.5-distilled"] == "/other/model-installed-after-reuse",
+                  "Restoring an archived draft lost parameters, inputs or a newer model registration")
+        try check(reloadedReuse.preservedHistoryDrafts.map(\.draft.prompt) == [image.request.prompt],
+                  "Restore failed to swap the outgoing draft into the archive")
+        reloadedReuse.reuse(image, preservingCurrentDraft: false)
+        try check(reloadedReuse.preservedHistoryDrafts.count == 1 && reloadedReuse.draft.prompt == image.request.prompt,
+                  "Explicit replacement unexpectedly archived the draft")
+
+        let realFolder = root.appendingPathComponent("real-upscale-history")
+        let realStudio = StudioState(directory: realFolder)
+        realStudio.draft.upscaleAfterGeneration = true
+        realStudio.draft.upscaleVariant = .x4plus
+        let oldRealModel = root.appendingPathComponent("original.mlpackage")
+        try FileManager.default.createDirectory(at: oldRealModel, withIntermediateDirectories: true)
+        realStudio.draft.upscaleModelPath = oldRealModel.path
+        realStudio.draft.upscaleCompute = .gpu
+        var realRequest = request
+        realRequest.model = "real-esrgan-x2plus"; realRequest.operation = "image.upscale"; realRequest.execution = "ane"
+        let realJob = NativeJob(id: UUID(), createdAt: Date(), request: realRequest,
+            state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1,
+            modelPath: root.appendingPathComponent("incoming.mlpackage").path)
+        try check(realStudio.historyReuseReplacesDraft(realJob), "Core ML history bypassed protection of the current upscaling settings")
+        try check(realStudio.reuse(realJob, imageUpscaleSource: source.path) &&
+                  realStudio.draft.upscaleVariant == .x2plus && realStudio.draft.upscaleCompute == .ane,
+                  "Core ML history did not apply the new upscaling settings")
+        let reopenedReal = StudioState(directory: realFolder)
+        let savedReal = try checkArchive(reopenedReal)
+        try check(savedReal.imageUpscaleSource == source.path &&
+                  reopenedReal.restorePreservedHistoryDraft(savedReal.id, imageUpscaleSource: "/new/draft.png") &&
+                  reopenedReal.draft.upscaleAfterGeneration && reopenedReal.draft.upscaleVariant == .x4plus &&
+                  reopenedReal.draft.upscaleModelPath == oldRealModel.path && reopenedReal.draft.upscaleCompute == .gpu &&
+                  reopenedReal.preservedHistoryDrafts.first?.imageUpscaleSource == "/new/draft.png",
+                  "Core ML history lost the previous original image or upscaler preferences")
+
+        let parkedFolder = root.appendingPathComponent("parked-creation")
+        let parked = StudioState(directory: parkedFolder)
+        try check(parked.activateSeedVR2Upscaling(kind: "image"), "Native upscale fixture unavailable")
+        parked.reuse(image)
+        guard let nativeUpscale = parked.preservedHistoryDrafts.first(where: { $0.draft.isNativeUpscale }) else {
+            throw NativeFailure(message: "Could not archive the native upscale fixture")
+        }
+        parked.draft.prompt = "Creation edited immediately before recall"
+        try check(parked.restorePreservedHistoryDraft(nativeUpscale.id) && parked.draft.isNativeUpscale,
+                  "Could not recall the native upscale draft")
+        let reopenedParked = StudioState(directory: parkedFolder)
+        try check(reopenedParked.activateCreation() && reopenedParked.draft.prompt == "Creation edited immediately before recall",
+                  "Switching back from a recalled native upscale lost a recent creation edit")
+
         studio.undoAssetChange()
         try check(studio.draft.assets == originalAssets, "Handoff could not restore previous input references")
 
@@ -149,5 +249,11 @@ import Foundation
         try FileManager.default.removeItem(at: source)
         try check((try Data(contentsOf: retained)) == png, "Deleting the original result broke the video input")
         print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership, undo, persistence, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
+    }
+    @MainActor private static func checkArchive(_ studio: StudioState) throws -> PreservedHistoryDraft {
+        guard let entry = studio.preservedHistoryDrafts.first else {
+            throw NativeFailure(message: "Draft archive did not survive a new StudioState")
+        }
+        return entry
     }
 }

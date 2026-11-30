@@ -5283,6 +5283,19 @@ html:lang(vi) .st-r .hl:empty::before {
   font-size: 14px;
 }
 
+#wbTaskCount, #wbBatchLimit {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+#wbTaskCount {
+  color: var(--mu);
+}
+
+#wbBatchLimit {
+  color: var(--tx);
+}
+
 .cfgchip {
   display: none;
   font-size: 12px;
@@ -7440,10 +7453,19 @@ a.hlb-ref:hover {
 }
 
 /* Desktop model and local reference controls. */
-#tcSettings { width: min(520px, 90vw); max-height: 72vh; padding: 24px; border: 1px solid var(--line);
+.tc-model-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.tc-model-heading label { font-size: 13px; font-weight: 600; }
+.tc-model-picker select { width: 100%; min-width: 0; font-size: 12px; text-overflow: ellipsis; }
+.tc-model-picker small:not([hidden]) { display: block; margin-top: 6px; color: var(--tx2); overflow-wrap: anywhere; }
+#wbQwenOptimization { margin-top: 8px; }
+:is(#tcSettings, #tcQwenOptimization) { width: min(520px, 90vw); max-height: 72vh; padding: 24px; border: 1px solid var(--line);
   border-radius: 16px; color: var(--fg, CanvasText); background: var(--bg, Canvas); }
-#tcSettings::backdrop { background: #161a235f; }
+:is(#tcSettings, #tcQwenOptimization)::backdrop { background: #161a235f; }
 #tcSettings h3 { margin: 18px 0 10px; }
+.tc-qwen-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-block: 12px 6px; font-weight: 600; }
+.tc-qwen-field input { width: 100px; }
+#tcQwenOptimization small, #tcQwenUnavailable { color: var(--tx2); }
+#tcQwenUnavailable { margin-block: 12px 0; padding-inline-start: 20px; }
 .tc-adapter, .tc-settings-actions, .tc-local-material > div { display: flex; align-items: center; gap: 10px; }
 .tc-adapter { justify-content: space-between; margin-block: 8px; }
 .tc-adapter label { display: flex; align-items: center; gap: 6px; }

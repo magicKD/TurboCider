@@ -11,8 +11,20 @@
     settings[key] = JSON.stringify(value);
     void host.storage.set(key, settings[key]).catch(error => console.error(error.message));
   };
-  const engine = 'qwen-image-2.1-turbo';
-  const model = 'Qwen Image 2.1 Turbo · 8 步';
+  const turbo = 'qwen-image-2.1-turbo';
+  const baseQwen = 'qwen-image-2.1';
+  const modelNames = {
+    [turbo]: 'Qwen Image 2.1 Turbo · 8 步',
+    [baseQwen]: 'Qwen Image 2.1 · BF16 · 40 步',
+    'flux2-klein-4b': 'FLUX.2 Klein 4B · 4 步'
+  };
+  const referenceHelp = {
+    [turbo]: '参考图默认按原比例缩放，每次生成共享 512×512 像素预算。',
+    [baseQwen]: '参考图默认使用标准 1024 编码，提交时会检查本机内存预算。',
+    'flux2-klein-4b': '参考图由 FLUX 按画幅缩放，保留输入顺序。'
+  };
+  const maxBatchTasks = 12;
+  const batchLimitMessage = `单批最多 ${maxBatchTasks} 个任务，请减少每个姿势的出图数量。`;
   const dimensions = {
     '1:2': [384, 768], '2:3': [384, 576], '3:4': [416, 544], '9:16': [384, 672],
     '4:3': [544, 416], '16:9': [672, 384], '2:1': [768, 384]
@@ -22,8 +34,26 @@
   const blobIDs = new WeakMap();
   const bundled = new Map();
   const cache = new Map();
+  const qwenOverrides = new Map();
   let visibleHistory = [];
   let settingsOpen = false;
+  let modelPickerUpdate = null;
+  let selectedModel;
+  let refreshModelPicker;
+  let qwenDialogRequest = 0;
+
+  const isQwen = model => model?.engine === baseQwen || model?.engine === turbo;
+
+  function modelSelection() {
+    return selectedModel ? { engine: selectedModel.engine, workbenchInstallationID: selectedModel.id } : { engine: turbo };
+  }
+
+  function modelTitle() {
+    if (browser) return modelNames[turbo];
+    return selectedModel?.title ?? (selectedModel === null ? '未安装兼容的图片模型' : '本机模型');
+  }
+
+  const adapterKey = engine => engine === turbo ? 'wbTurboAdapters' : 'wbAdapters-' + engine;
 
   async function asBlob(value, signal) {
     if (value instanceof Blob) return value;
@@ -74,11 +104,21 @@
   }
 
   async function submit(batch, items, signal) {
+    const count = batch.jobs.reduce((total, job) => total + (job.stages ? 2 : 1), 0);
+    if (count > maxBatchTasks) throw new Error(batchLimitMessage);
+    const modelError = await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
+    if (modelError) throw modelError;
+    signal.throwIfAborted();
+    if (selectedModel === null) throw new Error('请在工作台的「模型」中选择已安装的图片模型。');
+    const selection = modelSelection();
+    const override = qwenOverrides.get(selection.workbenchInstallationID);
+    showOptimizationStatus();
     const shots = [];
     const displayIndices = [];
     const [width, height] = dimensions[batch.ar] || [512, 512];
     const canvas = batch.ar === 'auto' ? { matchReferenceAspect: true } : { width, height };
-    const adapters = get('wbTurboAdapters') || [];
+    const adapters = get(adapterKey(selection.engine)) || [];
+    const shotSettings = { ...canvas, adapters, ...(selection.engine === turbo ? { referencePixelBudget: 512 * 512 } : {}) };
     const workflow = workflowFor(batch);
     let layered = false;
     for (const job of batch.jobs) {
@@ -97,13 +137,12 @@
         }
       }
       const recipe = { mode: batch.mode, inputs, prompt: job.prompt, orig: job.soft ? job.original : null, neutral: job.soft };
-      const settings = { ...canvas, referencePixelBudget: 512 * 512, adapters };
       const canSplit = !!job.stages;
       if (canSplit) {
         layered = true;
         const dependency = shots.length;
         shots.push({
-          ...settings,
+          ...shotSettings,
           references: [...groups.persons, ...groups.poses, ...groups.exprs, ...groups.extraRefs],
           prompt: job.stages.pose + '\nMaintain the clothing from the person reference.',
           label: job.label ? `${job.label} · 姿势与场景` : '姿势与场景',
@@ -111,7 +150,7 @@
         });
         displayIndices.push(shots.length);
         shots.push({
-          ...settings,
+          ...shotSettings,
           references: [{ role: 'person', shotIndex: dependency }, ...groups.garments],
           prompt: job.stages.garment + '\nKeep the pose, expression, framing and scenery of the first image.',
           label: job.label ? `${job.label} · 换装` : '换装',
@@ -119,15 +158,24 @@
         });
       } else {
         displayIndices.push(shots.length);
-        shots.push({ ...settings, prompt: job.prompt, references: Object.values(groups).flat(), label: job.label,
+        shots.push({ ...shotSettings, prompt: job.prompt, references: Object.values(groups).flat(), label: job.label,
           context: JSON.stringify(recipe) });
       }
     }
-    if (shots.length > 12) throw new Error('单批最多 12 个任务，请减少每个姿势的出图数量。');
     signal.throwIfAborted();
-    const plan = await host.workflow.plan({ requestID: host.createRequestID(),
-      workflow: layered ? `${workflow}.staged` : workflow, engine, shots });
+    let plan;
+    try {
+      plan = await host.workflow.plan({ requestID: host.createRequestID(),
+        workflow: layered ? `${workflow}.staged` : workflow, ...selection, shots,
+        ...(override ? { qwenOptimizationOverride: override } : {}) });
+    } catch (error) {
+      if (error.code === 'modelMissing' && selection.workbenchInstallationID) void refreshModelPicker();
+      throw error;
+    }
     signal.throwIfAborted();
+    const notes = (plan.jobs ?? []).map(job => (job.optimizationNotes ?? []).join('，'));
+    showOptimizationStatus(notes.every(note => note === notes[0]) ? notes[0] :
+      notes.map((note, index) => note ? `任务 ${index + 1}：${note}。` : '').join(' '));
     const jobs = await host.jobs.submit(plan.id);
     const cancel = () => Promise.allSettled(jobs.map(job => host.jobs.cancel(job.id)));
     if (signal.aborted) await cancel();
@@ -164,7 +212,7 @@
     const source = inputs?.persons?.[0];
     return {
       t: job.createdAt, tcID: job.id, tcOutput: job.output.id, prov: 'local',
-      model, mode: recipe.mode || 'gen', label: job.label, prompt: job.prompt,
+      model: modelNames[job.model] ?? modelNames[turbo], mode: recipe.mode || 'gen', label: job.label, prompt: job.prompt,
       orig: recipe.orig || recipe.prompt, neutral: recipe.neutral, inputs, intermediate: !!recipe.intermediate,
       width: job.output.width, height: job.output.height, referencePixels: job.referencePixels,
       before: imageURL(source?.mediaID), after: job.output.url
@@ -196,28 +244,206 @@
     return result;
   }
 
+  function setupModelPicker() {
+    if (browser) return;
+    const picker = document.querySelector('#wbTurboModel');
+    const status = document.querySelector('#wbTurboModelStatus');
+    const adapterHint = document.querySelector('#wbTurboAdapterHint');
+    const optimizationButton = document.querySelector('#wbQwenOptimization');
+    document.querySelector('#wbLocalModel').hidden = false;
+    document.querySelector('#wbCfg').hidden = true;
+    document.querySelector('#wbCfg2').hidden = true;
+    document.querySelector('#wbLocalSettings').onclick = settingsDialog;
+    optimizationButton.onclick = qwenOptimizationDialog;
+    let generating = false;
+
+    async function update(choice) {
+      status.textContent = '';
+      status.hidden = true;
+      try {
+        if (choice === 'directory') await host.call('models.chooseTurbo');
+        const { choices, selected } = choice && choice !== 'directory'
+          ? await host.call('models.selectWorkbench', { id: choice })
+          : await host.call('models.workbenchChoices');
+        const options = choices.map(model => new Option(model.title, model.id));
+        if (!options.length) {
+          const empty = new Option('未安装兼容的图片模型', '');
+          empty.disabled = true;
+          options.push(empty);
+        }
+        picker.replaceChildren(...options, new Option('选择 Turbo 模型目录…', 'directory'));
+        selectedModel = choices.find(model => model.id === selected) ?? null;
+        optimizationButton.hidden = !isQwen(selectedModel);
+        showOptimizationStatus();
+        picker.value = selectedModel?.id ?? '';
+        picker.title = picker.selectedOptions[0]?.textContent ?? '';
+        document.querySelector('#tgProv').textContent = modelTitle();
+        adapterHint.hidden = true;
+        const selection = modelSelection();
+        const active = get(adapterKey(selection.engine)) || [];
+        if (selectedModel && active.length) {
+          const compatible = new Set((await host.call('adapters.list', selection)).map(item => item.id));
+          adapterHint.hidden = active.every(item => compatible.has(item.id));
+        }
+      } catch (error) {
+        picker.value = selectedModel?.id ?? '';
+        status.textContent = error.message;
+        status.hidden = false;
+        return error;
+      }
+      return null;
+    }
+
+    function refresh(choice) {
+      if (!modelPickerUpdate) {
+        picker.disabled = optimizationButton.disabled = true;
+        modelPickerUpdate = update(choice).finally(() => {
+          modelPickerUpdate = null;
+          picker.disabled = generating;
+          optimizationButton.disabled = generating;
+        });
+      }
+      return modelPickerUpdate;
+    }
+
+    picker.onchange = () => { void refresh(picker.value); };
+    refreshModelPicker = refresh;
+    void refresh();
+    return {
+      refresh,
+      setBusy(busy) {
+        generating = busy;
+        picker.disabled = busy || !!modelPickerUpdate;
+        optimizationButton.disabled = picker.disabled;
+      }
+    };
+  }
+
+  function showOptimizationStatus(message = '') {
+    if (!isQwen(selectedModel)) message = '';
+    const status = document.querySelector('#wbQwenOptimizationStatus');
+    status.textContent = message || (qwenOverrides.has(selectedModel?.id) ? '当前模型使用临时覆盖' : '');
+    status.hidden = !status.textContent;
+  }
+
+  async function qwenOptimizationDialog() {
+    const model = selectedModel;
+    const dialog = document.querySelector('#tcQwenOptimization');
+    if (!isQwen(model) || dialog.open) return;
+    const request = ++qwenDialogRequest;
+    const isCurrent = () => request === qwenDialogRequest && dialog.open && selectedModel?.id === model.id;
+    const source = document.querySelector('#tcQwenOptimizationSource');
+    const mode = document.querySelector('#tcQwenOptimizationMode');
+    const ditCache = document.querySelector('#tcQwenDiTCache');
+    const refSize = document.querySelector('#tcQwenReferenceSize');
+    const weight = document.querySelector('#tcQwenWeightCache');
+    const unavailable = document.querySelector('#tcQwenUnavailable');
+    const save = document.querySelector('#tcSaveQwenOptimization');
+    document.querySelector('#tcCloseQwenOptimization').onclick = () => dialog.close();
+    document.querySelector('#tcQwenOptimizationModel').textContent = model.title;
+    source.textContent = '正在读取图片编辑配置…';
+    unavailable.hidden = true;
+    mode.disabled = ditCache.disabled = refSize.disabled = weight.disabled = save.disabled = true;
+    dialog.showModal();
+    try {
+      const { inherited, supportsWeightStreaming } = await host.call('models.qwenOptimization', {
+        workbenchInstallationID: model.id
+      });
+      if (!isCurrent()) return;
+      const turboModel = model.engine === turbo;
+      const previous = qwenOverrides.get(model.id);
+      const defaults = { ditCache: 'off', referenceSize: 1024, weightCacheMiB: 0 };
+      const following = { ...defaults, ...inherited };
+      let temporary = { ...following, ...previous };
+      mode.value = previous ? 'temporary' : 'follow';
+      refSize.options[0].textContent = turboModel ? '共享 512×512 像素预算' : '标准 1024';
+      document.querySelector('#tcQwenDiTHelp').textContent = turboModel
+        ? 'Turbo 的八步配方不支持复用中间计算。'
+        : '实验选项，可能改变细节。需要 512×512 画布，最多三张参考图和一个普通 LoRA。';
+      document.querySelector('#tcQwenReferenceHelp').textContent = supportsWeightStreaming
+        ? '快速 512 需要 512×512 画布和分阶段加载。流式任务继续使用 Turbo 的共享预算。'
+        : '快速 512 需要 512×512 画布，并可能减少参考图细节。';
+      document.querySelector('#tcQwenWeightSettings').hidden = !turboModel && !following.weightCacheMiB;
+      document.querySelector('#tcQwenWeightHelp').textContent = supportsWeightStreaming
+        ? '跟随同一权重的模型加载设置。仅用于无 LoRA 的 ConvRot 流式任务。0 为默认，可填 1024–16384。'
+        : '此安装没有工作台所需的 Turbo ConvRot 流式路线，无法应用流式权重缓存。';
+      const reasons = (inherited?.unavailable ?? []).map(reason => {
+        const li = document.createElement('li');
+        li.textContent = reason;
+        return li;
+      });
+      unavailable.replaceChildren(...reasons);
+      unavailable.hidden = reasons.length === 0;
+
+      function render() {
+        const overriding = mode.value === 'temporary';
+        const values = overriding ? temporary : following;
+        source.textContent = overriding ? '以下选项仅应用到当前权重的工作台任务。' :
+          inherited ? '已读取创作页中同一安装的配置。' : '图片编辑尚未保存此安装的配置，使用工作台默认值。';
+        ditCache.value = turboModel ? 'off' : values.ditCache;
+        refSize.value = values.referenceSize;
+        weight.value = values.weightCacheMiB;
+        ditCache.disabled = !overriding || turboModel;
+        refSize.disabled = !overriding;
+        weight.disabled = !overriding || !supportsWeightStreaming;
+      }
+
+      mode.onchange = () => {
+        if (mode.value === 'follow' && (!supportsWeightStreaming || weight.checkValidity())) {
+          temporary = { ditCache: ditCache.value, referenceSize: Number(refSize.value), weightCacheMiB: weight.valueAsNumber };
+        }
+        render();
+      };
+      save.onclick = () => {
+        if (!isCurrent()) return;
+        if (mode.value === 'follow') {
+          qwenOverrides.delete(model.id);
+        } else {
+          const value = weight.valueAsNumber;
+          if (supportsWeightStreaming && (!Number.isInteger(value) || value !== 0 && (value < 1024 || value > 16384))) {
+            source.textContent = '请输入 0 或 1024–16384 之间的整数。';
+            weight.focus();
+            return;
+          }
+          qwenOverrides.set(model.id, { referenceSize: Number(refSize.value),
+            ...(!turboModel ? { ditCache: ditCache.value } : {}),
+            ...(supportsWeightStreaming ? { weightCacheMiB: value } : {}) });
+        }
+        showOptimizationStatus();
+        dialog.close();
+      };
+      render();
+      mode.disabled = save.disabled = false;
+    } catch (error) { if (isCurrent()) source.textContent = error.message; }
+  }
+
   async function settingsDialog() {
     if (settingsOpen) return;
     settingsOpen = true;
     const dialog = document.querySelector('#tcSettings');
     const status = document.querySelector('#tcModelStatus');
+    const references = document.querySelector('#tcReferenceInfo');
     const list = document.querySelector('#tcAdapters');
     const save = document.querySelector('#tcSaveAdapters');
     dialog.showModal();
     const update = async () => {
       list.replaceChildren();
       try {
-        const models = await host.call('models.list');
-        status.textContent = models.find(item => item.id === engine)?.installed ? model
-          : browser ? '请在 Mac 的 TurboCider 中选择 Qwen Image 2.1 Turbo 模型目录。' : '请选择已下载的 Qwen Image 2.1 Turbo 模型目录。';
-        if (!models.find(item => item.id === engine)?.installed) return;
-        const adapters = await host.call('adapters.list', { engine });
+        await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
+        const selection = modelSelection();
+        const installed = browser ? (await host.call('models.list')).find(item => item.id === turbo)?.installed : !!selectedModel;
+        status.textContent = installed ? selectedModel?.title ?? modelNames[turbo]
+          : browser ? '请在 Mac 的 TurboCider 中选择 Qwen Image 2.1 Turbo 模型目录。' : '请在工作台的「模型」中选择已安装的图片模型。';
+        references.textContent = installed ? referenceHelp[selection.engine] : '';
+        if (!installed) return;
+        const adapters = await host.call('adapters.list', selection);
         if (!adapters.length) {
           const empty = document.createElement('p');
           empty.textContent = '在 TurboCider 的「模型」中导入 LoRA 后，兼容项会显示在这里。';
           list.append(empty);
         }
-        const active = new Map((get('wbTurboAdapters') || []).map(adapter => [adapter.id, adapter.strength]));
+        const key = adapterKey(selection.engine);
+        const active = new Map((get(key) || []).map(adapter => [adapter.id, adapter.strength]));
         const selections = [];
         for (const item of adapters) {
           const label = document.createElement('label');
@@ -241,16 +467,11 @@
             status.textContent = '最多选择 8 项。强度须在 −8 到 8 之间。';
             return;
           }
-          set('wbTurboAdapters', chosen.map(row => ({ id: row.item.id, strength: Number(row.strength.value) })));
+          set(key, chosen.map(row => ({ id: row.item.id, strength: Number(row.strength.value) })));
+          document.querySelector('#wbTurboAdapterHint').hidden = true;
           dialog.close();
         };
       } catch (error) { status.textContent = error.message; }
-    };
-    const choose = document.querySelector('#tcChooseModel');
-    choose.hidden = browser;
-    choose.onclick = async () => {
-      try { await host.call('models.chooseTurbo'); await update(); }
-      catch (error) { status.textContent = error.message; }
     };
     document.querySelector('#tcCloseSettings').onclick = () => dialog.close();
     save.onclick = () => dialog.close();
@@ -286,6 +507,7 @@
       }
     }
   };
-  window.PeopleStudioNative = { model, browser, get, set, asBlob, importImage, imageURL, submit, wait, record, remember,
-    transaction, settingsDialog, materials };
+  window.PeopleStudioNative = { get model() { return modelTitle(); },
+    browser, maxBatchTasks, batchLimitMessage, get, set, asBlob, importImage, imageURL, submit, wait, record, remember,
+    transaction, setupModelPicker, settingsDialog, materials };
 })();

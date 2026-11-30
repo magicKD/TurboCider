@@ -113,6 +113,7 @@ struct Request {
     int width = 512, height = 512, steps = 4, frames = 1, fps = 24;
     uint64_t seed = 42;
     bool compile_gpu = false;
+    bool compile_gpu_explicit = false;
     bool dynamic_text = true, allow_approximation = false, audio = true;
     bool ltx_fast_av = true;
     // Strictly equivalent Video attention command batching. This is opt-in

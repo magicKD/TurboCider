@@ -76,17 +76,72 @@ struct HistoryManagementTests {
         try check(store.jobs.map(\.id) == [jobs[1].id, jobs[3].id], "Batch deletion removed unselected tasks")
         try check(jobs.allSatisfy(exists), "Deleting task records removed result files")
         try check(NativeJobStore(directory: root).jobs.map(\.id) == store.jobs.map(\.id), "Batch deletion did not persist")
+        let retainedFile = root.appendingPathComponent("retained-results.json")
+        let retained = (try? Data(contentsOf: retainedFile)).flatMap { try? JSONDecoder().decode([NativeJob].self, from: $0) }
+        try check(Set(retained?.map(\.id) ?? []) == [jobs[0].id, jobs[2].id],
+                  "Deleting task records removed the durable library metadata for the works")
+        let detached = NativeJobStore(directory: root)
+        try check(detached.libraryResults.map(\.id) == [jobs[0].id, jobs[1].id, jobs[2].id] &&
+                  detached.libraryResult(jobs[0].id)?.request.prompt == jobs[0].request.prompt,
+                  "Detached results lost their order or reuse metadata after reload")
         try store.deleteJobs([])
         try check(store.deletedJobs.count == 2, "Empty deletion erased undo")
         try rejects { try store.deleteJobs([jobs[1].id, UUID()]) }
         try check(store.jobs.count == 2 && store.deletedJobs.count == 2, "Invalid batch partially changed history")
         try store.undoDeleteJob()
         try check(store.jobs.map(\.id) == jobs.map(\.id), "Batch undo did not restore records in order")
+        try check(Set(store.libraryResults.map(\.id)).count == store.libraryResults.count,
+                  "Undo duplicated a previously retained work")
         try store.clearHistory()
         try store.clearHistory()
         try check(store.jobs.isEmpty && store.deletedJobs.count == 4 && jobs.allSatisfy(exists), "Clear history lost files or undo")
         try store.undoDeleteJob()
         try check(NativeJobStore(directory: root).jobs.map(\.id) == jobs.map(\.id), "Clear-history undo did not persist")
+
+        let separate = root.appendingPathComponent("detached-trash")
+        let separateOutput = separate.appendingPathComponent("outputs/work.png")
+        try FileManager.default.createDirectory(at: separateOutput.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([7]).write(to: separateOutput)
+        let standalone = NativeJob(id: UUID(), createdAt: Date(), request: NativeRequest(prompt: "Retained work", output: separateOutput.path),
+                                   state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1)
+        try JSONEncoder().encode([standalone]).write(to: separate.appendingPathComponent("jobs.json"))
+        let separateStore = NativeJobStore(directory: separate)
+        try separateStore.clearHistory()
+        let removed = try separateStore.trashOutputs([standalone.id])
+        defer { for file in removed { try? FileManager.default.removeItem(at: file) } }
+        try separateStore.undoDeleteJob()
+        try check(!FileManager.default.fileExists(atPath: separateOutput.path) &&
+                  NativeJobStore(directory: separate).libraryResult(standalone.id) == nil,
+                  "A trashed detached work reappeared after undo or reload")
+
+        let workflowRoot = root.appendingPathComponent("pending-workflows")
+        try FileManager.default.createDirectory(at: workflowRoot, withIntermediateDirectories: true)
+        try JSONEncoder().encode(jobs).write(to: workflowRoot.appendingPathComponent("jobs.json"))
+        let workflowStore = NativeJobStore(directory: workflowRoot)
+        var miniApp = NativeJob(id: UUID(), createdAt: Date(), request: jobs[0].request,
+            state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0)
+        miniApp.miniAppOrigin = MiniAppJobOrigin(appID: "example.workflow", appVersion: "1", appName: "Workflow",
+            workflow: "two-shots", requestID: UUID(), references: [], dependencies: [jobs[0].id])
+        var webUpscale = NativeJob(id: UUID(), createdAt: Date(), request: jobs[1].request,
+            state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0)
+        webUpscale.webOrigin = WebJobOrigin(deviceID: UUID(), requestID: UUID(), digest: "test", mediaIDs: [],
+            template: nil, afterJob: jobs[1].id)
+        try workflowStore.enqueueMiniAppJobs([miniApp])
+        try workflowStore.enqueueGenerationJobs([webUpscale])
+        try check(workflowStore.deletableJobIDs == [jobs[2].id, jobs[3].id],
+                  "Finished jobs required by queued workflows were offered for deletion")
+        try rejects { try workflowStore.deleteJobs([jobs[0].id, jobs[2].id]) }
+        try rejects { try workflowStore.deleteJobs([jobs[1].id, jobs[2].id]) }
+        try check(workflowStore.jobs.count == 6, "Rejected workflow deletion removed unrelated records")
+        try workflowStore.clearHistory()
+        try check(Set(workflowStore.jobs.map(\.id)) == [jobs[0].id, jobs[1].id, miniApp.id, webUpscale.id] && jobs.allSatisfy(exists),
+                  "Clearing history did not keep the active workflows and their prerequisites")
+        try workflowStore.undoDeleteJob()
+        try check(workflowStore.jobs.count == 6, "Clearing unprotected history could not be undone")
+        try workflowStore.cancelGeneration(miniApp.id)
+        try workflowStore.cancelGeneration(webUpscale.id)
+        try check(workflowStore.deletableJobIDs == Set(workflowStore.jobs.map(\.id)),
+                  "Finished workflows still protected their prerequisites")
 
         // A directory in place of jobs.json forces a real atomic-write failure.
         try store.deleteJob(jobs[3].id)

@@ -448,7 +448,10 @@ struct ModelLibraryView: View {
                         Button(studio.draft.modelID == item.id ? "当前创作模型" : "用于创作") { studio.selectModel(item.id) }
                             .buttonStyle(.borderedProminent).disabled(studio.draft.modelID == item.id || store.busy || studio.imageInputsBusy)
                     }
-                    if item.id != UpscaleModelChoice.relayVSR.rawValue {
+                    if studio.draft.modelID == item.id && studio.draft.usesPublicStreaming {
+                        Text("生成时按需加载").font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("loadWeightsDuringGeneration")
+                    } else if item.id != UpscaleModelChoice.relayVSR.rawValue {
                         Button("加载权重") { loadModel(item.id) }
                             .disabled(store.busy || library.busy || (studio.draft.modelPaths[item.id] ?? "").isEmpty || library.inspection(modelID: item.id, path: studio.draft.modelPaths[item.id] ?? "")?.status == "incomplete").accessibilityIdentifier("loadModel")
                     }
