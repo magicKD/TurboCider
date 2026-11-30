@@ -36,9 +36,13 @@ import Foundation
         case "installations": return try object(JSONEncoder().encode(LibraryInventory.read()))
         case "workflows": return try object(NativeEngine.workflows())
         case "service_status":
-            // An old worker can still reserve the shared queue before this App starts any work.
-            let job = store.activeJob ?? store.jobs.first {
-                $0.state == "cleanup_pending" && $0.supervisedWorker?.exitConfirmed == false
+            var job = store.activeJob
+            if job == nil, store.workerCleanupPending {
+                // Recovery can reserve the queue after a worker exits. Report live workers first.
+                let recovering = store.jobs.lazy.filter { $0.state == "cleanup_pending" || $0.state == "finalizing" }
+                job = recovering.first {
+                    $0.state == "cleanup_pending" && $0.supervisedWorker?.exitConfirmed == false
+                } ?? recovering.first
             }
             let workerActive = job?.supervisedWorker.map {
                 !$0.exitConfirmed && ($0.started || job?.state == "cleanup_pending")

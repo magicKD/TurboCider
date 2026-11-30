@@ -9,6 +9,16 @@ enum PublicImageJobTests {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         func check(_ value: Bool, _ message: String) throws { if !value { throw NativeFailure(message: message) } }
+        func sharedHealth(_ api: LocalAPIController) async throws -> [String: Any] {
+            var request = URLRequest(url: URL(string: api.httpURL + "/v1/health")!)
+            request.timeoutInterval = 3
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw NativeFailure(message: "Shared recovery health request did not return an HTTP status document")
+            }
+            return status
+        }
         let pngURL = root.appendingPathComponent("fixture.png")
         let context = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -269,6 +279,14 @@ enum PublicImageJobTests {
         let fencedWhileLocked = finalizing.storageError != nil &&
             finalizing.jobs.first(where: { $0.id == publishingJob.id })?.state == "finalizing" &&
             finalizing.jobs.first(where: { $0.id == waitingID })?.state == "queued"
+        let publicationAPI = LocalAPIController(directory: finalizing.directory, httpPort: 0)
+        defer { publicationAPI.stop() }
+        await publicationAPI.startShared(store: finalizing)
+        let finalizingHealth = try await sharedHealth(publicationAPI)
+        await publicationAPI.refresh()
+        let healthReportedFinalizing = finalizingHealth["active_job"] as? String == publishingJob.id.uuidString &&
+            finalizingHealth["external_worker_active"] as? Bool == false && publicationAPI.activeJob == publishingJob.id.uuidString &&
+            !publicationAPI.externalWorkerActive
         try fm.setAttributes([.immutable: false], ofItemAtPath: publishedHistory.path)
         await finalizing.refreshWorkerCleanup()
         let recoveredFinalization = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: publishedHistory))
@@ -284,9 +302,16 @@ enum PublicImageJobTests {
         let (nextPublished, nextPublishGate) = try await waitForGatedWorker(finalizing)
         try check(nextPublished.id == waitingID && recoveredOutput == publishedBytes,
                   "Retry changed the published pixels or restarted the wrong queued job")
+        let nextHealth = try await sharedHealth(publicationAPI)
         try Data().write(to: nextPublishGate)
         let nextPublishedResult = try await waitingTask.value
+        let finishedHealth = try await sharedHealth(publicationAPI)
         try check(nextPublishedResult.state == "succeeded", "An unaffected caller did not survive the result save retry")
+        try check(healthReportedFinalizing && nextHealth["active_job"] as? String == waitingID.uuidString &&
+                  nextHealth["external_worker_active"] as? Bool == true && finishedHealth["active_job"] as? String == "" &&
+                  finishedHealth["external_worker_active"] as? Bool == false,
+                  "Shared API reported idle while the published image still fenced the queue")
+        publicationAPI.stop()
         print("PASS: a published image can finish its history save in the same App session and resume other queued callers")
 
         let presentationDirectory = root.appendingPathComponent("desktop-queue-presentation")
@@ -513,16 +538,6 @@ enum PublicImageJobTests {
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
         let recoveryAPI = LocalAPIController(directory: root.appendingPathComponent("shared-recovery-api"), httpPort: 0)
         defer { recoveryAPI.stop() }
-        func recoveryHealth() async throws -> [String: Any] {
-            var request = URLRequest(url: URL(string: recoveryAPI.httpURL + "/v1/health")!)
-            request.timeoutInterval = 3
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw NativeFailure(message: "Shared recovery health request did not return an HTTP status document")
-            }
-            return status
-        }
         let original = request(live)
         let task = Task { try await live.generate(modelURL: root, request: original, streamingRequest: NativeRequestV2(legacy: original, targetBytes: 10 << 30)) }
         var restored: NativeJobStore?
@@ -555,7 +570,7 @@ enum PublicImageJobTests {
             try check(reopened.busy, "Live worker released admission")
             await recoveryAPI.startShared(store: reopened)
             try check(recoveryAPI.running && recoveryAPI.shared, "Could not start the shared HTTP recovery fixture")
-            let pendingHealth = try await recoveryHealth()
+            let pendingHealth = try await sharedHealth(recoveryAPI)
             await recoveryAPI.refresh()
             try check(pendingHealth["active_job"] as? String == previousWorkerID.uuidString &&
                       pendingHealth["external_worker_active"] as? Bool == true &&
@@ -583,7 +598,7 @@ enum PublicImageJobTests {
         try check(!restored.busy && !restored.workerCleanupPending && restored.storageError == nil &&
                   restored.jobs.first(where: { $0.id == previousWorkerID })?.state == "interrupted",
                   "Successful cleanup retry did not remove its storage error and reopen admission")
-        let settledHealth = try await recoveryHealth()
+        let settledHealth = try await sharedHealth(recoveryAPI)
         await recoveryAPI.refresh()
         try check(settledHealth["active_job"] as? String == "" && settledHealth["external_worker_active"] as? Bool == false &&
                   recoveryAPI.activeJob.isEmpty && !recoveryAPI.externalWorkerActive,
@@ -756,6 +771,10 @@ enum PublicImageJobTests {
                   cleanup.jobs.allSatisfy { $0.state == "cleanup_pending" && $0.supervisedWorker?.exitConfirmed == true } &&
                   cleanup.busy && cleanup.workerCleanupPending && cleanup.storageError != nil,
                   "Reopening did not fence work while confirmed workers' staging files could not be removed")
+        let cleanupAPI = LocalAPIController(directory: cleanup.directory, httpPort: 0)
+        defer { cleanupAPI.stop() }
+        await cleanupAPI.startShared(store: cleanup)
+        let lockedCleanupHealth = try await sharedHealth(cleanupAPI)
         await cleanup.refreshWorkerCleanup()
         let lockedStageBytes = try [earlier, later].map { try Data(contentsOf: $0.temporary) }
         try check(lockedStageBytes == [png, png] && cleanup.busy, "Locked staging bytes changed or the queue reopened early")
@@ -767,10 +786,17 @@ enum PublicImageJobTests {
                   fm.fileExists(atPath: earlier.temporary.path) && !fm.fileExists(atPath: later.stage.path) &&
                   cleanup.busy && cleanup.workerCleanupPending && cleanup.storageError != nil,
                   "An unrelated locked stage prevented saving cleanup of a later unlocked worker")
+        let partialCleanupHealth = try await sharedHealth(cleanupAPI)
         try fm.setAttributes([.immutable: false], ofItemAtPath: earlier.temporary.path)
         await cleanup.refreshWorkerCleanup()
         try check(!cleanup.busy && !cleanup.workerCleanupPending && cleanup.storageError == nil,
                   "Unlocked staging could not be cleaned in the same App session after startup")
+        let clearedCleanupHealth = try await sharedHealth(cleanupAPI)
+        try check([lockedCleanupHealth, partialCleanupHealth].allSatisfy {
+            $0["active_job"] as? String == earlier.job.id.uuidString && $0["external_worker_active"] as? Bool == false
+        } && clearedCleanupHealth["active_job"] as? String == "" && clearedCleanupHealth["external_worker_active"] as? Bool == false,
+                  "Shared API reported idle before cleanup of an exited worker finished")
+        cleanupAPI.stop()
         let cleaned = NativeJobStore(directory: cleanupRoot)
         try check(cleaned.jobs.map(\.id) == [earlier.job.id, later.job.id] && cleaned.jobs.allSatisfy { $0.state == "interrupted" } &&
                   [earlier, later].allSatisfy { !fm.fileExists(atPath: $0.stage.path) && !fm.fileExists(atPath: $0.job.request.output) },
