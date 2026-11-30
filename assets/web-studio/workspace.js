@@ -933,22 +933,27 @@
       const { isCurrent, finish } = trackUpdate(uploadSlot);
       try {
         const items = [];
+        let uploadFailure;
         if (existing) items.push(existing);
         else for (const file of limit === 1 ? files.slice(0, 1) : files) {
           if (!isCurrent()) return;
-          items.push(await upload(file, kind));
+          try { items.push(await upload(file, kind)); }
+          catch (error) { uploadFailure = error; break; }
         }
-        if (!items.length || !isCurrent()) return;
-        if (role) {
-          updates.delete(binding(items[0]));
-          slots[role] = items[0];
-        } else if (limit === 1) {
-          if (draft.refs[0]) updates.delete(binding(draft.refs[0]));
-          draft.refs = items;
-        } else draft.refs = [...draft.refs, ...items].filter((item, index, all) => all.findIndex(row => row.id === item.id) === index).slice(0, limit);
-        initializeInputs(draft);
-        saveDraft(targetPage);
-        if (targetPage === key()) { hideRecentPreview = true; renderComposer(); }
+        if (!isCurrent()) return;
+        if (items.length) {
+          if (role) {
+            updates.delete(binding(items[0]));
+            slots[role] = items[0];
+          } else if (limit === 1) {
+            if (draft.refs[0]) updates.delete(binding(draft.refs[0]));
+            draft.refs = items;
+          } else draft.refs = [...draft.refs, ...items].filter((item, index, all) => all.findIndex(row => row.id === item.id) === index).slice(0, limit);
+          initializeInputs(draft);
+          saveDraft(targetPage);
+          if (targetPage === key()) { hideRecentPreview = true; renderComposer(); }
+        }
+        if (uploadFailure) throw uploadFailure;
       } catch (error) {
         if (isCurrent()) throw error;
       } finally { finish(); }

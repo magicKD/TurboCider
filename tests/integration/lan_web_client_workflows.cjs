@@ -822,6 +822,37 @@ test('generation waits for the replacement reference instead of sending the old 
   assert.deepEqual(submissions[0].media, [replacement.id]);
 });
 
+test('a failed file in a reference batch keeps earlier confirmed uploads in the draft', async t => {
+  const first = { ...own, id: 'first-reference', name: '首张参考图' };
+  const last = { ...own, id: 'second-reference', name: '第二张参考图' };
+  const submissions = [], uploaded = [];
+  const page = await workspace(t, 'create', { submit: request => submissions.push(request) });
+  await page.route('**/api/studio/upload', route => {
+    const name = route.request().headers()['x-turbocider-filename'];
+    uploaded.push(name);
+    if (uploaded.length === 2) return route.fulfill({ status: 415, json: { error: '第二张图片无法读取' } });
+    return route.fulfill({ status: 201, json: name === 'first.png' ? first : last });
+  });
+  await button(page, '修图').click();
+  const input = page.locator('#create input[type=file]');
+  const file = name => ({ name, mimeType: 'image/png', buffer: Buffer.from('isolated fixture') });
+  await input.setInputFiles([file('first.png'), file('second.png')]);
+  await page.getByText('第二张图片无法读取', { exact: true }).waitFor();
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [first.name]);
+
+  await input.setInputFiles(file('second.png'));
+  await page.locator('#create .ref-name').getByText(last.name, { exact: true }).waitFor();
+  assert.deepEqual(uploaded, ['first.png', 'second.png', 'second.png']);
+  await prompt(page).fill('保留第一张的人脸，匹配第二张的色彩');
+  await page.reload();
+  await prompt(page).waitFor();
+  assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [first.name, last.name]);
+  const posted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await posted;
+  assert.deepEqual(submissions[0].media, [first.id, last.id]);
+});
+
 test('saving cache retention does not overwrite a newer choice equal to the old device value', async t => {
   let saved = 30, release;
   const pending = new Promise(resolve => { release = resolve; });
