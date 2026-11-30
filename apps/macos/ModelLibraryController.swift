@@ -305,6 +305,7 @@ enum LibraryTool {
     }
     func refresh(studio: StudioState, migrate: Bool = false) {
         perform { [self] in
+            let workspace = studio.workspaceResetID
             let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"]))
             updateRoot(location["root"] ?? root)
             if migrate {
@@ -368,11 +369,27 @@ enum LibraryTool {
             }
             try await readIndex()
             // Keep explicit draft choices. New installations fill missing entries only.
-            for item in installations {
+            let currentPaths = studio.libraryModelPaths
+            let candidates = installations.filter { item in
                 // Downloading a component or an unsupported GGUF is not activation.
                 // Existing explicit paths remain available; new managed downloads
                 // fill missing draft paths only after a complete file inspection.
-                if item.repository != nil && inspection(modelID: item.modelID, path: item.path)?.status != "files_present" { continue }
+                (currentPaths[item.modelID] ?? "").isEmpty &&
+                    (item.repository == nil || inspection(modelID: item.modelID, path: item.path)?.status == "files_present")
+            }
+            guard !candidates.isEmpty else { return }
+            let available = try await Self.fileIO {
+                try candidates.filter { item in
+                    try Task.checkCancellation()
+                    guard FileManager.default.isReadableFile(atPath: item.path) else { return false }
+                    let file = URL(fileURLWithPath: item.path).resolvingSymlinksInPath()
+                    guard let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]) else { return false }
+                    return values.isDirectory == true ||
+                        (UpscaleVariant.from(modelID: item.modelID) != nil && values.isRegularFile == true)
+                }
+            }
+            guard studio.workspaceResetID == workspace, !studio.imageInputsBusy else { return }
+            for item in available where (studio.libraryModelPaths[item.modelID] ?? "").isEmpty {
                 studio.applyLibraryInstallation(item, replace: false)
             }
         }

@@ -377,7 +377,61 @@ import Darwin
         print("PASS: repaired Tiny and Pruna VAE paths take precedence, persist through App selection, and fall back when missing")
     }
 
+    private static func refreshSkipsUnavailableInstallations(directory: URL) async throws {
+        let root = directory.appendingPathComponent("moved-installations")
+        let store = try LibraryStore(root: root)
+        let modelID = "seedvr2-3b"
+        let fm = FileManager.default
+        let header = Data(#"{"weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.utf8)
+        var length = UInt64(header.count).littleEndian
+        var tensor = withUnsafeBytes(of: &length) { Data($0) }
+        tensor.append(header)
+        tensor.append(contentsOf: [0, 0])
+        func register(_ name: String) throws -> LibraryInstallation {
+            let folder = directory.appendingPathComponent(name)
+            for path in ["diffusion_models/seedvr2_3b_fp16.safetensors", "vae/seedvr2_ema_vae_fp16.safetensors"] {
+                let file = folder.appendingPathComponent(path)
+                try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try tensor.write(to: file)
+            }
+            return try store.register(modelID: modelID, path: folder, validateFiles: true)
+        }
+        let missing = try register("removed-seedvr2-path")
+        let replaced = try register("replaced-seedvr2-path")
+        try fm.moveItem(at: URL(fileURLWithPath: missing.path), to: directory.appendingPathComponent("offline-seedvr2-copy"))
+        let relocated = directory.appendingPathComponent("relocated-seedvr2")
+        let oldFile = URL(fileURLWithPath: replaced.path)
+        try fm.moveItem(at: oldFile, to: relocated)
+        let userFile = Data("A file at a former model path".utf8)
+        try userFile.write(to: oldFile)
+        let ready = try store.register(modelID: modelID, path: relocated, validateFiles: true)
+
+        let previous = getenv("TURBOCIDER_MODEL_LIBRARY").map { String(cString: $0) }
+        setenv("TURBOCIDER_MODEL_LIBRARY", store.root.path, 1)
+        defer {
+            if let previous { setenv("TURBOCIDER_MODEL_LIBRARY", previous, 1) }
+            else { unsetenv("TURBOCIDER_MODEL_LIBRARY") }
+        }
+        let studioDirectory = directory.appendingPathComponent("fresh-moved-model-studio")
+        let studio = StudioState(directory: studioDirectory, models: [])
+        studio.draft.modelPaths[modelID] = nil
+        let controller = ModelLibraryController(root: store.root)
+        controller.refresh(studio: studio)
+        try await wait("refresh registered paths after moving a model", timeout: .seconds(10)) { !controller.busy }
+        try check(studio.draft.modelPaths[modelID] == ready.path &&
+                  StudioState(directory: studioDirectory, models: []).draft.modelPaths[modelID] == ready.path,
+                  "A stale registered location shadowed a relocated model on the first refresh")
+        try check(controller.installations.map(\.id) == [missing.id, replaced.id, ready.id] && Data(contentsOf: oldFile) == userFile,
+                  "Refresh changed existing registrations or the file at the former model location")
+        studio.draft.modelPaths[modelID] = missing.path
+        controller.refresh(studio: studio)
+        try await wait("refresh without overwriting explicit model selection", timeout: .seconds(10)) { !controller.busy }
+        try check(studio.draft.modelPaths[modelID] == missing.path, "Refresh overrode an explicit model selection")
+        print("PASS: first refresh skips unavailable registrations, persists the reachable model, and preserves explicit selections")
+    }
+
     static func run(directory: URL) async throws {
+        try await refreshSkipsUnavailableInstallations(directory: directory)
         try await pinnedVAERepairUsesLatest(directory: directory)
         let root = directory.appendingPathComponent("fixture-library")
         let a = URL(fileURLWithPath: "/fixture/a.safetensors"), b = URL(fileURLWithPath: "/fixture/b.safetensors")
