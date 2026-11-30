@@ -2075,15 +2075,15 @@
   }
 
   async function loadCatalog(force = false) {
-    const workspace = getSession()?.workspace;
+    const session = getSession(), workspace = session?.workspace;
     if (catalog && catalogWorkspace === workspace && !force) return catalog;
-    if (catalogPromise?.workspace === workspace) return catalogPromise.value;
+    if (catalogPromise && catalogPromise.session === session) return catalogPromise.value;
     const value = studio('catalog');
-    const pending = { value, workspace };
+    const pending = { value, session };
     catalogPromise = pending;
     try {
       const data = await value;
-      if (getSession()?.workspace === workspace) { catalog = data; catalogWorkspace = workspace; }
+      if (getSession() === session && catalogPromise === pending) { catalog = data; catalogWorkspace = workspace; }
       return data;
     } finally { if (catalogPromise === pending) catalogPromise = null; }
   }
@@ -2179,6 +2179,7 @@
   }
 
   async function openPage({ name, parameter }) {
+    const session = getSession();
     const previousScope = page === 'jobs' ? jobScope : 'own';
     if (page !== name || (name === 'template' && templateID !== parameter)) hideRecentPreview = false;
     if (page === 'library' && name !== 'library') libraryScopeVersion++;
@@ -2188,9 +2189,8 @@
       const composer = composerPages.includes(name);
       if (composer || name === 'models') {
         if (!catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
-        const workspace = getSession()?.workspace;
         await loadCatalog();
-        if (page !== name || getSession()?.workspace !== workspace) return;
+        if (page !== name || getSession() !== session) return;
       }
       if (composer) { renderComposer(); await refreshJobs(); }
       else if (name === 'apps') await renderApps();
@@ -2199,7 +2199,7 @@
       else if (name === 'models') { showModels(parameter); await refreshDevices(); }
       else if (name === 'settings') { showSettings(); await refreshDevices(); }
     } catch (error) {
-      if (getSession() && page === name) toast(error.message || '无法加载工作台。', true);
+      if (session && getSession() === session && page === name) toast(error.message || '无法加载工作台。', true);
     }
   }
 
@@ -2220,7 +2220,7 @@
       (drafts.preserved ??= {})[target] = pending.preserved;
       savedDraftVersions.set(target, pending.savedVersion);
     }
-    jobs = []; devices = null; catalog = null; canvasTask = null; hideRecentPreview = false; busyToken = null;
+    jobs = []; devices = null; catalog = catalogPromise = null; canvasTask = null; hideRecentPreview = false; busyToken = null;
     jobScope = libraryScope = 'own'; jobFilter = 'all'; scopeVersion++;
     appsRequest++;
     jobRows.clear(); $('job-list').replaceChildren();

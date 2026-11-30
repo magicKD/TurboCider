@@ -35,7 +35,7 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
       case '/api/apps': return route.fulfill({ json: await readApps?.() ?? [] });
       case '/api/studio/catalog':
         return route.fulfill(catalogUnavailable?.() ? { status: 503, json: { error: '模型目录暂不可读取' } }
-          : { json: readCatalog?.() ?? additionalCatalog });
+          : { json: await readCatalog?.() ?? additionalCatalog });
       case '/api/studio/jobs':
         return route.fulfill({ json: readJobs?.(url) ?? { items: [job], busy: false, queued: 0 } });
       case '/api/studio/device': return route.fulfill(await readDevice?.() ?? { json: { cacheDays: 7, download: false } });
@@ -956,6 +956,50 @@ test('a delayed error from an earlier connection leaves the reconnected workspac
   assert.equal(await oldResponse, 401);
   assert.equal(await page.evaluate(() => TC.getSession()?.workspace), 'delayed-error-b');
   await prompt(page).fill('已恢复连接的草稿');
+});
+
+test('reconnecting the same workspace refreshes the model catalog independently of its earlier request', async t => {
+  const oldModel = { ...catalog.models[0], name: '旧连接里的模型' };
+  const newModel = { ...catalog.models[0], name: '重连后的模型' };
+  let sessions = 0, reads = 0, beginOldRead, releaseOldRead;
+  const firstRead = new Promise(resolve => { beginOldRead = resolve; });
+  const pending = new Promise(resolve => { releaseOldRead = resolve; });
+  t.after(releaseOldRead);
+  const page = await workspace(t, 'models', {
+    readSession: () => { sessions++; return { state: 'ready', workspace: 'same-model-workspace', canManage: true }; },
+    async readCatalog() {
+      if (++reads === 1) {
+        beginOldRead();
+        await pending;
+        return { ...catalog, models: [oldModel] };
+      }
+      return { ...catalog, models: [newModel] };
+    }
+  });
+  await firstRead;
+  await page.route('**/api/studio/jobs?summary=1', route => sessions === 1
+    ? route.fulfill({ status: 401, json: { error: '连接失效' } })
+    : route.fulfill({ json: { busy: false, queued: 0 } }));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const reconnect = button(page, '重试连接');
+  await reconnect.waitFor();
+  const current = page.getByText(newModel.name, { exact: true });
+  const old = page.getByText(oldModel.name, { exact: true });
+  try {
+    await reconnect.click();
+    await current.waitFor({ timeout: 1500 }).catch(error => { if (error.name !== 'TimeoutError') throw error; });
+    assert.deepEqual({ sessions, reads, current: await current.isVisible() }, { sessions: 2, reads: 2, current: true });
+  } catch (error) { releaseOldRead(); throw error; }
+
+  const stale = page.waitForResponse(response => response.url().endsWith('/api/studio/catalog'));
+  releaseOldRead();
+  await (await stale).finished();
+  await page.locator('.rail [data-nav=settings]').click();
+  await page.getByRole('heading', { name: '当前连接', exact: true }).waitFor();
+  await page.locator('.rail [data-nav=models]').click();
+  await current.waitFor();
+  assert.equal(reads, 2);
+  assert.equal(await old.count(), 0);
 });
 
 test('a failed gallery load after reconnect cannot expose the previous workspace media', async t => {
