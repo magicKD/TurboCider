@@ -201,6 +201,7 @@ private final class ProgressProbe: @unchecked Sendable {
         }
         let client = HubClient(provider: .huggingface, testEndpoint: endpoint)
         let downloader = LibraryDownloader(store: store, client: client)
+        try await downloadRequiresCurrentPreview(client: client, root: root)
         let slowSnapshot = try await client.snapshot(repository: "test/slow")
         guard let slowFile = slowSnapshot.files.first else { throw LibraryFailure(message: "Slow fixture is empty") }
         let progressProbe = ProgressProbe()
@@ -374,6 +375,37 @@ private final class ProgressProbe: @unchecked Sendable {
         }
         try check(stripped, "Credentials leaked to the CDN redirect")
         print("PASS: MS traversal, HF pinned pagination, shared-component skip, cross-provider hard-link dedup, FLUX inspection/reuse, Qwen BF16/GGUF and offline pinned Turbo ConvRot catalog, explicit supplement selection, mapped component hardlinks/provenance/roundtrip/collisions, integrity errors, cancellation, redirect credentials")
+    }
+
+    private static func downloadRequiresCurrentPreview(client: HubClient, root: URL) async throws {
+        let store = try LibraryStore(root: root.appendingPathComponent("preview-library"))
+        let downloader = LibraryDownloader(store: store, client: client)
+        let request = LibraryDownloadRequest(modelID: "fixture", repository: "test/rotating", provider: .huggingface)
+        func approved(_ preview: LibraryDownloadPlan) throws -> LibraryDownloadRequest {
+            let selected = try request.subset(include: ["weights.bin"])
+            guard var body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(selected)) as? [String: Any] else {
+                throw LibraryFailure(message: "Missing encoded download request")
+            }
+            body["expectedFiles"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preview.files))
+            return try JSONDecoder().decode(LibraryDownloadRequest.self, from: JSONSerialization.data(withJSONObject: body))
+        }
+        let first = try await downloader.plan(request)
+        do {
+            _ = try await downloader.install(approved(first))
+            throw LibraryFailure(message: "Download silently installed a different repository revision than the approved preview")
+        } catch let error as LibraryFailure where error.message.contains("请重新预览") {}
+        guard try store.read().installations.isEmpty else { throw LibraryFailure(message: "Stale preview created an installation") }
+
+        let fresh = try await downloader.plan(request)
+        guard first.snapshot.revision != fresh.snapshot.revision, first.files.first?.sha256 != fresh.files.first?.sha256 else {
+            throw LibraryFailure(message: "The rotating repository fixture did not change content")
+        }
+        let installed = try await downloader.install(approved(fresh))
+        let weights = URL(fileURLWithPath: installed.path).appendingPathComponent("weights.bin")
+        guard installed.revision == fresh.snapshot.revision, try Data(contentsOf: weights) == Data("preview-weight-v2".utf8) else {
+            throw LibraryFailure(message: "Refreshing the preview did not install its now-approved version")
+        }
+        print("PASS: changed repository revision requires a fresh preview before transfer or installation")
     }
 
     private static func interruptedDownload(_ mode: String, endpoint: URL, root: URL) async throws {

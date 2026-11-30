@@ -16,6 +16,8 @@ WEIGHTS = b'tiny-fixture-weights' * 32
 SLOW = b'x' * 131072
 SUPPLEMENT = b'{"tokenizer_fixture":true}'
 REVISION = 'a' * 40
+UPDATED_REVISION = 'b' * 40
+ROTATING_PAYLOADS = {REVISION: b'preview-weight-v1', UPDATED_REVISION: b'preview-weight-v2'}
 COUNTS = {}
 INTERRUPTED_FILES = {'1-verified.bin': CONFIG, '2-unverified.bin': WEIGHTS}
 
@@ -65,9 +67,14 @@ class Handler(BaseHTTPRequestHandler):
         path, query = parsed.path, parse_qs(parsed.query)
         COUNTS[path] = COUNTS.get(path, 0) + 1
         if path.endswith('/revision/main'):
+            if path.startswith('/api/models/test/rotating/') and COUNTS[path] > 1:
+                return self.reply({'sha': UPDATED_REVISION})
             return self.reply({'sha': REVISION})
         if '/tree/' in path:
             repo = path.split('/')[4]
+            if repo == 'rotating':
+                data = ROTATING_PAYLOADS[path.split('/')[-1]]
+                return self.reply([{'type': 'file', 'path': 'weights.bin', 'size': len(data), 'lfs': {'oid': sha(data)}}])
             if repo == 'interrupted':
                 return self.reply([{'type': 'file', 'path': name, 'size': len(data), 'lfs': {'oid': sha(data)}}
                                    for name, data in INTERRUPTED_FILES.items()])
@@ -106,6 +113,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith('/test/flux/resolve/'):
             return self.reply(FLUX_FILES[name])
+        if path.startswith('/test/rotating/resolve/'):
+            return self.reply(ROTATING_PAYLOADS[path.split('/')[4]])
         if path.startswith('/test/interrupted/resolve/'):
             return self.reply(INTERRUPTED_FILES[name])
         if name.startswith('text_encoder/'):
@@ -177,6 +186,8 @@ def main(binary=ROOT / 'build/native/turbocider-hub-tests'):
             subprocess.run([str(binary), endpoint, temporary], check=True)
         assert COUNTS.get(f'/test/tiny/resolve/{REVISION}/weights.bin', 0) == 0, COUNTS
         assert COUNTS.get(f'/test/repair/resolve/{REVISION}/weights.bin', 0) == 2, COUNTS
+        assert COUNTS.get(f'/test/rotating/resolve/{REVISION}/weights.bin', 0) == 0, COUNTS
+        assert COUNTS.get(f'/test/rotating/resolve/{UPDATED_REVISION}/weights.bin', 0) == 1, COUNTS
         assert sum(COUNTS.get(f'/test/flux/resolve/{REVISION}/{component}/model.safetensors', 0)
                    for component in ('transformer', 'text_encoder', 'vae')) == 1, COUNTS
         assert not any(repo in path for path in COUNTS for repo in ('Qwen-Image-2.1', 'RelayVSR')), COUNTS

@@ -248,8 +248,13 @@ struct ModelDownloadView: View {
         catch { localError = error.localizedDescription }
     }
     private func startDownload() {
+        guard let plan else { return }
         localError = nil
-        do { library.download(try request(include: selectedPaths.sorted()), studio: studio) }
+        do {
+            var approved = try request(include: selectedPaths.sorted())
+            approved.expectedFiles = plan.files.filter { selectedPaths.contains($0.path) }
+            library.download(approved, studio: studio)
+        }
         catch { localError = error.localizedDescription }
     }
     private var zImageOptions: some View {

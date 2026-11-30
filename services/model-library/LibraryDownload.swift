@@ -22,6 +22,8 @@ struct LibraryDownloadRequest: Codable, Sendable {
     var destinations: [String: String] = [:]
     /// Resolve the selected files against an immutable entry in the built-in catalog.
     var pinnedVariantID: String?
+    /// File metadata shown in a user-approved preview, when one was required.
+    var expectedFiles: [HubFile]? = nil
     init(modelID: String, repository: String, provider: HubProvider = .modelscope,
          revision: String? = nil, name: String? = nil, include: [String] = [], components: [String: LibraryComponent] = [:],
          supplements: [LibrarySupplement] = [], destinations: [String: String] = [:], pinnedVariantID: String? = nil) {
@@ -32,7 +34,7 @@ struct LibraryDownloadRequest: Codable, Sendable {
         self.pinnedVariantID = pinnedVariantID
     }
     private enum CodingKeys: String, CodingKey {
-        case modelID, repository, provider, revision, name, include, components, supplements, destinations, pinnedVariantID
+        case modelID, repository, provider, revision, name, include, components, supplements, destinations, pinnedVariantID, expectedFiles
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -46,6 +48,7 @@ struct LibraryDownloadRequest: Codable, Sendable {
         supplements = try c.decodeIfPresent([LibrarySupplement].self, forKey: .supplements) ?? []
         destinations = try c.decodeIfPresent([String: String].self, forKey: .destinations) ?? [:]
         pinnedVariantID = try c.decodeIfPresent(String.self, forKey: .pinnedVariantID)
+        expectedFiles = try c.decodeIfPresent([HubFile].self, forKey: .expectedFiles)
     }
 
     /// Narrow a preset to explicit source paths. Never turn an empty selection
@@ -63,6 +66,7 @@ struct LibraryDownloadRequest: Codable, Sendable {
         }
         var result = self
         result.include = Array(Set(selected)).sorted()
+        result.expectedFiles = expectedFiles?.filter { contains($0.path) }
         result.destinations = destinations.filter { contains($0.key) }
         result.supplements = supplements.compactMap { original in
             var supplement = original
@@ -163,6 +167,9 @@ struct LibraryDownloader: Sendable {
             guard allFiles.contains(where: { $0.path == prefix || (prefix.hasSuffix("/") && $0.path.hasPrefix(prefix)) }) || request.components.keys.contains(where: { prefix == $0 || prefix == $0 + "/" }) else {
                 throw LibraryFailure(message: "Required repository path is missing: \(prefix)")
             }
+        }
+        if let expected = request.expectedFiles, selected != expected {
+            throw LibraryFailure(message: "下载文件或版本与预览不一致，请重新预览后下载。")
         }
         var cached: Int64 = 0, missing: Int64 = 0
         var missingBlobs: [String: Set<Int64>] = [:]

@@ -8,7 +8,7 @@ enum HubProvider: String, Codable, Sendable, CaseIterable {
     var defaultRevision: String { self == .modelscope ? "master" : "main" }
 }
 
-struct HubFile: Codable, Sendable {
+struct HubFile: Codable, Equatable, Sendable {
     var path: String
     var size: Int64
     var sha256: String?
