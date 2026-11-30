@@ -423,7 +423,7 @@ struct ModelLibraryView: View {
                                             }
                                         }
                                     }
-                                        .disabled(store.busy || store.resolvingAcceleration || studio.imageInputsBusy || library.busy || studio.draft.modelPaths[item.id] == installation.path || (installation.repository == nil && library.inspection(modelID: item.id, path: installation.path)?.status == "incomplete"))
+                                        .disabled(store.busy || store.resolvingAcceleration || studio.imageInputsBusy || library.busy || studio.draft.modelPaths[item.id] == installation.path)
                                     if ["z-image-turbo", "flux2-klein-4b", "flux2-klein-9b"].contains(item.id) {
                                         Button("校验文件") {
                                             Task {

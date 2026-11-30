@@ -400,7 +400,8 @@ import Darwin
         }
         let missing = try register("removed-seedvr2-path")
         let replaced = try register("replaced-seedvr2-path")
-        try fm.moveItem(at: URL(fileURLWithPath: missing.path), to: directory.appendingPathComponent("offline-seedvr2-copy"))
+        let movedCopy = directory.appendingPathComponent("offline-seedvr2-copy")
+        try fm.moveItem(at: URL(fileURLWithPath: missing.path), to: movedCopy)
         let relocated = directory.appendingPathComponent("relocated-seedvr2")
         let oldFile = URL(fileURLWithPath: replaced.path)
         try fm.moveItem(at: oldFile, to: relocated)
@@ -430,6 +431,34 @@ import Darwin
         try await wait("refresh without overwriting explicit model selection", timeout: .seconds(10)) { !controller.busy }
         try check(studio.draft.modelPaths[modelID] == missing.path, "Refresh overrode an explicit model selection")
         print("PASS: first refresh skips unavailable registrations, persists the reachable model, and preserves explicit selections")
+
+        studio.draft.modelPaths[modelID] = ready.path
+        func useOldRegistration() {
+            controller.useInstallation(modelID: modelID, path: missing.path, studio: studio) {
+                studio.applyLibraryInstallation(missing, replace: true)
+            }
+        }
+        useOldRegistration()
+        try await wait("validate the moved external registration before selecting it") { !controller.busy }
+        try check(studio.draft.modelPaths[modelID] == ready.path && controller.message?.contains("已移动") == true,
+                  "Explicitly using a missing external registration replaced the healthy model path")
+
+        let oldPath = URL(fileURLWithPath: missing.path)
+        try fm.moveItem(at: movedCopy, to: oldPath)
+        let requiredWeight = oldPath.appendingPathComponent("vae/seedvr2_ema_vae_fp16.safetensors")
+        try fm.removeItem(at: requiredWeight)
+        useOldRegistration()
+        try await wait("validate a partly restored external model") { !controller.busy }
+        try check(studio.draft.modelPaths[modelID] == ready.path &&
+                  controller.message?.contains("vae/seedvr2_ema_vae_fp16.safetensors") == true,
+                  "A partially restored registration replaced the healthy model path")
+        try tensor.write(to: requiredWeight)
+        useOldRegistration()
+        try await wait("retry selection after restoring the required model file") { !controller.busy }
+        try check(studio.draft.modelPaths[modelID] == missing.path &&
+                  StudioState(directory: studioDirectory, models: []).draft.modelPaths[modelID] == missing.path &&
+                  controller.message == nil, "A repaired external registration could not be picked and persisted")
+        print("PASS: explicit selection checks externally registered files and permits retry after repair")
     }
 
     static func run(directory: URL) async throws {

@@ -229,14 +229,15 @@ enum LibraryTool {
     func useInstallation(modelID: String, path: String, studio: StudioState, checkSelectedFolder: Bool = false,
                          select: @escaping () -> Void) {
         guard !busy, !studio.imageInputsBusy else { return }
-        // Downloaded registrations can represent an intentionally partial set of
-        // files. The last inspection is in memory and may predate file changes.
-        guard checkSelectedFolder || installations.contains(where: { $0.modelID == modelID && $0.path == path && $0.repository != nil }) else {
+        let downloaded = installations.contains { $0.modelID == modelID && $0.path == path && $0.repository != nil }
+        // Core ML upscalers can be individual files and are checked at registration.
+        guard checkSelectedFolder || downloaded || UpscaleVariant.from(modelID: modelID) == nil else {
             select()
             return
         }
         perform { [self] in
-            try await validateInstallation(modelID: modelID, path: path, studio: studio, allowUnsupported: checkSelectedFolder)
+            try await validateInstallation(modelID: modelID, path: path, studio: studio,
+                                           allowUnsupported: checkSelectedFolder || !downloaded)
             select()
         }
     }
