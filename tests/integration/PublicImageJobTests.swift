@@ -631,6 +631,44 @@ enum PublicImageJobTests {
                   "A durably requested cancellation became interrupted after the worker exited and the App reopened")
         print("PASS: repeat App restart preserves requested cancellation until the worker exits")
 
+        let embeddedRecovery = root.appendingPathComponent("restart-embedded-cancellation")
+        let embeddedHistory = embeddedRecovery.appendingPathComponent("jobs.json")
+        try fm.createDirectory(at: embeddedRecovery, withIntermediateDirectories: true)
+        var embedded = NativeRequest(prompt: "embedded fixture", output: embeddedRecovery.appendingPathComponent("upscaled.png").path)
+        embedded.model = "real-esrgan-x2plus"; embedded.operation = "image.upscale"
+        var stagedVideo = NativeRequest(prompt: "worker fixture", output: embeddedRecovery.appendingPathComponent("staged.mp4").path)
+        stagedVideo.model = "ltx-2.5-distilled"; stagedVideo.operation = "video.generate"
+        stagedVideo.width = 64; stagedVideo.height = 64; stagedVideo.frames = 9
+        stagedVideo.residency = "component_staged"
+        var streamingVideo = stagedVideo
+        streamingVideo.output = embeddedRecovery.appendingPathComponent("streamed.mp4").path
+        streamingVideo.residency = "streamed"
+        func savedCancellation(_ request: NativeRequest, state: String = "cancelling",
+                               intent: NativeRequestV2? = nil) throws -> NativeJob {
+            let requestJSON = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+            let streamingJSON = try intent.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+            return NativeJob(id: UUID(), createdAt: Date(), request: request, state: state, phase: "prepare",
+                completed: 0, total: 1, elapsed: 0, publicStreamingIntentJSON: streamingJSON, automationRequestJSON: requestJSON)
+        }
+        let cancelledEmbedded = try savedCancellation(embedded)
+        let interruptedEmbedded = try savedCancellation(embedded, state: "running")
+        let unconfirmedVideos = [try savedCancellation(stagedVideo),
+                                 try savedCancellation(streamingVideo, intent: NativeRequestV2(legacy: streamingVideo, targetBytes: 8 << 30))]
+        try JSONEncoder().encode([cancelledEmbedded, interruptedEmbedded] + unconfirmedVideos).write(to: embeddedHistory)
+        let reopenedEmbedded = NativeJobStore(directory: embeddedRecovery)
+        let interruptedIDs = Set([interruptedEmbedded.id] + unconfirmedVideos.map(\.id))
+        try check(Set(reopenedEmbedded.jobs.filter { $0.state == "interrupted" }.map(\.id)).isSuperset(of: interruptedIDs),
+                  "Recovery claimed a cancellation that had not been requested or a worker exit that was not confirmed")
+        let cancellationStatus = try await LocalAPIQueue(store: reopenedEmbedded).call(["action": "status", "id": cancelledEmbedded.id.uuidString])
+        try check(!reopenedEmbedded.busy && cancellationStatus["state"] as? String == "cancelled" && cancellationStatus["result"] == nil,
+                  "A persisted embedded cancellation reopened as interrupted")
+        let persistedEmbedded = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: embeddedHistory))
+        let secondEmbedded = NativeJobStore(directory: embeddedRecovery)
+        try check(persistedEmbedded.first(where: { $0.id == cancelledEmbedded.id })?.phase == "cancelled" &&
+                  secondEmbedded.jobs.first(where: { $0.id == cancelledEmbedded.id })?.state == "cancelled" &&
+                  !fm.fileExists(atPath: embedded.output), "Recovered embedded cancellation was not durable")
+        print("PASS: embedded cancellation survives repeated App restart and is visible to the shared API")
+
         for (mode, started, exitConfirmed) in [("never-started", false, false), ("unknown-launch", true, false),
                                                 ("confirmed-exit", true, true)] {
             let folder = root.appendingPathComponent(mode)

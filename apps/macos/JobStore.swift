@@ -334,7 +334,8 @@ final class NativeJobStore: ObservableObject {
             let file = directory.appendingPathComponent("jobs.json")
             if FileManager.default.fileExists(atPath: file.path) {
                 jobs = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: file))
-                for i in jobs.indices where !jobs[i].isTerminal {
+                let unfinished = jobs.indices.filter { !jobs[$0].isTerminal }
+                for i in unfinished {
                     if jobs[i].state == "cancelling" {
                         jobs[i].supervisedWorker?.cancellationRequested = true
                     }
@@ -371,13 +372,15 @@ final class NativeJobStore: ObservableObject {
                         finishRecoveredJob(at: i, interruptedMessage: "上次运行已中断，可复用参数重新生成。")
                     }
                 }
-                do {
-                    try persist()
-                } catch {
-                    // The recovered records can be saved again without rereading history.
-                    historyStorageError = error.localizedDescription
-                    workerCleanupPending = true; busy = true
-                    sessionState = "历史任务恢复尚未保存 · 存储恢复后请检查清理状态"
+                if !unfinished.isEmpty {
+                    do {
+                        try persist()
+                    } catch {
+                        // The recovered records can be saved again without rereading history.
+                        historyStorageError = error.localizedDescription
+                        workerCleanupPending = true; busy = true
+                        sessionState = "历史任务恢复尚未保存 · 存储恢复后请检查清理状态"
+                    }
                 }
             }
         } catch {
@@ -454,7 +457,12 @@ final class NativeJobStore: ObservableObject {
     }
 
     private func finishRecoveredJob(at index: Int, interruptedMessage: String) {
-        if jobs[index].supervisedWorker?.cancellationRequested == true {
+        let job = jobs[index]
+        let usesLTXWorker = LTXWorker.accepts(job.request) ||
+            (job.request.model == "ltx-2.5-distilled" && job.publicStreamingIntentJSON != nil)
+        // Exiting the App stops embedded work. A disposable LTX process has no recorded exit here.
+        let embeddedCancellation = job.state == "cancelling" && job.supervisedWorker == nil && !usesLTXWorker
+        if job.supervisedWorker?.cancellationRequested == true || embeddedCancellation {
             jobs[index].state = "cancelled"
             jobs[index].phase = "cancelled"
             jobs[index].error = nil

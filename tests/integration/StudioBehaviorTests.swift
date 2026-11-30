@@ -51,6 +51,7 @@ struct StudioBehaviorTests {
             else { unsetenv("TURBOCIDER_MODEL_LIBRARY") }
         }
         defer { try? FileManager.default.removeItem(at: root) }
+        try verifyCompletedHistoryStartup(root: root)
         try verifyCreationReturn(directory: root.appendingPathComponent("creation-return"))
         let poisoned = NativeJobStore(directory: root.appendingPathComponent("poisoned-store"))
         try check(!poisoned.recordProcessQuarantine(NativeFailure(message: "ordinary failure")), "Ordinary errors must remain retryable")
@@ -893,6 +894,32 @@ struct StudioBehaviorTests {
     }
 
     /// Request/preflight coverage without model loading or AppKit image-provider services.
+    @MainActor private static func verifyCompletedHistoryStartup(root: URL) throws {
+        let manager = FileManager.default
+        for locked in [true, false] {
+            let directory = root.appendingPathComponent(locked ? "locked-ended-history" : "ended-history")
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let history = directory.appendingPathComponent("jobs.json")
+            let job = NativeJob(id: UUID(), createdAt: Date(),
+                                request: NativeRequest(prompt: "Previously cancelled", output: directory.appendingPathComponent("output.png").path),
+                                state: "cancelled", phase: "cancelled", completed: 1, total: 4, elapsed: 1)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let original = try encoder.encode([job])
+            try original.write(to: history)
+            if locked { try manager.setAttributes([.immutable: true], ofItemAtPath: history.path) }
+            defer { if locked { try? manager.setAttributes([.immutable: false], ofItemAtPath: history.path) } }
+            let reopened = NativeJobStore(directory: directory)
+            guard reopened.jobs.map(\.id) == [job.id], !reopened.busy, !reopened.workerCleanupPending, reopened.storageError == nil else {
+                throw NativeFailure(message: "Startup attempted to rewrite a locked history with only finished jobs")
+            }
+            guard try Data(contentsOf: history) == original else {
+                throw NativeFailure(message: "Startup rewrote unchanged task history")
+            }
+        }
+        print("PASS: startup reads terminal-only history without rewriting it or fencing the idle queue")
+    }
+
     private static func verifyWorkspaceJobStatus() throws {
         let imageModel = "flux2-klein-4b"
         let videoModel = "ltx-2.5-distilled"
