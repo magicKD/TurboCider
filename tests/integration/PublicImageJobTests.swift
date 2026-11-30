@@ -292,26 +292,35 @@ enum PublicImageJobTests {
         try restored.enqueueGenerationJobs([retry])
         try restored.cancelGeneration(retry.id)
         try check(!fm.fileExists(atPath: original.output), "Cancelled worker published output")
-        for started in [false, true] {
-            let folder = root.appendingPathComponent(started ? "unknown-launch" : "never-started")
+        for (mode, started, exitConfirmed) in [("never-started", false, false), ("unknown-launch", true, false),
+                                                ("confirmed-exit", true, true)] {
+            let folder = root.appendingPathComponent(mode)
             try fm.createDirectory(at: folder.appendingPathComponent("outputs"), withIntermediateDirectories: true)
             var pendingRequest = NativeRequest(prompt: "pending", output: folder.appendingPathComponent("outputs/final.png").path)
             pendingRequest.model = "z-image-turbo"
             let staging = folder.appendingPathComponent("outputs/.tc-image-staging-\(UUID())")
             try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+            let stagedOutput = staging.appendingPathComponent("output.png")
+            try png.write(to: stagedOutput)
             let reference = PublicImageWorker.Reference(requestID: UUID(), requestDigest: String(repeating: "a", count: 64),
-                runtimeFingerprint: NativeEngine.runtimeBuildIdentity(), stagedOutput: staging.appendingPathComponent("output.png").path,
-                started: started, exitConfirmed: false)
-            let job = NativeJob(id: UUID(), createdAt: Date(), request: pendingRequest, state: "preparing", phase: "prepare",
+                runtimeFingerprint: NativeEngine.runtimeBuildIdentity(), stagedOutput: stagedOutput.path,
+                started: started, exitConfirmed: exitConfirmed)
+            let job = NativeJob(id: UUID(), createdAt: Date(), request: pendingRequest,
+                state: exitConfirmed ? "running" : "preparing", phase: "prepare",
                 completed: 0, total: 1, elapsed: 0, publicWorker: reference)
             try JSONEncoder().encode([job]).write(to: folder.appendingPathComponent("jobs.json"))
             let recovered = NativeJobStore(directory: folder)
-            try check(recovered.busy == started && recovered.workerCleanupPending == started, "Missing-journal launch state misclassified")
-            try check(recovered.jobs[0].state == (started ? "cleanup_pending" : "interrupted"), "Unconfirmed launch reported terminal")
+            let waitingForExit = started && !exitConfirmed
+            try check(recovered.busy == waitingForExit && recovered.workerCleanupPending == waitingForExit,
+                      "Worker startup recovery state misclassified: \(mode)")
+            try check(recovered.jobs[0].state == (waitingForExit ? "cleanup_pending" : "interrupted"),
+                      "Worker startup recovery stored the wrong job state: \(mode)")
             await recovered.refreshWorkerCleanup()
-            try check(recovered.busy == started, "Unknown journal unblocked on refresh")
-            try check(fm.fileExists(atPath: staging.path) == started, "Unsafe or missing staging cleanup")
+            try check(recovered.busy == waitingForExit, "Unknown journal unblocked on refresh")
+            try check(fm.fileExists(atPath: staging.path) == waitingForExit, "Unsafe or missing staging cleanup: \(mode)")
+            try check(!fm.fileExists(atPath: pendingRequest.output), "Recovery published an unverified worker image: \(mode)")
         }
+        print("PASS: restart cleans staged pictures after confirmed worker exit and preserves unconfirmed staging")
         let corrupt = root.appendingPathComponent("corrupt-history")
         try fm.createDirectory(at: corrupt, withIntermediateDirectories: true)
         let bytes = Data("broken history".utf8)

@@ -328,17 +328,20 @@ final class NativeJobStore: ObservableObject {
             if FileManager.default.fileExists(atPath: file.path) {
                 jobs = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: file))
                 for i in jobs.indices where !jobs[i].isTerminal {
-                    if var worker = jobs[i].supervisedWorker, !worker.exitConfirmed {
-                        let admission = worker.admission(jobID: jobs[i].id, store: directory)
-                        let hasJournal = FileManager.default.fileExists(atPath: admission.journal.path)
-                        if (worker.started || hasJournal) && admission.observe() != .exited {
-                            jobs[i].state = "cleanup_pending"
-                            jobs[i].error = "旧工作进程的退出尚未确认，请等待清理后重新检查。"
-                            workerCleanupPending = true; busy = true
-                            sessionState = "等待旧工作进程退出"
-                            continue
+                    if var worker = jobs[i].supervisedWorker {
+                        if !worker.exitConfirmed {
+                            let admission = worker.admission(jobID: jobs[i].id, store: directory)
+                            let hasJournal = FileManager.default.fileExists(atPath: admission.journal.path)
+                            if (worker.started || hasJournal) && admission.observe() != .exited {
+                                jobs[i].state = "cleanup_pending"
+                                jobs[i].error = "旧工作进程的退出尚未确认，请等待清理后重新检查。"
+                                workerCleanupPending = true; busy = true
+                                sessionState = "等待旧工作进程退出"
+                                continue
+                            }
+                            worker.exitConfirmed = true; jobs[i].supervisedWorker = worker
                         }
-                        worker.exitConfirmed = true; jobs[i].supervisedWorker = worker
+                        // Worker exit is checkpointed before the finalizing receipt.
                         if jobs[i].state != "finalizing" {
                             try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
                         }

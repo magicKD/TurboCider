@@ -209,6 +209,11 @@ struct HistoryManagementTests {
             let result = try transaction!.prepare(JSONSerialization.data(withJSONObject: payload))
             var pending = NativeJob(id: UUID(), createdAt: Date(), request: request,
                 state: "finalizing", phase: "export", completed: 0, total: 1, elapsed: 1)
+            if mode == "before-rename" {
+                pending.publicWorker = PublicImageWorker.Reference(requestID: UUID(), requestDigest: String(repeating: "a", count: 64),
+                    runtimeFingerprint: NativeEngine.runtimeBuildIdentity(), stagedOutput: staged.path,
+                    started: true, exitConfirmed: true)
+            }
             if mode != "missing-receipt" { pending.resultJSON = String(decoding: result, as: UTF8.self) }
             try JSONEncoder().encode([pending]).write(to: folder.appendingPathComponent("jobs.json"), options: .atomic)
             transaction!.retainForRecovery()
