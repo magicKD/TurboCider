@@ -3,7 +3,7 @@ import Darwin
 import os
 
 @main struct LibraryToolTests {
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("tc-library-tool-test-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -51,7 +51,8 @@ import os
 
         let settings = root.appendingPathComponent("settings.json")
         let oldRoot = root.appendingPathComponent("former-library")
-        try Data().write(to: oldRoot)
+        let userFile = Data("User file at a former library path".utf8)
+        try userFile.write(to: oldRoot)
         try JSONEncoder().encode(LibrarySettings(modelRoot: oldRoot.path)).write(to: settings)
         let previousSettings = getenv("TURBOCIDER_LIBRARY_SETTINGS").map { String(cString: $0) }
         let previousRoot = getenv("TURBOCIDER_MODEL_LIBRARY").map { String(cString: $0) }
@@ -61,6 +62,26 @@ import os
             if let previousSettings { setenv("TURBOCIDER_LIBRARY_SETTINGS", previousSettings, 1) } else { unsetenv("TURBOCIDER_LIBRARY_SETTINGS") }
             if let previousRoot { setenv("TURBOCIDER_MODEL_LIBRARY", previousRoot, 1) } else { unsetenv("TURBOCIDER_MODEL_LIBRARY") }
         }
+        let controller = ModelLibraryController(root: root)
+        let studio = StudioState(directory: root.appendingPathComponent("offline-studio"), models: [])
+        setenv("TURBOCIDER_MODEL_LIBRARY", root.path, 1)
+        controller.refresh(studio: studio)
+        try await waitForRefresh(controller)
+        guard controller.installations.count == 1, controller.loras.count == 1 else {
+            throw NativeFailure(message: "The available library fixture did not load")
+        }
+        setenv("TURBOCIDER_MODEL_LIBRARY", "", 1)
+        controller.refresh(studio: studio)
+        try await waitForRefresh(controller)
+        guard controller.root == oldRoot.resolvingSymlinksInPath().path,
+              controller.installations.isEmpty, controller.loras.isEmpty, controller.message != nil else {
+            throw NativeFailure(message: "Refreshing an unavailable configured root kept old registrations or hid the registry error")
+        }
+        try await verifyOfflineMetadata(executable: executable, root: root, unavailableRoot: oldRoot)
+        guard try Data(contentsOf: oldRoot) == userFile else {
+            throw NativeFailure(message: "Library discovery changed the file at the unavailable root")
+        }
+        print("PASS: App refresh clears previously loaded registrations for an unavailable configured root and reports the error")
         let newRoot = root.appendingPathComponent("replacement-library").resolvingSymlinksInPath()
         let configured = try await LibraryTool.run(["configure", newRoot.path], executable: executable)
         let location = try LibraryTool.decode([String: String].self, from: configured)
@@ -94,5 +115,51 @@ import os
         do { _ = try await work.value; throw NativeFailure(message: "Cancelled UI helper completed") } catch is CancellationError {}
         guard start.duration(to: .now) < .seconds(7) else { throw NativeFailure(message: "UI helper cancellation exceeded deadline") }
         print("PASS: App helper progress and error drain, typed registration, recovery from unavailable root, transfer deadline and cancellation")
+    }
+
+    @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while controller.busy {
+            guard ContinuousClock.now < deadline else { throw NativeFailure(message: "Model library refresh fixture timed out") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private static func verifyOfflineMetadata(executable: URL, root: URL, unavailableRoot: URL) async throws {
+        let model = root.appendingPathComponent("offline-model")
+        let header = Data(#"{"weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.utf8)
+        var length = UInt64(header.count).littleEndian
+        var tensor = withUnsafeBytes(of: &length) { Data($0) }
+        tensor.append(header)
+        tensor.append(contentsOf: [0, 0])
+        let files = [
+            "diffusion_models/seedvr2_3b_fp16.safetensors": tensor,
+            "vae/seedvr2_ema_vae_fp16.safetensors": tensor,
+            "text_encoder/model.safetensors": tensor,
+            "text_encoder/config.json": Data(#"{"model_type":"qwen3","hidden_size":2560,"num_hidden_layers":36,"vocab_size":151936}"#.utf8),
+            "tokenizer/tokenizer_config.json": Data(#"{"tokenizer_class":"Qwen2TokenizerFast"}"#.utf8),
+            "tokenizer/tokenizer.json": Data("{}".utf8),
+        ]
+        for (path, data) in files {
+            let file = model.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"], executable: executable))
+        let catalog = try LibraryTool.decode([LibraryRecipe].self, from: await LibraryTool.run(["catalog"], executable: executable))
+        let inspection = try LibraryTool.decode(InstallationInspection.self, from: await LibraryTool.run(["inspect", "seedvr2-3b", model.path], executable: executable))
+        let components = try LibraryTool.decode(LibraryComponentInventory.self, from: await LibraryTool.run(["components", "seedvr2-3b", model.path], executable: executable))
+        let shared = try LibraryTool.decode([String: LibraryComponent].self, from: await LibraryTool.run(["shared-text", model.path], executable: executable))
+        guard location["root"] == unavailableRoot.resolvingSymlinksInPath().path,
+              catalog.contains(where: { $0.modelID == inspection.modelID }), inspection.status == "files_present",
+              components.modelID == inspection.modelID, shared["text_encoder"]?.compatibility == "qwen3-4b-z-image" else {
+            throw NativeFailure(message: "An unavailable library prevented offline model discovery or inspection")
+        }
+        let unused = root.appendingPathComponent("unused-first-run-library").resolvingSymlinksInPath()
+        let fresh = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location", "--root", unused.path], executable: executable))
+        guard fresh["root"] == unused.path, !FileManager.default.fileExists(atPath: unused.path) else {
+            throw NativeFailure(message: "Reading the first-run library location created a directory")
+        }
+        print("PASS: read-only library discovery and explicit local model inspection work with an unavailable library")
     }
 }

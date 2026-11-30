@@ -83,10 +83,29 @@ private struct Failure: Encodable { let ok = false; let error: String }
             }
             return
         }
-        if command == "configure", args.count == 2 {
+        // Resolve configuration and standalone metadata before opening the registry.
+        switch command {
+        case "configure" where args.count == 2:
             let root = try LibrarySettings.configure(URL(fileURLWithPath: args[1], isDirectory: true))
             emit(Success(result: ["root": root.path]))
             return
+        case "location" where args.count == 1:
+            let store = try LibraryStore(root: rootOverride ?? LibraryStore.defaultRoot, createIfMissing: false)
+            emit(Success(result: ["root": store.root.path]))
+            return
+        case "catalog" where args.count == 1:
+            emit(Success(result: LibraryRecipe.all))
+            return
+        case "shared-text" where args.count == 2:
+            emit(Success(result: try SharedTextComponents.inspect(URL(fileURLWithPath: args[1]))))
+            return
+        case "inspect" where args.count == 3:
+            emit(Success(result: InstallationInspection.inspect(modelID: args[1], root: URL(fileURLWithPath: args[2]))))
+            return
+        case "components" where args.count == 3:
+            emit(Success(result: try LibraryComponents.inventory(modelID: args[1], root: URL(fileURLWithPath: args[2]))))
+            return
+        default: break
         }
         let store = try LibraryStore(root: rootOverride ?? LibraryStore.defaultRoot)
         switch command {
@@ -100,19 +119,11 @@ private struct Failure: Encodable { let ok = false; let error: String }
                   let source = TinyVAESource(rawValue: args[2]) else { throw LibraryFailure(message: "Use download-tiny taef1|taeqi2_1 huggingface|mirror") }
             let client = HubClient(publicHuggingFaceMirror: source == .mirror)
             emit(Success(result: try await TinyVAEDownloader(store: store, client: client).install(asset) { emit($0,to:.standardError) }))
-        case "location" where args.count == 1:
-            emit(Success(result: ["root": store.root.path]))
         case "resolve" where args.count == 2:
             guard let item = try store.read().installations.last(where: { $0.modelID == args[1] && FileManager.default.fileExists(atPath: $0.path) }) else {
                 throw LibraryFailure(message: "No available registered installation for \(args[1]).")
             }
             emit(Success(result: item))
-        case "shared-text" where args.count == 2:
-            emit(Success(result: try SharedTextComponents.inspect(URL(fileURLWithPath: args[1]))))
-        case "inspect" where args.count == 3:
-            emit(Success(result: InstallationInspection.inspect(modelID: args[1], root: URL(fileURLWithPath: args[2]))))
-        case "components" where args.count == 3:
-            emit(Success(result: try LibraryComponents.inventory(modelID: args[1], root: URL(fileURLWithPath: args[2]))))
         case "compose" where args.count == 2:
             let file = URL(fileURLWithPath: args[1])
             guard let size = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]).fileSize,
@@ -158,8 +169,6 @@ private struct Failure: Encodable { let ok = false; let error: String }
             try store.unregisterLoRA(id: args[1]); emit(Success(result: ["removed": args[1]]))
         case "list" where args.count == 1:
             emit(Success(result: try store.read()))
-        case "catalog" where args.count == 1:
-            emit(Success(result: LibraryRecipe.all))
         case "register" where args.count == 3 || (args.count == 4 && args[3] == "--validate-installations"):
             emit(Success(result: try store.register(modelID: args[1], path: URL(fileURLWithPath: args[2]), validateFiles: args.count == 4)))
         case "remove" where args.count == 2:
