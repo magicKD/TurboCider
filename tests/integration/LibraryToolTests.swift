@@ -119,6 +119,7 @@ import os
         guard LibraryStore.defaultRoot.path == newRoot.path else {
             throw NativeFailure(message: "Rejected configuration replaced the previous writable library")
         }
+        try await verifyDamagedSettings(executable: executable, settings: settings, libraryRoot: newRoot, model: folder)
 
         let stub = root.appendingPathComponent("slow-helper")
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
@@ -136,6 +137,38 @@ import os
         do { _ = try await work.value; throw NativeFailure(message: "Cancelled UI helper completed") } catch is CancellationError {}
         guard start.duration(to: .now) < .seconds(7) else { throw NativeFailure(message: "UI helper cancellation exceeded deadline") }
         print("PASS: App helper progress and error drain, typed registration, recovery from unavailable root, transfer deadline and cancellation")
+    }
+
+    private static func verifyDamagedSettings(executable: URL, settings: URL, libraryRoot: URL, model: URL) async throws {
+        let raw = try await LibraryTool.run(["register", "fixture", model.path], executable: executable)
+        let registration = try LibraryTool.decode(LibraryInstallation.self, from: raw)
+        let indexFile = libraryRoot.appendingPathComponent("library.json")
+        let originalIndex = try Data(contentsOf: indexFile)
+        for bad in [Data("{broken".utf8), Data(#"{"modelRoot":"relative/model"}"#.utf8)] {
+            try bad.write(to: settings)
+            for command in ["location", "list", "inventory"] {
+                do {
+                    _ = try await LibraryTool.run([command], executable: executable)
+                    throw NativeFailure(message: "Damaged library settings silently selected a different root")
+                } catch let error as NativeFailure where error.message.contains(settings.lastPathComponent) {}
+            }
+            do {
+                _ = try LibraryStore(createIfMissing: false).read()
+                throw NativeFailure(message: "The in-process store silently opened a different library")
+            } catch let error as LibraryFailure where error.message.contains(settings.lastPathComponent) {}
+            let explicit = try await LibraryTool.run(["list", "--root", libraryRoot.path], executable: executable)
+            let known = try LibraryTool.decode(LibraryIndex.self, from: explicit)
+            guard known.installations.map(\.id) == [registration.id], try Data(contentsOf: settings) == bad,
+                  try Data(contentsOf: indexFile) == originalIndex else {
+                throw NativeFailure(message: "A damaged root setting blocked an explicit registry read or modified saved bytes")
+            }
+        }
+        _ = try await LibraryTool.run(["configure", libraryRoot.path], executable: executable)
+        let restored = try LibraryTool.decode(LibraryIndex.self, from: await LibraryTool.run(["list"], executable: executable))
+        guard restored.installations.map(\.id) == [registration.id], try Data(contentsOf: indexFile) == originalIndex else {
+            throw NativeFailure(message: "Reconfiguring damaged settings could not recover the original registry")
+        }
+        print("PASS: corrupt library settings report errors while explicit roots and reconfiguration preserve the registry")
     }
 
     @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {

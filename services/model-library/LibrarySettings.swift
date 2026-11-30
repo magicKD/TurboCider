@@ -8,6 +8,24 @@ struct LibrarySettings: Codable, Sendable {
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TurboCider/library-settings.json")
     }
+    static var defaultModelRoot: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TurboCider/Models", isDirectory: true)
+    }
+    static func resolvedModelRoot(settingsLimit: Int? = nil) throws -> URL {
+        if let path = ProcessInfo.processInfo.environment["TURBOCIDER_MODEL_LIBRARY"], !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let settingsFile = file
+        guard let data = try LibraryMetadataFile.read(settingsFile, limit: settingsLimit) else { return defaultModelRoot }
+        let settings: LibrarySettings
+        do { settings = try JSONDecoder().decode(Self.self, from: data) }
+        catch { throw LibraryFailure(message: "无法读取模型库设置 \(settingsFile.lastPathComponent)：\(error.localizedDescription)") }
+        guard settings.modelRoot.hasPrefix("/"), !settings.modelRoot.contains("\0") else {
+            throw LibraryFailure(message: "模型库设置 \(settingsFile.lastPathComponent) 中的目录必须是绝对本机路径。")
+        }
+        return URL(fileURLWithPath: settings.modelRoot, isDirectory: true)
+    }
     @discardableResult static func configure(_ root: URL) throws -> URL {
         if let override = ProcessInfo.processInfo.environment["TURBOCIDER_MODEL_LIBRARY"], !override.isEmpty {
             throw LibraryFailure(message: "TURBOCIDER_MODEL_LIBRARY overrides saved settings; change that environment variable first.")

@@ -122,19 +122,12 @@ struct LibraryStore: Sendable {
     private var indexURL: URL { root.appendingPathComponent("library.json") }
 
     static var defaultRoot: URL {
-        if let path = ProcessInfo.processInfo.environment["TURBOCIDER_MODEL_LIBRARY"], !path.isEmpty {
-            return URL(fileURLWithPath: path, isDirectory: true)
-        }
-        if let data = try? Data(contentsOf: LibrarySettings.file),
-           let settings = try? JSONDecoder().decode(LibrarySettings.self, from: data), settings.modelRoot.hasPrefix("/") {
-            return URL(fileURLWithPath: settings.modelRoot, isDirectory: true)
-        }
-        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("TurboCider/Models", isDirectory: true)
+        (try? LibrarySettings.resolvedModelRoot()) ?? LibrarySettings.defaultModelRoot
     }
 
-    init(root: URL = LibraryStore.defaultRoot, createIfMissing: Bool = true) throws {
-        self.root = root.standardizedFileURL.resolvingSymlinksInPath()
+    init(root: URL? = nil, createIfMissing: Bool = true) throws {
+        let location = try root ?? LibrarySettings.resolvedModelRoot()
+        self.root = location.standardizedFileURL.resolvingSymlinksInPath()
         if createIfMissing { try FileManager.default.createDirectory(at: self.root, withIntermediateDirectories: true) }
     }
 

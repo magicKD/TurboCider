@@ -92,7 +92,7 @@ private struct Failure: Encodable { let ok = false; let error: String }
             emit(Success(result: ["root": root.path]))
             return
         case "location" where args.count == 1:
-            let store = try LibraryStore(root: rootOverride ?? LibraryStore.defaultRoot, createIfMissing: false)
+            let store = try LibraryStore(root: rootOverride, createIfMissing: false)
             emit(Success(result: ["root": store.root.path]))
             return
         case "catalog" where args.count == 1:
@@ -109,7 +109,7 @@ private struct Failure: Encodable { let ok = false; let error: String }
             return
         default: break
         }
-        let store = try LibraryStore(root: rootOverride ?? LibraryStore.defaultRoot)
+        let store = try LibraryStore(root: rootOverride)
         switch command {
         case "download-vae" where args.count == 2 && args[1] == "prunavaed":
             emit(Success(result: try await PinnedVAEDownloader(

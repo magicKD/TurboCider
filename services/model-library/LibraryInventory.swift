@@ -11,7 +11,7 @@ struct LibraryInventory: Encodable, Sendable {
     let files_verified = false
 
     static func read(root override: URL? = nil) throws -> Self {
-        let root = try override ?? discoveryRoot()
+        let root = try override ?? LibrarySettings.resolvedModelRoot(settingsLimit: 1024 * 1024)
         let store = try LibraryStore(root: root, createIfMissing: false)
         let data = try LibraryMetadataFile.read(store.root.appendingPathComponent("library.json"), limit: 4 * 1024 * 1024)
         let index = try data.map { try JSONDecoder().decode(LibraryIndex.self, from: $0) } ?? LibraryIndex()
@@ -42,20 +42,6 @@ struct LibraryInventory: Encodable, Sendable {
         guard path.hasPrefix("/"), !path.contains("\0") else {
             throw LibraryFailure(message: "Model library \(field) must be an absolute local path.")
         }
-    }
-
-    private static func discoveryRoot() throws -> URL {
-        let environment = ProcessInfo.processInfo.environment
-        if let path = environment["TURBOCIDER_MODEL_LIBRARY"], !path.isEmpty {
-            return URL(fileURLWithPath: path, isDirectory: true)
-        }
-        if let data = try LibraryMetadataFile.read(LibrarySettings.file, limit: 1024 * 1024) {
-            let settings = try JSONDecoder().decode(LibrarySettings.self, from: data)
-            try absolute(settings.modelRoot, field: "configured root")
-            return URL(fileURLWithPath: settings.modelRoot, isDirectory: true)
-        }
-        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("TurboCider/Models", isDirectory: true)
     }
 }
 
