@@ -296,6 +296,35 @@ test('only the most recent history reuse can open the same destination draft', a
   assert.deepEqual([active, await prompt(page).inputValue()], [latest.id, latest.id]);
 });
 
+test('a delayed history reuse cannot replace a draft started while it was loading', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'jobs', { beforeReuse: () => pending });
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/studio/reuse'));
+  await button(page, '复用设置').click();
+  const delayed = await requested;
+  const latest = '等待期间新写的草稿';
+  try {
+    await page.locator('.rail [data-nav=create]').click();
+    await prompt(page).fill(latest);
+  } finally { release(); }
+  await (await delayed.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const active = await prompt(page).inputValue();
+  const notified = await page.getByText('草稿已有新改动。请重新选择复用方式。', { exact: true }).isVisible();
+  await page.reload();
+  assert.deepEqual([active, await prompt(page).inputValue()], [latest, latest]);
+  assert.equal(notified, true);
+
+  await page.locator('.rail [data-nav=jobs]').click();
+  await button(page, '复用设置').click();
+  await button(page, '保留当前草稿并继续').click();
+  assert.equal(await prompt(page).inputValue(), '历史任务提示词');
+  await button(page, '保留的草稿').click();
+  await button(page, latest).click();
+  assert.equal(await prompt(page).inputValue(), latest);
+});
+
 test('delayed reference preparation follows the original image across a reorder', async t => {
   const second = { ...own, id: 'second', name: '第二张参考图' };
   let release;

@@ -227,6 +227,7 @@
   }
   function offerDraftReuse(target, loadDraft) {
     const workspace = getSession()?.workspace, route = location.hash;
+    const slot = draftSlot(workspace, target);
     const dialog = $('media-dialog');
     let choices, status;
     const apply = async preserve => {
@@ -257,6 +258,10 @@
       try {
         const draft = await loadDraft();
         if (!isCurrent()) return;
+        if (!choices && (savedDraftVersions.has(target) || unsavedDrafts.has(slot) ||
+            referenceUpdates.get(drafts[target])?.size || preference(slot)?.active)) {
+          throw new Error('草稿已有新改动。请重新选择复用方式。');
+        }
         if (dialog.open && content?.isConnected) dialog.close();
         openDraft(target, draft, preserve, location.hash === route);
       } catch (error) {
@@ -266,7 +271,7 @@
         unlock();
       }
     };
-    if (!drafts[target]) return apply(true);
+    if (!drafts[target] && !preference(slot)?.active) return apply(true);
     const keep = button('保留当前草稿并继续', action(() => apply(true)), 'primary');
     choices = actions(keep, button('替换草稿', action(() => apply(false))));
     status = node('p', '正在复用…');
