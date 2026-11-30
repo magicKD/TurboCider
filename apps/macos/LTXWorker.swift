@@ -67,6 +67,9 @@ enum LTXWorker {
                   expected.model == "ltx-2.5-distilled", destination.pathExtension == "mp4" else {
                 throw NativeFailure(message: "worker_request_invalid: LTX 输出请求不一致。")
             }
+            var existingDestination = stat()
+            let replaceExisting = lstat(destination.path, &existingDestination) == 0 &&
+                existingDestination.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
             let staging = destination.deletingLastPathComponent()
                 .appendingPathComponent(".tc-ltx-staging-\(UUID())", isDirectory: true)
             try fm.createDirectory(at: staging, withIntermediateDirectories: true,
@@ -184,8 +187,12 @@ enum LTXWorker {
                       try artifactIdentity(artifact) == identity else {
                     throw NativeFailure(message: "worker_artifact_changed: 视频在验证期间发生变化。")
                 }
-                guard rename(artifact.path, destination.path) == 0 else {
-                    throw NativeFailure(message: "worker_publish_failed: 无法发布已验证的视频。")
+                // Keep replacement of an existing regular output and claim a fresh path atomically.
+                let publishedStatus = replaceExisting
+                    ? rename(artifact.path, destination.path)
+                    : renamex_np(artifact.path, destination.path, UInt32(RENAME_EXCL))
+                guard publishedStatus == 0 else {
+                    throw NativeFailure(message: "worker_publish_failed: 无法发布已验证的视频。目标路径可能已被使用，请重试或更换输出路径。")
                 }
                 return receipt
             } catch {

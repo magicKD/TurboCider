@@ -46,6 +46,8 @@ import CryptoKit
         let output = root.appendingPathComponent("published.mp4")
         let original = Data("existing product must survive failure".utf8)
         let executable = root.appendingPathComponent("worker")
+        let ready = root.appendingPathComponent("fixture-ready")
+        let release = root.appendingPathComponent("fixture-release")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let fixtureLiteral = String(decoding: try encoder.encode(fixture.path), as: UTF8.self)
@@ -68,6 +70,12 @@ import CryptoKit
             elif mode == 'invalid_media': open(path, 'wb').write(b'not a video')
             elif mode == 'symlink': os.symlink(\(fixtureLiteral), path)
             elif mode != 'missing_file': shutil.copyfile(\(fixtureLiteral), path)
+            if mode == 'gated':
+                open(os.path.join(sys.argv[2], 'fixture-ready'), 'w').close()
+                for _ in range(200):
+                    if os.path.isfile(os.path.join(sys.argv[2], 'fixture-release')): break
+                    time.sleep(0.025)
+                else: sys.exit('Fixture was not released')
             result = dict(schema_version=1, model=request['model'], operation=request['operation'],
                           output=path, width=out['width'], height=out['height'],
                           steps=sampling['steps'], seed=sampling['seed'], warmup=False)
@@ -201,6 +209,32 @@ import CryptoKit
         let endpointReceipt = try JSONSerialization.jsonObject(with: keyframeResult) as! [String: Any]
         try require(endpointReceipt["conditioned_pixel_frames"] as? [Int] == [0,8] &&
                     (try Data(contentsOf: output)) == data, "Streamed keyframes did not publish a verified endpoint video")
+        try worker("gated")
+        let conflictingOutput = root.appendingPathComponent("concurrent.mp4")
+        var conflictingIntent = intent
+        conflictingIntent.outputs[0].path = conflictingOutput.path
+        let gatedIntent = conflictingIntent
+        let conflict = Task {
+            try await LTXWorker.generate(model: root, request: gatedIntent, outputPath: conflictingOutput.path,
+                executable: executable, onEvent: { _ in })
+        }
+        defer { conflict.cancel() }
+        for _ in 0..<200 where !fm.fileExists(atPath: ready.path) { try await Task.sleep(for: .milliseconds(25)) }
+        try require(fm.fileExists(atPath: ready.path) && !fm.fileExists(atPath: conflictingOutput.path),
+                    "Worker was not ready with an unused output path")
+        try original.write(to: conflictingOutput, options: .withoutOverwriting)
+        try Data().write(to: release)
+        var rejectedConflict = false
+        do { _ = try await conflict.value }
+        catch { rejectedConflict = error.localizedDescription.contains("worker_publish_failed") }
+        try require(try Data(contentsOf: conflictingOutput) == original,
+                    "Pending video generation replaced a file created during the job")
+        try require(rejectedConflict, "Pending video generation did not report a publication conflict")
+        try fm.removeItem(at: conflictingOutput)
+        try worker("valid")
+        _ = try await LTXWorker.generate(model: root, request: gatedIntent, outputPath: conflictingOutput.path,
+            executable: executable, onEvent: { _ in })
+        try require(try Data(contentsOf: conflictingOutput) == data, "Worker could not publish to a fresh video path")
         try original.write(to: output)
         try worker("cancel")
         let cancellationRequest = request
@@ -214,6 +248,6 @@ import CryptoKit
         try require(try Data(contentsOf: output) == original, "Cancellation replaced existing output")
         try require(try fm.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".tc-ltx-staging-") },
                     "Worker leaked a staging directory")
-        print("PASS LTX worker: strict result correlation, verified summary, full video decode, SHA receipt, atomic publication, rollback and cancellation")
+        print("PASS LTX worker: verified result and video, SHA receipt, fresh publication, existing output replacement, concurrent destination preservation and cancellation")
     }
 }
