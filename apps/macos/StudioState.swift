@@ -1707,6 +1707,7 @@ final class StudioState: ObservableObject {
     private var qwenEditOptimizationsDirty = false
     private var changingInstallation = false
     private var saveTask: Task<Void, Never>?
+    private var saveFailure: String?
     private struct AssetUndo {
         let assets: [StudioAsset]
         let initial: UUID?
@@ -2025,8 +2026,21 @@ final class StudioState: ObservableObject {
                 message = "已保留无法读取的文件副本 \(backup.lastPathComponent)。"
             }
             unreadableDrafts.remove(url)
+        } else if let previous = try? Data(contentsOf: url) {
+            if previous == data { return }
+            if let previousJSON = try? JSONSerialization.jsonObject(with: previous),
+               let nextJSON = try? JSONSerialization.jsonObject(with: data),
+               let canonical = try? JSONSerialization.data(withJSONObject: previousJSON, options: [.sortedKeys]),
+               canonical == (try? JSONSerialization.data(withJSONObject: nextJSON, options: [.sortedKeys])) {
+                return
+            }
         }
         try data.write(to: url, options: .atomic)
+    }
+    private func reportSaveFailure(_ detail: String) {
+        saved = false
+        saveFailure = detail
+        message = detail
     }
     func save() {
         saveTask?.cancel()
@@ -2036,7 +2050,7 @@ final class StudioState: ObservableObject {
             if let creationDraft { try writeState(creationDraft, to: creationFile) }
             try writeState(draft, to: file)
         } catch {
-            saved = false; message = "草稿保存失败：\(error.localizedDescription)"
+            reportSaveFailure("草稿保存失败：\(error.localizedDescription)")
             return
         }
         if qwenEditOptimizationsDirty {
@@ -2044,10 +2058,12 @@ final class StudioState: ObservableObject {
                 try writeState(qwenEditOptimizations, to: qwenEditOptimizationsFile)
                 qwenEditOptimizationsDirty = false
             } catch {
-                saved = false; message = "Qwen 图片编辑配置同步失败。\(error.localizedDescription)"
+                reportSaveFailure("Qwen 图片编辑配置同步失败。\(error.localizedDescription)")
                 return
             }
         }
+        if let saveFailure, message == saveFailure { message = nil }
+        saveFailure = nil
         hasUnsavedEdits = false
         saved = true
     }

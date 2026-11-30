@@ -52,6 +52,7 @@ struct StudioBehaviorTests {
         }
         defer { try? FileManager.default.removeItem(at: root) }
         try verifyCompletedHistoryStartup(root: root)
+        try verifyUnchangedDraftSave(root: root)
         try verifyCreationReturn(directory: root.appendingPathComponent("creation-return"))
         let poisoned = NativeJobStore(directory: root.appendingPathComponent("poisoned-store"))
         try check(!poisoned.recordProcessQuarantine(NativeFailure(message: "ordinary failure")), "Ordinary errors must remain retryable")
@@ -918,6 +919,44 @@ struct StudioBehaviorTests {
             }
         }
         print("PASS: startup reads terminal-only history without rewriting it or fencing the idle queue")
+    }
+
+    @MainActor private static func verifyUnchangedDraftSave(root: URL) throws {
+        let directory = root.appendingPathComponent("unchanged-draft")
+        let studio = StudioState(directory: directory)
+        let originalPrompt = "待保留的路径 /素材/图像\n原有草稿"
+        studio.draft.prompt = originalPrompt
+        studio.save()
+        let files = ["studio-draft.json", "creation-draft.json"].map { directory.appendingPathComponent($0) }
+        let original = try files.map { file in
+            let object = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+            let bytes = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            try bytes.write(to: file)
+            return bytes
+        }
+        let manager = FileManager.default
+        defer { for file in files { try? manager.setAttributes([.immutable: false], ofItemAtPath: file.path) } }
+        for file in files { try manager.setAttributes([.immutable: true], ofItemAtPath: file.path) }
+        let reopened = StudioState(directory: directory)
+        reopened.save()
+        guard reopened.draft.prompt == originalPrompt, reopened.saved, !reopened.hasUnsavedEdits,
+              try files.map({ try Data(contentsOf: $0) }) == original else {
+            throw NativeFailure(message: "Saving an unchanged locked draft produced a false write failure")
+        }
+        let changedPrompt = originalPrompt + "，补充新内容"
+        reopened.draft.prompt = changedPrompt
+        reopened.save()
+        guard !reopened.saved, reopened.hasUnsavedEdits, reopened.draft.prompt == changedPrompt,
+              try files.map({ try Data(contentsOf: $0) }) == original else {
+            throw NativeFailure(message: "A real locked draft change did not remain pending")
+        }
+        for file in files { try manager.setAttributes([.immutable: false], ofItemAtPath: file.path) }
+        reopened.save()
+        let saved = StudioState(directory: directory)
+        guard reopened.saved, !reopened.hasUnsavedEdits, reopened.message == nil, saved.draft.prompt == changedPrompt else {
+            throw NativeFailure(message: "A real draft change could not be saved once the files were unlocked")
+        }
+        print("PASS: unchanged locked drafts open without writes and actual edits can be retried")
     }
 
     private static func verifyWorkspaceJobStatus() throws {
