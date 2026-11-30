@@ -1,9 +1,48 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// NSItemProvider may keep its callback pending after the awaiting Task is
 /// cancelled. Resolve our wait independently, and accept each result once.
 enum ItemProviderDataLoader {
+    @MainActor static func loadLocalFileURL(provider: NSItemProvider, invalidPathMessage: String) async throws -> URL {
+        let data = try await load(provider: provider, typeIdentifier: UTType.fileURL.identifier)
+        try Task.checkCancellation()
+        guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
+            throw NativeFailure(message: invalidPathMessage)
+        }
+        return url
+    }
+
+    @MainActor static func loadImageAsset(provider: NSItemProvider, importer: StudioAssetImporter) async throws -> StudioAsset {
+        var representationError: Error?
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            let file: URL?
+            do {
+                file = try await loadLocalFileURL(provider: provider, invalidPathMessage: "无法读取拖入的图片文件路径。")
+            } catch {
+                try Task.checkCancellation()
+                representationError = error
+                file = nil
+            }
+            // Prefer a real file so the original filename and format are preserved.
+            if let file { return try await importer.importFile(file) }
+        }
+        for type in provider.registeredTypeIdentifiers where UTType(type)?.conforms(to: .image) == true {
+            let bytes: Data
+            do {
+                bytes = try await load(provider: provider, typeIdentifier: type)
+            } catch {
+                try Task.checkCancellation()
+                representationError = error
+                continue
+            }
+            try Task.checkCancellation()
+            return try await importer.importData(bytes)
+        }
+        throw representationError ?? NativeFailure(message: "请拖入图片文件。")
+    }
+
     @MainActor static func load(provider: NSItemProvider, typeIdentifier: String) async throws -> Data {
         let pending = PendingRead()
         return try await withTaskCancellationHandler {

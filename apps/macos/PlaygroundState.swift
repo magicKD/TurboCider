@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import Foundation
-import UniformTypeIdentifiers
 
 private struct PlaygroundWorkflowCatalog: Decodable {
     struct Role: Decodable {
@@ -363,17 +362,7 @@ struct PlaygroundDocument: Codable, Sendable {
     }
     @discardableResult func importProviders(_ providers: [NSItemProvider], replacing role: PlaygroundRole? = nil) async -> Bool {
         await importImages(count: providers.count, replacing: role) { index in
-            let provider = providers[index]
-            let type = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) ? UTType.fileURL.identifier
-                : provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
-            guard let type else { throw NativeFailure(message: "请拖入图片文件。") }
-            let data = try await ItemProviderDataLoader.load(provider: provider, typeIdentifier: type)
-            try Task.checkCancellation()
-            if type == UTType.fileURL.identifier {
-                guard let url = URL(dataRepresentation: data, relativeTo: nil) else { throw NativeFailure(message: "无法读取图片路径。") }
-                return try await self.importer.importFile(url)
-            }
-            return try await self.importer.importData(data)
+            try await ItemProviderDataLoader.loadImageAsset(provider: providers[index], importer: self.importer)
         }
     }
     private func importImages(count: Int, replacing role: PlaygroundRole?,

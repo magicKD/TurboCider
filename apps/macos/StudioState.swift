@@ -2950,21 +2950,17 @@ final class StudioState: ObservableObject {
             } else {
                 guard draft.assets.count + providers.count <= imageImportLimit else { throw NativeFailure(message: "最多 \(imageImportLimit) 张图片，请减少选择后重试。") }
             }
-            let fileURL = UTType.fileURL.identifier
             for provider in providers {
                 try Task.checkCancellation()
-                let type = provider.hasItemConformingToTypeIdentifier(fileURL) ? fileURL
-                    : video ? nil : provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true })
-                guard let type else { throw NativeFailure(message: video ? "请从 Finder 拖入一个视频文件。" : "拖入的内容不是图片文件。") }
-                let data = try await ItemProviderDataLoader.load(provider: provider, typeIdentifier: type)
-                try Task.checkCancellation()
-                if type == fileURL, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    if video { staged.append(try await importer.importVideoFile(url, preserveTiming: context.modelID == UpscaleModelChoice.relayVSR.rawValue)) }
-                    else { staged.append(try await importer.importFile(url)) }
-                } else if video {
-                    throw NativeFailure(message: "无法读取拖入的视频文件路径。")
+                if video {
+                    guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else {
+                        throw NativeFailure(message: "请从 Finder 拖入一个视频文件。")
+                    }
+                    let url = try await ItemProviderDataLoader.loadLocalFileURL(
+                        provider: provider, invalidPathMessage: "无法读取拖入的视频文件路径。")
+                    staged.append(try await importer.importVideoFile(url, preserveTiming: context.modelID == UpscaleModelChoice.relayVSR.rawValue))
                 } else {
-                    staged.append(try await importer.importData(data))
+                    staged.append(try await ItemProviderDataLoader.loadImageAsset(provider: provider, importer: importer))
                 }
             }
             try validateAssetImportContext(context, additionalImages: video ? 0 : staged.count)

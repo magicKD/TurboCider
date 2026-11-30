@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 
 /// UI workflow contracts using tiny images; no model weights or inference.
 @main struct DesktopMediaWorkflowTests {
@@ -289,7 +290,62 @@ import Foundation
         let persistedRecovery = StudioState(directory: damagedDirectory, models: studio.models)
         try check(persistedRecovery.draft.prompt == recovered.draft.prompt, "The recovered draft could not be saved and reopened")
         try restoreQwenSettings(root: root, models: studio.models)
+        try await dropImageRepresentations(root: root, models: studio.models, png: png)
         print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership including linked references, undo, persistence and damaged-draft recovery, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
+    }
+
+    @MainActor private static func dropImageRepresentations(root: URL, models: [StudioModel], png: Data) async throws {
+        func provider(fileRepresentation: Data?, imageBytes: Data? = nil, unavailableJPEG: Bool = false) -> NSItemProvider {
+            let provider = NSItemProvider()
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in
+                completion(fileRepresentation, fileRepresentation == nil ? CocoaError(.fileReadNoSuchFile) : nil)
+                return nil
+            }
+            if unavailableJPEG {
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.jpeg.identifier, visibility: .all) { completion in
+                    completion(nil, CocoaError(.fileReadNoSuchFile))
+                    return nil
+                }
+            }
+            if let imageBytes {
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+                    completion(imageBytes, nil)
+                    return nil
+                }
+            }
+            return provider
+        }
+
+        let studio = StudioState(directory: root.appendingPathComponent("provider-creation"), models: models)
+        studio.selectModel(Qwen21Installation.modelID)
+        await studio.importProviders([provider(fileRepresentation: nil, imageBytes: png, unavailableJPEG: true)])
+        guard let imported = studio.draft.assets.first, studio.draft.assets.count == 1,
+              (try Data(contentsOf: URL(fileURLWithPath: imported.path))) == png else {
+            throw NativeFailure(message: "Creation discarded an available image after its provider file representation failed")
+        }
+
+        let playground = PlaygroundState(directory: root.appendingPathComponent("provider-playground"),
+                                         initialSettings: studio.draft, models: models)
+        let nonFileRepresentation = Data("about:blank".utf8)
+        let accepted = await playground.importProviders([provider(fileRepresentation: nonFileRepresentation, imageBytes: png)], replacing: .person)
+        guard accepted, let person = playground.asset(for: .person),
+              (try Data(contentsOf: URL(fileURLWithPath: person.path))) == png else {
+            throw NativeFailure(message: "Playground treated a non-file representation as the only available image")
+        }
+
+        let file = root.appendingPathComponent("Provider source.png")
+        try png.write(to: file)
+        let fileProvider = provider(fileRepresentation: file.dataRepresentation, imageBytes: Data())
+        let acceptedFile = await playground.importProviders([fileProvider], replacing: .person)
+        guard acceptedFile, let local = playground.asset(for: .person), local.name == file.lastPathComponent,
+              (try Data(contentsOf: URL(fileURLWithPath: local.path))) == png else {
+            throw NativeFailure(message: "A usable local file did not take priority over an alternate representation")
+        }
+        let rejected = await playground.importProviders([provider(fileRepresentation: nil)], replacing: .person)
+        guard !rejected, playground.asset(for: .person) == local else {
+            throw NativeFailure(message: "A provider without usable representations replaced a working image")
+        }
+        print("PASS drag import: fall back from unavailable URL representations, prefer local files and preserve inputs on failure")
     }
 
     @MainActor private static func restoreQwenSettings(root: URL, models: [StudioModel]) throws {
