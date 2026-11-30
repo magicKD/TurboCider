@@ -2228,6 +2228,7 @@ struct StudioView: View {
         panel.allowedContentTypes = source.pathExtension.lowercased() == "png" ? [.png] : [.mpeg4Movie]
         panel.nameFieldStringValue = source.lastPathComponent
         if panel.runModal() == .OK, let destination = panel.url {
+            studio.message = nil
             resultExports.start {
                 do {
                     try await Task.detached { try MediaResultExport.copy(from: source, to: destination) }.value
