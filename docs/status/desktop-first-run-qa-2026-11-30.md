@@ -288,6 +288,19 @@
 
 原始记录在 `build/desktop-first-run-seventeenth.XiKtKfur/`、`build/qa-web-record-delete.4wUUXywK/`、`build/qa-multiple-stage-cleanup.mtAuGf/` 和 `build/qa-component-file-types.Ox4jt1CU/`。
 
+## 第十八轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 已发布图片，任务终态写入失败 | 无模型工作进程发布校验通过的 PNG。锁定 `jobs.json` 后，磁盘保留发布回执，同一会话却无法恢复，等待中的调用也收到失败。 | 锁定期间保留待恢复状态和队列。解除锁定后重试补写成功记录，已发布图片字节一致，下一项继续完成并收到正常回执。14 项工作进程检查通过。 |
+| 首次打开网页应用页时模型目录返回 503 | 真实 Chromium 未发出健康的应用列表请求，应用页空白。 | 已安装应用和管理控件先加载，创作模板显示独立的错误和重试按钮。69 项 Chromium 工作流通过。 |
+| 已保存的模型库设置损坏 | 真实 CLI 把损坏的设置当成无设置，查询模型库地址时悄悄切到默认目录。 | 隐式读取报告原设置错误；显式路径仍可访问，再配置后保留原有安装 ID 和索引字节。CLI、Swift 模型库及 8 项离线服务回归通过。 |
+| 网页任务失败后切到桌面创作 | 原生回归使用基线的筛选逻辑，网页任务会被选为当前画布的任务状态。创建类型或模型不同时也可能取到其它草稿的失败记录。 | 创作和超分只显示匹配当前模型、操作的桌面工作区反馈。网页、应用、API 和模板任务仍保存在统一任务历史。原生回归覆盖同模型不同操作、旧记录和所有来源。 |
+
+74 项仓库测试、69 项 Chromium 工作流、完整 Swift Studio 测试及无模型工作进程回归通过。最终 ZIP 普通解压后通过严格验签、五项无模型自检和包内模型库探针。桌面自动化在上一轮可用的对照包及本轮包均返回 `cgWindowNotFound`，本轮以原生集成验证创作状态，桌面点击待复验。未下载或运行模型。临时签名包仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-eighteenth.QfHHenwh/`、`build/qa-published-result-retry.6D3B3r/`、`build/qa-web-apps-catalog.suRuTUm7/` 和 `build/qa-corrupt-library-settings.IwssdQVO/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
