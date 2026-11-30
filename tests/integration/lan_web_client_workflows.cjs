@@ -765,6 +765,56 @@ test('a delayed app list cannot bring back a community app removed on the Mac', 
   assert.equal(await card.count(), 0);
 });
 
+test('a confirmed app removal survives a list outage and a delayed pre-removal response', async t => {
+  const app = { id: 'remove-fixture', name: '要移除的应用', url: '/apps/remove-fixture/', description: '', permissions: [] };
+  const other = { ...app, id: 'keep-fixture', name: '保留的应用', url: '/apps/keep-fixture/' };
+  let reads = 0, attempts = 0, removed = false, unavailable = true, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'apps', { readApps: () => [app, other] });
+  const card = page.locator('#app-list article').filter({ has: page.getByRole('heading', { name: app.name, exact: true }) });
+  const kept = page.getByRole('heading', { name: other.name, exact: true });
+  await card.waitFor();
+  await page.route('**/api/apps', async route => {
+    if (++reads === 1) { await pending; return route.fulfill({ json: [app, other] }); }
+    return route.fulfill(unavailable ? { status: 503, json: { error: '应用列表暂不可读取' } }
+      : { json: [other] });
+  });
+  await page.route('**/api/studio/host', route => {
+    assert.deepEqual(route.request().postDataJSON(), { action: 'uninstallApp', id: app.id });
+    if (++attempts === 1) return route.fulfill({ status: 503, json: { error: 'Mac 暂时无法移除应用' } });
+    removed = true;
+    return route.fulfill({ json: true });
+  });
+  await page.locator('.rail [data-nav=jobs]').click();
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/apps'));
+  await page.locator('.rail [data-nav=apps]').click();
+  const stale = await requested;
+  try {
+    page.once('dialog', dialog => dialog.accept());
+    await button(card, '移除').click();
+    await page.getByText('Mac 暂时无法移除应用', { exact: true }).waitFor();
+    assert.equal(await card.isVisible(), true);
+
+    page.once('dialog', dialog => dialog.accept());
+    await button(card, '移除').click();
+    await page.getByText('应用列表暂不可读取').waitFor();
+    assert.deepEqual({ removed, target: await card.count(), other: await kept.isVisible() },
+      { removed: true, target: 0, other: true });
+    assert.match(await page.locator('#toast').textContent(), /已移除应用。应用列表刷新失败。/);
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await card.count(), 0);
+  unavailable = false;
+  await page.locator('.rail [data-nav=jobs]').click();
+  const recovered = page.waitForResponse(response => response.ok() && response.url().endsWith('/api/apps'));
+  await page.locator('.rail [data-nav=apps]').click();
+  await (await recovered).finished();
+  assert.equal(await kept.isVisible(), true);
+  assert.equal(await card.count(), 0);
+});
+
 test('Web LTX timing shows fixed step and rate with presets and accepts valid custom frames', async t => {
   const ltx = { id: 'ltx-2.5-distilled', name: 'LTX 2.5 Distilled', kind: 'video', operations: ['video.generate'],
     width: 512, height: 512, frames: 121, fps: 24, steps: 11,

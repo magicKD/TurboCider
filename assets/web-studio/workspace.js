@@ -1785,6 +1785,25 @@
     }
   }
 
+  async function removeApp(id) {
+    if (!confirm('从 Mac 移除此应用包？')) return;
+    const session = getSession();
+    await host('uninstallApp', { id });
+    if (getSession() !== session) return;
+    appsRequest++;
+    const appList = $('app-list');
+    [...appList.children].find(card => card.dataset.appId === id)?.remove();
+    const notice = '已移除应用。';
+    toast(notice);
+    if (page !== 'apps') return;
+    try { await renderApps(); }
+    catch (error) {
+      if (getSession() === session && page === 'apps') {
+        toast(notice + '应用列表刷新失败。' + (error.message || '请稍后重试。'), true);
+      }
+    }
+  }
+
   async function renderApps() {
     const workspace = getSession()?.workspace, request = ++appsRequest;
     const isCurrent = () => page === 'apps' && getSession()?.workspace === workspace && request === appsRequest;
@@ -1802,12 +1821,10 @@
     setChildren($('app-list'), apps.map(app => {
       if (app.official) return posewearShowcase(app);
       const card = node('article', null, 'card tile');
+      card.dataset.appId = app.id;
       const foot = actions();
       foot.append(link('打开应用 ↗', app.url, 'button'));
-      if (admin) foot.append(button('移除', action(async () => {
-        if (!confirm('从 Mac 移除此应用包？')) return;
-        await host('uninstallApp', { id: app.id }); await renderApps();
-      })));
+      if (admin) foot.append(button('移除', action(() => removeApp(app.id))));
       card.append(icon('apps'), node('h3', app.name), node('p', app.description),
         node('small', app.permissions.join('、')), foot);
       return card;
