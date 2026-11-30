@@ -1031,18 +1031,29 @@
     const { prompt, missing } = resolveInstructions(draft, page === 'template');
     return !missing.length && submission.inputs === submittedInputs(composerRequest(draft, prompt)) ? submission : null;
   }
+  function acknowledgeSubmission(target, submission) {
+    const workspace = getSession()?.workspace, draft = drafts[target];
+    if (!workspace || !submission.awaitingReceipt || draft?.submission !== submission) return;
+    const stored = preference(draftStorageKey(workspace) + '/' + target);
+    const stillSaved = JSON.stringify(stored?.active) === JSON.stringify(draft);
+    delete submission.awaitingReceipt;
+    // A background receipt must leave a newer draft from another tab active.
+    if (stillSaved) saveDraft(target);
+  }
   async function submitDraft(target, error, instruction) {
     if (busyToken || target !== form || !activeDraft.installation) return;
-    const draftKey = key(), current = activeDraft, requestID = createID();
+    const draftKey = key(), current = activeDraft;
+    const payload = composerRequest(current, instruction), inputs = submittedInputs(payload);
+    const previous = current.submission;
+    const submission = previous?.awaitingReceipt && previous.inputs === inputs ? previous
+      : { requestID: createID(), inputs, awaitingReceipt: true };
+    const { requestID } = submission;
     const workspace = getSession()?.workspace;
     const token = { requestID };
     busyToken = token;
     const currentConnection = () => busyToken === token && getSession()?.workspace === workspace;
     refreshComposerSubmission();
     error.hidden = true;
-    const payload = composerRequest(current, instruction);
-    const previous = current.submission;
-    const submission = { requestID, inputs: submittedInputs(payload) };
     current.submission = submission;
     // The Mac can accept the request before the browser gets the response.
     saveDraft(draftKey);
@@ -1056,6 +1067,7 @@
         created = await studio('submit', request);
       }
       if (!currentConnection()) return;
+      acknowledgeSubmission(draftKey, submission);
       if (currentSubmission() === submission && !(canvasTask?.requestID === requestID && canvasTask.job)) {
         canvasTask = { requestID, job: created[0] };
       }
@@ -1072,10 +1084,10 @@
       toast(created.length > 1 ? '已提交创作与后续超分。' : '已提交到 Mac 的任务队列。');
       refreshJobs().catch(() => {});
     } catch (failure) {
-      if (!currentConnection()) return;
+      if (!currentConnection() || !submission.awaitingReceipt) return;
       const feedback = currentSubmission() === submission ? form.querySelector('.submission-feedback') : null;
       if (failure.status >= 400 && failure.status < 500 && drafts[draftKey] === current && current.submission === submission) {
-        current.submission = previous;
+        current.submission = previous === submission ? undefined : previous;
         saveDraft(draftKey);
       }
       const message = failure.message || '任务提交失败。';
@@ -1966,8 +1978,12 @@
     if (!summary && request > jobReply) {
       jobReply = request;
       jobs = reply.items;
-      if (requestID && currentSubmission()?.requestID === requestID && reply.submission !== undefined) {
-        canvasTask = { requestID, job: reply.submission };
+      if (requestID && reply.submission !== undefined) {
+        const matched = currentSubmission();
+        if (matched?.requestID === requestID) {
+          canvasTask = { requestID, job: reply.submission };
+          if (reply.submission) acknowledgeSubmission(key(), matched);
+        }
       }
       renderJobs(); renderPreview();
     }

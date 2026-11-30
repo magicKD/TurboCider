@@ -639,6 +639,62 @@ test('a submit network retry keeps the same request ID on the current connection
   assert.deepEqual(submissions[1], submissions[0]);
 });
 
+test('retrying an unacknowledged web submission after reload recovers the same Mac task', async t => {
+  const submissions = [], accepted = new Map();
+  const page = await workspace(t, 'create', {
+    readJobs: url => ({ items: [], busy: false, queued: 0,
+      submission: submissions.length > 2 ? accepted.get(url.searchParams.get('submission')) ?? null : null })
+  });
+  await page.route('**/api/studio/submit', route => {
+    const payload = route.request().postDataJSON();
+    submissions.push(payload);
+    if (!accepted.has(payload.requestID)) {
+      accepted.set(payload.requestID, { ...job, id: 'accepted-' + (accepted.size + 1), state: 'queued' });
+    }
+    if (submissions.length <= 2) return route.abort('failed');
+    return route.fulfill({ status: 201, json: [accepted.get(payload.requestID)] });
+  });
+  await prompt(page).fill('网络恢复后找回这次生成');
+  const submit = page.locator('#create button[type=submit]');
+  await submit.click();
+  await page.locator('#create .submission-feedback:not([hidden])').waitFor();
+  assert.equal(submissions.length, 2);
+  await page.reload();
+  assert.equal(await prompt(page).inputValue(), '网络恢复后找回这次生成');
+  await submit.click();
+  await page.getByText('已提交到 Mac 的任务队列。', { exact: true }).waitFor();
+  assert.deepEqual(submissions[2], submissions[0]);
+  assert.equal(accepted.size, 1);
+
+  const newSubmission = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await submit.click();
+  await newSubmission;
+  assert.notEqual(submissions[3].requestID, submissions[2].requestID);
+  assert.equal(accepted.size, 2);
+});
+
+test('acknowledging a submission does not replace a draft saved later in another tab', async t => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const first = await workspace(t, 'create', { context, submitResult: async () => {
+    await pending;
+    return [{ ...job, state: 'queued' }];
+  } });
+  await prompt(first).fill('第一个标签提交的草稿');
+  const requested = first.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await first.locator('#create button[type=submit]').click();
+  await requested;
+  const second = await workspace(t, 'create', { context });
+  const latest = '另一个标签正在编辑的草稿';
+  try { await prompt(second).fill(latest); }
+  finally { release(); }
+  await first.getByText('已提交到 Mac 的任务队列。', { exact: true }).waitFor();
+  await second.reload();
+  assert.equal(await prompt(second).inputValue(), latest);
+});
+
 test('a newer single-source choice wins over an earlier upload', async t => {
   let release;
   const pending = new Promise(resolve => { release = resolve; });
@@ -1020,6 +1076,11 @@ test('creation journey: refreshing before the submit reply still finds the accep
   assert.equal(await canvas.getByRole('heading', { name: '本次任务', exact: true }).count(), 1);
   await canvas.getByText('推理中', { exact: true }).first().waitFor();
   assert.equal(await prompt(page).inputValue(), current.prompt);
+  const accepted = requestID;
+  release();
+  const newRequest = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  assert.notEqual((await newRequest).postDataJSON().requestID, accepted);
 });
 
 test('creation journey: a rejection after switching pages keeps the error in the rebuilt form', async t => {
