@@ -147,6 +147,10 @@ enum LibraryTool {
         let modelID: String
         let path: String
     }
+    private struct ImportedPaths: Decodable {
+        let installations: [LibraryInstallation]
+        let errors: [String: String]
+    }
     private var pendingLoRARegistrations: [LoRARegistration] = []
     private var activeLoRARegistration: LoRARegistration?
     private var registrationErrors: [String] = []
@@ -234,7 +238,7 @@ enum LibraryTool {
         let originalModelID = studio.draft.modelID
         let originalPath = studio.draft.modelPaths[modelID]
         let report = try await readInspection(modelID: modelID, path: path, publishUnsupported: !allowUnsupported)
-        if let issue = report.issues.first(where: { !allowUnsupported || $0.code != "unsupported_model" }) {
+        if let issue = report.firstBlockingIssue(allowUnsupported: allowUnsupported) {
             throw NativeFailure(message: "无法使用此安装：\(issue.path) · \(issue.message)")
         }
         guard studio.workspaceResetID == workspace, studio.draft.modelID == originalModelID,
@@ -261,6 +265,14 @@ enum LibraryTool {
         busy = false; operation = nil; activeLoRARegistration = nil; cancellationMessage = nil
         startNextLoRARegistration()
     }
+    private func updateRoot(_ path: String) {
+        guard root != path else { return }
+        root = path
+        installations = []
+        loras = []
+        anePartitions = []
+        installationGeneration &+= 1
+    }
     private func readIndex(root libraryRoot: String? = nil) async throws {
         let libraryRoot = libraryRoot ?? root
         let data = try await metadataRunner(["list", "--root", libraryRoot])
@@ -268,9 +280,9 @@ enum LibraryTool {
         guard root == libraryRoot else { throw NativeFailure(message: "模型库目录已变化，请刷新当前模型库。") }
         let index = try LibraryTool.decode(LibraryIndex.self, from: data)
         installations = index.installations
-        installationGeneration &+= 1
         loras = index.loras ?? []
         anePartitions = index.anePartitions ?? []
+        installationGeneration &+= 1
     }
     /// Local file providers and privacy prompts can block even a metadata read.
     /// Keep their synchronous calls off MainActor; only publish returned values
@@ -293,7 +305,7 @@ enum LibraryTool {
     func refresh(studio: StudioState, migrate: Bool = false) {
         perform { [self] in
             let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"]))
-            root = location["root"] ?? root
+            updateRoot(location["root"] ?? root)
             if migrate {
                 // Older App versions stored bindings beside test/job output. Rebuild
                 // links from their resolved sources in the persistent library.
@@ -367,7 +379,7 @@ enum LibraryTool {
     func configure(root url: URL, studio: StudioState) {
         perform { [self] in
             let result = try LibraryTool.decode([String: String].self, from: await metadataRunner(["configure", url.path]))
-            root = result["root"] ?? url.path
+            updateRoot(result["root"] ?? url.path)
             try await readIndex()
             message = "模型库目录已更新。已有模型文件保持原位，可通过文件夹选择或配置重新登记。"
         }
@@ -385,16 +397,23 @@ enum LibraryTool {
         }
     }
     func importPaths(_ url: URL, studio: StudioState) {
+        let workspace = studio.workspaceResetID
+        let previousPaths = studio.libraryModelPaths
         perform { [self] in
-            let response = try await LibraryTool.run(["import", url.path, "--root", root])
+            let response = try await metadataRunner(["import", url.path, "--validate-installations", "--root", root])
+            let imported = try LibraryTool.decode(ImportedPaths.self, from: response)
             try await readIndex()
-            let raw = try JSONSerialization.jsonObject(with: response) as? [String: Any]
-            let result = raw?["result"] as? [String: Any]
-            if let errors = result?["errors"] as? [String: String], !errors.isEmpty { message = errors.values.sorted().joined(separator: "\n") }
-            if let imported = result?["installations"],
-               let data = try? JSONSerialization.data(withJSONObject: imported),
-               let items = try? JSONDecoder().decode([LibraryInstallation].self, from: data) {
-                for item in items { studio.applyLibraryInstallation(item, replace: true) }
+            var errors = imported.errors
+            for item in imported.installations {
+                guard studio.workspaceResetID == workspace, !studio.imageInputsBusy,
+                      studio.libraryModelPaths[item.modelID] == previousPaths[item.modelID] else {
+                    errors[item.modelID] = "已登记路径，创作配置已变化。可在本机模型中选择此安装。"
+                    continue
+                }
+                studio.applyLibraryInstallation(item, replace: true)
+            }
+            if !errors.isEmpty {
+                message = errors.sorted { $0.key < $1.key }.map { "\($0.key)：\($0.value)" }.joined(separator: "\n")
             }
         }
     }

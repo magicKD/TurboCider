@@ -26,7 +26,7 @@ private struct Failure: Encodable { let ok = false; let error: String }
             print("""
             turbocider library list [--root DIRECTORY]
             turbocider library inventory [--root DIRECTORY]
-            turbocider library register MODEL_ID DIRECTORY [--root DIRECTORY]
+            turbocider library register MODEL_ID DIRECTORY [--validate-installations] [--root DIRECTORY]
             turbocider library remove INSTALLATION_ID [--root DIRECTORY]
             turbocider library register-ane MODEL_ID MANIFEST.json [--root DIRECTORY]
             turbocider library remove-ane PARTITION_ID [--root DIRECTORY]
@@ -39,7 +39,7 @@ private struct Failure: Encodable { let ok = false; let error: String }
             turbocider library download-vae prunavaed [--root DIRECTORY]
             turbocider library configure DIRECTORY
             turbocider library resolve MODEL_ID [--root DIRECTORY]
-            turbocider library import CONFIG.json [--root DIRECTORY]
+            turbocider library import CONFIG.json [--validate-installations] [--root DIRECTORY]
             turbocider library shared-text MODEL_DIRECTORY
             turbocider library inspect MODEL_ID MODEL_DIRECTORY
             turbocider library components MODEL_ID MODEL_DIRECTORY
@@ -118,12 +118,12 @@ private struct Failure: Encodable { let ok = false; let error: String }
             guard let size = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]).fileSize,
                   size > 0, size <= 1024 * 1024 else { throw LibraryFailure(message: "组件配置文件必须为 1 MiB 以内的 JSON。") }
             emit(Success(result: try LibraryComponents.compose(LibraryCompositionRequest.decode(Data(contentsOf: file)), store: store)))
-        case "import" where args.count == 2:
+        case "import" where args.count == 2 || (args.count == 3 && args[2] == "--validate-installations"):
             let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[1]))) as? [String: Any]
             guard let paths = raw?["modelPaths"] as? [String: String] else { throw LibraryFailure(message: "Configuration must contain modelPaths.") }
             var imported: [LibraryInstallation] = []; var errors: [String: String] = [:]
             for (model, path) in paths.sorted(by: { $0.key < $1.key }) where !path.isEmpty {
-                do { imported.append(try store.register(modelID: model, path: URL(fileURLWithPath: path))) }
+                do { imported.append(try store.register(modelID: model, path: URL(fileURLWithPath: path), validateFiles: args.count == 3)) }
                 catch { errors[model] = error.localizedDescription }
             }
             if let loras = raw?["loras"] as? [[String: String]] {
@@ -160,8 +160,8 @@ private struct Failure: Encodable { let ok = false; let error: String }
             emit(Success(result: try store.read()))
         case "catalog" where args.count == 1:
             emit(Success(result: LibraryRecipe.all))
-        case "register" where args.count == 3:
-            emit(Success(result: try store.register(modelID: args[1], path: URL(fileURLWithPath: args[2]))))
+        case "register" where args.count == 3 || (args.count == 4 && args[3] == "--validate-installations"):
+            emit(Success(result: try store.register(modelID: args[1], path: URL(fileURLWithPath: args[2]), validateFiles: args.count == 4)))
         case "remove" where args.count == 2:
             try store.unregister(id: args[1]); emit(Success(result: ["removed": args[1], "files": "retained"]))
         case "plan" where args.count == 2, "download" where args.count == 2:

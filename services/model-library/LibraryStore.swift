@@ -146,7 +146,8 @@ struct LibraryStore: Sendable {
 
     /// Record an existing directory. Registration never copies or removes it.
     @discardableResult func register(modelID: String, path: URL, name: String? = nil,
-                                    components: [String: LibraryComponent] = [:]) throws -> LibraryInstallation {
+                                    components: [String: LibraryComponent] = [:],
+                                    validateFiles: Bool = false) throws -> LibraryInstallation {
         let lease = try acquireLease(); defer { withExtendedLifetime(lease) {} }
         try Self.validateIdentifier(modelID)
         let canonical = path.standardizedFileURL.resolvingSymlinksInPath()
@@ -159,7 +160,13 @@ struct LibraryStore: Sendable {
             if ext == "mlpackage", !FileManager.default.fileExists(atPath: canonical.appendingPathComponent("Manifest.json").path) {
                 throw LibraryFailure(message: "Core ML 模型包缺少 Manifest.json，请重新解压。")
             }
-        } else if !isDirectory { throw LibraryFailure(message: "Choose an existing model directory.") }
+        } else {
+            guard isDirectory else { throw LibraryFailure(message: "Choose an existing model directory.") }
+            if validateFiles, let issue = InstallationInspection.inspect(modelID: modelID, root: canonical)
+                .firstBlockingIssue(allowUnsupported: true) {
+                throw LibraryFailure(message: "无法使用此安装：\(issue.path) · \(issue.message)")
+            }
+        }
         for (key, component) in components {
             try Self.validateRelativePath(key)
             guard !component.compatibility.isEmpty, FileManager.default.fileExists(atPath: component.path) else {

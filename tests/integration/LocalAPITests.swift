@@ -308,6 +308,33 @@ import Foundation
         try check(api.httpPort == 0 && !store.externalServiceActive, "Native exit retained HTTP/execution ownership")
         do { _ = try await health(interruptedURL); throw NativeFailure(message: "HTTP survived native exit") }
         catch is URLError { }
+        let accumulatedDirectory = root.appendingPathComponent("accumulated-shared-history")
+        try FileManager.default.createDirectory(at: accumulatedDirectory, withIntermediateDirectories: true)
+        let request = NativeRequest(prompt: "history fixture", output: accumulatedDirectory.appendingPathComponent("unused.png").path)
+        let requestJSON = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        let accumulated = (1...10_001).reversed().map { index in
+            NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: Double(index)),
+                request: request, state: "failed", phase: "failed", completed: 0, total: 1,
+                elapsed: 0, automationRequestJSON: requestJSON)
+        }
+        try JSONEncoder().encode(accumulated).write(to: accumulatedDirectory.appendingPathComponent("jobs.json"))
+        let populatedStore = NativeJobStore(directory: accumulatedDirectory)
+        await api.startShared(store: populatedStore)
+        try check(api.running && api.shared && !populatedStore.externalServiceActive, "Shared HTTP service could not start with existing history")
+        let accumulatedHealth = try await health(api.httpURL)
+        try check(accumulatedHealth["history_count"] as? Int == accumulated.count, "Loopback API did not see the full accumulated history")
+        await api.refreshJobs(offset: 10_000)
+        let loadedLargeHistory = api.jobs.map(\.id) == [accumulated.last!.id.uuidString] &&
+            api.jobsOffset == 10_000 && api.jobsTotal == accumulated.count && !api.jobsStale
+        try populatedStore.deleteJobs(Set(accumulated.dropFirst().map(\.id)))
+        await api.refreshJobs(offset: 10_000)
+        let recoveredShrinkingHistory = api.jobs.map(\.id) == [accumulated[0].id.uuidString] &&
+            api.jobsOffset == 0 && api.jobsTotal == 1 && api.jobsNextOffset == nil && !api.jobsStale
+        try check(loadedLargeHistory && recoveredShrinkingHistory,
+                  "Shared history failed: loaded all persisted entries = \(loadedLargeHistory), returned to a valid page after deletion = \(recoveredShrinkingHistory)")
+        api.stop()
+        try check(!api.running && !api.changing && api.jobsStale, "Shared service did not stop cleanly after history changes")
+        print("PASS: App-backed API displays accumulated history and returns to a valid page after desktop deletions")
         print("PASS: App API lifecycle, execution ownership, history/result validation, safe pagination, retained stale history, slow-page and restarted-service isolation; automatic HTTP startup, occupied-port rollback, stop and native-exit shutdown")
     }
 }

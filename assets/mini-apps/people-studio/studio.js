@@ -533,6 +533,7 @@
   });
   $('#wbClearAll')?.addEventListener('click', () => {
     if (!allSelectedCount()) return;
+    importVersion++;
     const snap = {
       persons: W.persons.slice(),
       garments: W.garments.slice(),
@@ -698,57 +699,46 @@
     toast(W.mode === 'gen' ? '已设为脸部参考（生成时保持这张脸）' : '已设为人物照片');
   }
 
-  async function addPersons(fileList) {
+  async function addDraftFiles(fileList, slot) {
     const files = [...fileList].filter(f => /^image\//.test(f.type));
     if (!files.length) return toast('请选择图片文件');
-    for (const f of files) {
-      if (W.persons.length >= 3) {
-        toast('最多 3 张人物照片');
-        break;
-      }
-      try {
-        if (desktop) {
-          const media = await desktop.importImage(f, f.name);
-          W.persons.push({ tcMediaID: media.id, name: media.name, url: media.url, w: media.width, h: media.height });
-        } else {
-          const url = URL.createObjectURL(f);
-          try {
-            const res = await toJpeg(url, 1536);
-            W.persons.push({ blob: res.blob, url: URL.createObjectURL(res.blob), w: res.w, h: res.h });
-          } finally { URL.revokeObjectURL(url); }
-        }
-      } catch (error) {
-        toast(desktop ? error.message : '无法读取这张图片');
-      }
-    }
-    render();
-  }
-
-  async function addGarmentFiles(fileList) {
-    const files = [...fileList].filter(f => /^image\//.test(f.type));
-    if (!files.length) return toast('请选择图片文件');
+    const group = W[slot], version = importVersion, portrait = slot === 'persons';
+    const limit = portrait ? 3 : 2, limitMessage = portrait ? '最多 3 张人物照片' : '最多 2 张服装参考图';
+    const current = () => version === importVersion && W[slot] === group;
     for (const file of files) {
-      if (W.garments.length >= 2) {
-        toast('最多 2 张服装参考图');
+      if (!current()) return;
+      if (group.length >= limit) {
+        toast(limitMessage);
         break;
       }
       try {
+        let ref;
         if (desktop) {
           const media = await desktop.importImage(file, file.name);
-          W.garments.push({ kind: 'file', name: media.name, tcMediaID: media.id, url: media.url });
+          const imported = { name: media.name, tcMediaID: media.id, url: media.url };
+          ref = portrait ? { ...imported, w: media.width, h: media.height } : { ...imported, kind: 'file' };
         } else {
           const url = URL.createObjectURL(file);
           try {
-            const result = await toJpeg(url, 1280);
-            W.garments.push(fileItem(result.blob, file.name));
+            const { blob, w, h } = await toJpeg(url, portrait ? 1536 : 1280);
+            ref = portrait ? { blob, url: URL.createObjectURL(blob), w, h } : fileItem(blob, file.name);
           } finally { URL.revokeObjectURL(url); }
         }
+        if (!current() || group.length >= limit) {
+          if (ref.blob) URL.revokeObjectURL(ref.url);
+          if (current()) toast(limitMessage);
+          break;
+        }
+        group.push(ref);
       } catch (error) {
-        toast(desktop ? error.message : '无法读取服装图');
+        if (current()) toast(desktop ? error.message : portrait ? '无法读取这张图片' : '无法读取服装图');
       }
     }
-    render();
+    if (current()) render();
   }
+
+  const addPersons = files => addDraftFiles(files, 'persons');
+  const addGarmentFiles = files => addDraftFiles(files, 'garments');
 
   async function addLocalMaterials(fileList) {
     if (!desktop) return;

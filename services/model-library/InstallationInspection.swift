@@ -21,6 +21,9 @@ struct InstallationInspection: Codable, Sendable {
     var checkedWeightFiles = 0
     var referencedWeightBytes: UInt64 = 0
     var status: String { !issues.isEmpty ? "incomplete" : preparation.isEmpty ? "files_present" : "needs_preparation" }
+    func firstBlockingIssue(allowUnsupported: Bool) -> InstallationIssue? {
+        issues.first { !allowUnsupported || $0.code != "unsupported_model" }
+    }
     var title: String {
         switch status {
         case "incomplete": return "组件缺失或无效"

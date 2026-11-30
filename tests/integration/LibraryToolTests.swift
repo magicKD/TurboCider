@@ -67,6 +67,16 @@ import os
         guard location["root"] == newRoot.path, LibraryStore.defaultRoot.path == newRoot.path else {
             throw NativeFailure(message: "Could not recover a library with an unavailable previous root")
         }
+        let readOnlyRoot = root.appendingPathComponent("read-only-library")
+        try FileManager.default.createDirectory(at: readOnlyRoot, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o500])
+        do {
+            _ = try await LibraryTool.run(["configure", readOnlyRoot.path], executable: executable)
+            throw NativeFailure(message: "Configured a read-only library that cannot register models")
+        } catch let error as NativeFailure where error.message.contains("可写目录") {}
+        guard LibraryStore.defaultRoot.path == newRoot.path else {
+            throw NativeFailure(message: "Rejected configuration replaced the previous writable library")
+        }
 
         let stub = root.appendingPathComponent("slow-helper")
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)

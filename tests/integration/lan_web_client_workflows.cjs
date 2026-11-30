@@ -35,7 +35,7 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
       case '/api/studio/catalog': return route.fulfill({ json: readCatalog?.() ?? additionalCatalog });
       case '/api/studio/jobs':
         return route.fulfill({ json: readJobs?.(url) ?? { items: [job], busy: false, queued: 0 } });
-      case '/api/studio/device': return route.fulfill(readDevice?.() ?? { json: { cacheDays: 7, download: false } });
+      case '/api/studio/device': return route.fulfill(await readDevice?.() ?? { json: { cacheDays: 7, download: false } });
       case '/api/studio/upload': return route.fulfill({ json: await uploadMedia(route.request()) });
       case '/api/studio/model-request':
         return route.fulfill({ json: await requestModel(route.request().postDataJSON()) });
@@ -392,6 +392,115 @@ test('reference upload stops before sending later files to a reconnected workspa
   await reply.finished();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.deepEqual(uploads, [['upload-workspace-a', 'first.png']]);
+});
+
+test('a delayed error from an earlier connection leaves the reconnected workspace usable', async t => {
+  let workspaceID = 'delayed-error-a', release, calls = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'create', {
+    readSession: () => ({ state: 'ready', workspace: workspaceID }),
+    async readDevice() {
+      if (++calls === 1) await pending;
+      return { status: 401, json: { error: '连接失效' } };
+    }
+  });
+  await prompt(page).waitFor();
+  const request = page.waitForRequest(request => request.url().endsWith('/api/studio/device'));
+  const oldResponse = page.evaluate(() => TC.api('/api/studio/device').catch(error => error.status));
+  await request;
+  try {
+    await page.evaluate(() => TC.api('/api/studio/device').catch(() => {}));
+    const reconnect = button(page, '重试连接');
+    await reconnect.waitFor();
+    workspaceID = 'delayed-error-b';
+    await reconnect.click();
+    await page.waitForFunction(() => TC.getSession()?.workspace === 'delayed-error-b');
+  } finally { release(); }
+  assert.equal(await oldResponse, 401);
+  assert.equal(await page.evaluate(() => TC.getSession()?.workspace), 'delayed-error-b');
+  await prompt(page).fill('已恢复连接的草稿');
+});
+
+test('library upload stops before sending later files to a reconnected workspace', async t => {
+  let workspaceID = 'library-upload-a', release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const uploads = [];
+  const page = await workspace(t, 'library', {
+    readSession: () => ({ state: 'ready', workspace: workspaceID }),
+    readDevice: () => ({ status: 401, json: { error: '连接失效' } }),
+    async uploadMedia(request) {
+      uploads.push([workspaceID, request.headers()['x-turbocider-filename']]);
+      if (uploads.length === 1) await pending;
+      return { ...own, id: 'library-upload-' + uploads.length };
+    }
+  });
+  const first = page.waitForRequest(request => request.url().endsWith('/api/studio/upload'));
+  await page.getByLabel('导入素材', { exact: true }).setInputFiles(['first.png', 'second.png'].map(name => ({
+    name, mimeType: 'image/png', buffer: Buffer.from('isolated fixture')
+  })));
+  const request = await first;
+  try {
+    await page.evaluate(() => TC.api('/api/studio/device').catch(() => {}));
+    const reconnect = button(page, '重试连接');
+    await reconnect.waitFor();
+    workspaceID = 'library-upload-b';
+    await reconnect.click();
+    await page.waitForFunction(() => TC.getSession()?.workspace === 'library-upload-b');
+  } finally { release(); }
+  const response = await request.response();
+  await response.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(uploads, [['library-upload-a', 'first.png']]);
+});
+
+test('a submit network retry never sends the previous draft to a reconnected workspace', async t => {
+  let workspaceID = 'submit-retry-a', release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const submissions = [];
+  const page = await workspace(t, 'create', {
+    readSession: () => ({ state: 'ready', workspace: workspaceID }),
+    readDevice: () => ({ status: 401, json: { error: '连接失效' } })
+  });
+  await page.route('**/api/studio/submit', async route => {
+    submissions.push(workspaceID);
+    if (submissions.length === 1) {
+      await pending;
+      await route.abort('failed');
+    } else { await route.fulfill({ status: 201, json: [{ ...job, state: 'queued' }] }); }
+  });
+  await prompt(page).fill('前一连接的草稿');
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  const original = await sent;
+  const failed = page.waitForEvent('requestfailed', request => request === original);
+  try {
+    await page.evaluate(() => TC.api('/api/studio/device').catch(() => {}));
+    const reconnect = button(page, '重试连接');
+    await reconnect.waitFor();
+    workspaceID = 'submit-retry-b';
+    await reconnect.click();
+    await page.waitForFunction(() => TC.getSession()?.workspace === 'submit-retry-b');
+  } finally { release(); }
+  await failed;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.deepEqual(submissions, ['submit-retry-a']);
+  assert.equal(await prompt(page).inputValue(), '');
+});
+
+test('a submit network retry keeps the same request ID on the current connection', async t => {
+  const page = await workspace(t, 'create');
+  const submissions = [];
+  await page.route('**/api/studio/submit', route => {
+    submissions.push(route.request().postDataJSON());
+    return submissions.length === 1 ? route.abort('failed')
+      : route.fulfill({ status: 201, json: [{ ...job, state: 'queued' }] });
+  });
+  await prompt(page).fill('保留请求编号的重试');
+  await page.locator('#create button[type=submit]').click();
+  await page.getByText('已提交到 Mac 的任务队列。', { exact: true }).waitFor();
+  assert.equal(submissions.length, 2);
+  assert.ok(submissions[0].requestID);
+  assert.deepEqual(submissions[1], submissions[0]);
 });
 
 test('a newer single-source choice wins over an earlier upload', async t => {
@@ -961,7 +1070,7 @@ test('priority: partial Mac image history keeps the surviving image number and c
   assert.deepEqual(sent[0]?.media, [jacket.id]);
 });
 
-test('priority: People Studio checks staged task counts before resolving references or planning', async t => {
+async function peopleStudio(t, setup) {
   const miniAppOrigin = 'http://people-studio.test';
   const root = path.resolve(__dirname, '../../assets/mini-apps/people-studio');
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -972,7 +1081,14 @@ test('priority: People Studio checks staged task counts before resolving referen
     if (url.origin !== miniAppOrigin) return route.abort();
     return route.fulfill({ path: path.join(root, url.pathname === '/' ? 'index.html' : url.pathname) });
   });
-  await page.addInitScript(() => {
+  await page.addInitScript(setup);
+  await page.goto(miniAppOrigin + '/#studio');
+  await page.locator('#wbGo').waitFor();
+  return page;
+}
+
+test('priority: People Studio checks staged task counts before resolving references or planning', async t => {
+  const page = await peopleStudio(t, () => {
     window.plannedBatches = [];
     window.boundReferences = 0;
     window.TurboCider = {
@@ -985,7 +1101,6 @@ test('priority: People Studio checks staged task counts before resolving referen
       workflow: { async plan(request) { window.plannedBatches.push(request); throw Error('Fixture stops after planning.'); } }
     };
   });
-  await page.goto(miniAppOrigin + '/#studio');
   await page.locator('#wbExample').click();
   await page.locator('#wbAllAng').click();
   await page.locator('#wbN').selectOption('4');
@@ -1011,4 +1126,56 @@ test('priority: People Studio checks staged task counts before resolving referen
   await go.click();
   await page.waitForFunction(() => window.plannedBatches.length === 1);
   assert.equal(await page.evaluate(() => plannedBatches[0].shots.length), 12);
+});
+
+async function personImports(t) {
+  return peopleStudio(t, () => {
+    window.importedNames = [];
+    const pending = new Promise(resolve => { window.finishSlowImport = resolve; });
+    window.TurboCider = {
+      platform: 'browser',
+      storage: { async set() {} },
+      call: async () => [],
+      media: { async import(file, name) {
+        window.importedNames.push(name);
+        if (name === 'slow.png') await pending;
+        return { id: name, url: '/samples/demo-person.webp', width: 96, height: 96, name };
+      } },
+      jobs: { async list() { return []; } }
+    };
+  });
+}
+
+function personFiles(...names) {
+  return names.map(name => ({ name, mimeType: 'image/png', buffer: Buffer.from('isolated fixture') }));
+}
+
+test('People Studio keeps its three-portrait limit across overlapping file imports', async t => {
+  const page = await personImports(t);
+  const input = page.locator('#wbFile'), portraits = page.locator('#wbPersons .pp');
+  await input.setInputFiles(personFiles('one.png', 'two.png'));
+  await portraits.nth(1).waitFor();
+  await input.setInputFiles(personFiles('slow.png'));
+  await page.waitForFunction(() => importedNames.includes('slow.png'));
+  try {
+    await input.setInputFiles(personFiles('four.png'));
+    await page.waitForFunction(() => document.querySelectorAll('#wbPersons .pp').length === 3);
+  } finally { await page.evaluate(() => finishSlowImport()); }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await portraits.count(), 3);
+});
+
+test('People Studio clearing the board keeps a pending upload out of the new draft', async t => {
+  const page = await personImports(t);
+  const input = page.locator('#wbFile'), portraits = page.locator('#wbPersons .pp');
+  await input.setInputFiles(personFiles('original.png'));
+  await portraits.first().waitFor();
+  await input.setInputFiles(personFiles('slow.png'));
+  await page.waitForFunction(() => importedNames.includes('slow.png'));
+  try {
+    await page.locator('#wbClearAll').click();
+    assert.equal(await portraits.count(), 0);
+  } finally { await page.evaluate(() => finishSlowImport()); }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await portraits.count(), 0);
 });

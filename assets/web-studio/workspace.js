@@ -1018,6 +1018,7 @@
     const workspace = getSession()?.workspace;
     const token = { requestID };
     busyToken = token;
+    const currentConnection = () => busyToken === token && getSession()?.workspace === workspace;
     refreshComposerSubmission();
     error.hidden = true;
     const payload = composerRequest(current, instruction);
@@ -1031,8 +1032,11 @@
       let created;
       const request = { ...payload, requestID };
       try { created = await studio('submit', request); }
-      catch (error) { if (!(error instanceof TypeError)) throw error; created = await studio('submit', request); }
-      if (getSession()?.workspace !== workspace) return;
+      catch (error) {
+        if (!(error instanceof TypeError) || !currentConnection()) throw error;
+        created = await studio('submit', request);
+      }
+      if (!currentConnection()) return;
       if (currentSubmission() === submission && !(canvasTask?.requestID === requestID && canvasTask.job)) {
         canvasTask = { requestID, job: created[0] };
       }
@@ -1049,7 +1053,7 @@
       toast(created.length > 1 ? '已提交创作与后续超分。' : '已提交到 Mac 的任务队列。');
       refreshJobs().catch(() => {});
     } catch (failure) {
-      if (getSession()?.workspace !== workspace) return;
+      if (!currentConnection()) return;
       const feedback = currentSubmission() === submission ? form.querySelector('.submission-feedback') : null;
       if (failure.status >= 400 && failure.status < 500 && drafts[draftKey] === current && current.submission === submission) {
         current.submission = previous;
@@ -1504,14 +1508,24 @@
       Object.values(draft.roles || {}).some(reference => reference?.id === id));
   }
   function renderGallery() {
-    const manager = getSession()?.canManage === true;
+    const session = getSession();
+    const manager = session?.canManage === true;
     const scope = libraryScope;
     const isOwn = scope === 'own';
     const libraryFilter = libraryFilters[scope];
     const add = buildFileInput('导入素材', 'image/*,.heic,.heif,video/mp4,video/quicktime,.mov,.m4v,.mp4', async files => {
-      for (const file of files) await upload(file, /\.(mov|m4v|mp4)$/i.test(file.name) ? 'video' : 'image');
-      await renderLibrary();
-      toast('已添加到素材库。');
+      const current = () => session && getSession()?.workspace === session.workspace;
+      try {
+        for (const file of files) {
+          if (!current()) return;
+          await upload(file, /\.(mov|m4v|mp4)$/i.test(file.name) ? 'video' : 'image');
+        }
+        if (!current()) return;
+        if (page === 'library') await renderLibrary();
+        if (current()) toast('已添加到素材库。');
+      } catch (error) {
+        if (current()) throw error;
+      }
     }, true);
     setChildren($('library-options'), [manager ? button(isOwn ? '查看 Mac 结果' : '返回我的素材',
       action(() => renderLibrary(isOwn ? 'host' : 'own'))) : null, isOwn ? add : null]);

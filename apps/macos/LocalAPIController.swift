@@ -264,16 +264,16 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
     private func invalidateJobs() {
         jobsRequestID = UUID(); jobsLoading = false; jobsStale = true
     }
-    private static func pageInteger(_ value: Any?, maximum: Int = Int(Int32.max)) -> Int? {
+    private static func pageInteger(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue.isFinite, number.doubleValue == floor(number.doubleValue),
-              number.doubleValue >= 0, number.doubleValue <= Double(maximum) else { return nil }
+              number.doubleValue >= 0, number.doubleValue <= Double(Int32.max) else { return nil }
         return number.intValue
     }
     func refreshJobs(offset: Int? = nil) async {
         let generation = lifecycleID
         guard current(generation) else { jobsStale = true; return }
-        let page = offset ?? jobsOffset
+        var page = offset ?? jobsOffset
         guard (0...Int(Int32.max)).contains(page) else {
             jobsError = "API 历史页码超出支持范围。"; jobsStale = true; return
         }
@@ -283,26 +283,35 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
             if current(generation), jobsRequestID == requestID { jobsLoading = false }
         }
         do {
-            let raw = try await rpc(["action": "jobs", "offset": page, "limit": Self.jobsPageSize])
-            guard current(generation), jobsRequestID == requestID else { return }
-            guard let result = raw["result"] as? [String: Any],
-                  let entries = result["jobs"] as? [[String: Any]], entries.count <= Self.jobsPageSize,
-                  let total = Self.pageInteger(result["total"], maximum: 10000), entries.count <= total else {
-                throw NativeFailure(message: "API 返回了无效任务分页。")
+            while true {
+                let raw = try await rpc(["action": "jobs", "offset": page, "limit": Self.jobsPageSize])
+                guard current(generation), jobsRequestID == requestID else { return }
+                guard let result = raw["result"] as? [String: Any],
+                      let entries = result["jobs"] as? [[String: Any]], entries.count <= Self.jobsPageSize,
+                      let total = Self.pageInteger(result["total"]), entries.count <= max(0, total - page) else {
+                    throw NativeFailure(message: "API 返回了无效任务分页。")
+                }
+                let next: Int?
+                if result["next_offset"] is NSNull { next = nil }
+                else {
+                    guard let value = Self.pageInteger(result["next_offset"]), value > page, value < total,
+                          value == page + entries.count else { throw NativeFailure(message: "API 返回了无效下一页位置。") }
+                    next = value
+                }
+                // Desktop history deletion can leave the current page past the
+                // end. Retry at the last valid page for this smaller history.
+                if total > 0 && page >= total {
+                    page = (total - 1) / Self.jobsPageSize * Self.jobsPageSize
+                    continue
+                }
+                let loaded = try entries.map(LocalAPIJob.init)
+                guard Set(loaded.map(\.id)).count == loaded.count else {
+                    throw NativeFailure(message: "API 返回了重复任务记录。")
+                }
+                jobs = loaded; jobsTotal = total; jobsOffset = total == 0 ? 0 : page; jobsNextOffset = next
+                jobsStale = false; jobsError = nil; jobsUpdatedAt = Date()
+                return
             }
-            let next: Int?
-            if result["next_offset"] is NSNull { next = nil }
-            else {
-                guard let value = Self.pageInteger(result["next_offset"]), value > page, value < total,
-                      value == page + entries.count else { throw NativeFailure(message: "API 返回了无效下一页位置。") }
-                next = value
-            }
-            let loaded = try entries.map(LocalAPIJob.init)
-            guard Set(loaded.map(\.id)).count == loaded.count else {
-                throw NativeFailure(message: "API 返回了重复任务记录。")
-            }
-            jobs = loaded; jobsTotal = total; jobsOffset = total == 0 ? 0 : page; jobsNextOffset = next
-            jobsStale = false; jobsError = nil; jobsUpdatedAt = Date()
         } catch {
             guard current(generation), jobsRequestID == requestID else { return }
             jobsError = error.localizedDescription; jobsStale = true

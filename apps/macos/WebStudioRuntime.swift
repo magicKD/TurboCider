@@ -1159,6 +1159,16 @@ import UniformTypeIdentifiers
         return true
     }
 
+    func registerPickedModel(_ file: URL, model: String) async throws {
+        let libraryRoot = library.root
+        let data = try await LibraryTool.run(["register", model, file.path, "--validate-installations", "--root", libraryRoot])
+        let install = try LibraryTool.decode(LibraryInstallation.self, from: data)
+        try Task.checkCancellation()
+        guard library.root == libraryRoot else { throw failure(409, "模型库目录已变化，请在当前模型库重新登记。") }
+        studio.applyLibraryInstallation(install, replace: false)
+        library.refresh(studio: studio)
+    }
+
     private func pickHostFile(_ request: HostRequest) async throws {
         guard !hostPickerOpen, !library.busy, let app = NSApp, let window = app.mainWindow ?? app.keyWindow else {
             throw failure(409, "请打开 Mac 上的 TurboCider 窗口，并等待模型库操作结束。")
@@ -1192,12 +1202,7 @@ import UniformTypeIdentifiers
         switch request.action {
         case "pickModel":
             if let variant = UpscaleVariant.from(modelID: model) { library.registerUpscaler(file, variant: variant, studio: studio) }
-            else {
-                let data = try await LibraryTool.run(["register", model, file.path, "--root", library.root])
-                let install = try LibraryTool.decode(LibraryInstallation.self, from: data)
-                studio.applyLibraryInstallation(install, replace: false)
-                library.refresh(studio: studio)
-            }
+            else { try await registerPickedModel(file, model: model) }
         case "pickANE": library.registerANE(file, modelID: model)
         case "pickLoRA": library.importLoRAManifest(file)
         case "pickModelRoot": library.configure(root: file, studio: studio)

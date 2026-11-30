@@ -291,6 +291,15 @@ import Darwin
                 return try response(report)
             case "configure":
                 return try response(["root": arguments[1]])
+            case "import":
+                guard arguments.contains("--validate-installations") else {
+                    throw NativeFailure(message: "Model path import bypassed validation")
+                }
+                struct ImportedPaths: Encodable {
+                    let installations: [LibraryInstallation]
+                    let errors: [String: String] = [:]
+                }
+                return try response(ImportedPaths(installations: indexes[arguments[4]]?.installations ?? []))
             case "register-lora":
                 let modelID = arguments[1], path = arguments[2], root = arguments[4]
                 if failPaths.contains(path) { throw NativeFailure(message: "fixture registration failed") }
@@ -425,7 +434,97 @@ import Darwin
                   "Manual component retry did not clear cancellation state")
         try await managedInstallationSelection(directory: directory)
         try await aneSelection(directory: directory)
+        try await switchingRootAfterIndexFailure(directory: directory)
+        try await importingPathsChecksInstallations(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func switchingRootAfterIndexFailure(directory: URL) async throws {
+        let oldRoot = directory.appendingPathComponent("previous-index")
+        let newRoot = directory.appendingPathComponent("unreadable-index")
+        let previous = LibraryInstallation(id: "old-installation", modelID: "flux2-klein-4b", name: "Old",
+            path: oldRoot.path, managed: false, components: [:], createdAt: Date())
+        let previousLoRA = LibraryLoRA(id: "old-lora", modelID: previous.modelID, path: oldRoot.appendingPathComponent("old.safetensors").path, name: "Old LoRA")
+        let next = LibraryInstallation(id: "new-installation", modelID: "qwen-image-2.1", name: "New",
+            path: newRoot.path, managed: false, components: [:], createdAt: Date())
+        let helper = Helper()
+        helper.indexes[oldRoot.path] = LibraryIndex(installations: [previous], loras: [previousLoRA])
+        helper.indexes[newRoot.path] = LibraryIndex(installations: [next])
+        let controller = ModelLibraryController(root: oldRoot, metadataRunner: helper.run)
+        let studio = StudioState(directory: directory.appendingPathComponent("root-switch-draft"), models: [])
+        controller.configure(root: oldRoot, studio: studio)
+        try await wait("load previous catalog") { !controller.busy }
+        try check(controller.installations.first?.id == previous.id && controller.loras.first?.id == previousLoRA.id,
+                  "Previous catalog fixture did not load")
+        helper.failListOnce = true
+        controller.configure(root: newRoot, studio: studio)
+        try await wait("failed catalog read after directory switch") { !controller.busy }
+        try check(controller.root == newRoot.path && controller.message?.contains("fixture index read failed") == true,
+                  "Directory switch did not expose the new root and its read failure")
+        try check(controller.installations.isEmpty && controller.loras.isEmpty,
+                  "Failed catalog read exposed previous library entries under the new root")
+        controller.configure(root: newRoot, studio: studio)
+        try await wait("retry catalog read after directory switch") { !controller.busy }
+        try check(controller.installations.map(\.id) == [next.id] && controller.loras.isEmpty,
+                  "Directory switch retry did not recover the new catalog")
+        print("PASS: a failed index read cannot expose old model and LoRA entries after changing libraries")
+    }
+
+    private static func importingPathsChecksInstallations(directory: URL) async throws {
+        let root = directory.appendingPathComponent("import-library")
+        let previousPath = directory.appendingPathComponent("previous-model")
+        let incomplete = directory.appendingPathComponent("empty-imported-flux")
+        let ready = directory.appendingPathComponent("ready-imported-qwen")
+        let fm = FileManager.default
+        for path in [previousPath, incomplete, ready] { try fm.createDirectory(at: path, withIntermediateDirectories: true) }
+        let flux = "flux2-klein-4b", qwen = "qwen-image-2.1"
+        func write(_ path: String, _ data: Data) throws {
+            let file = ready.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        try write("processor/tokenizer.json", Data(#"{"model":{"type":"BPE"}}"#.utf8))
+        guard let recipe = LibraryRecipe.all.first(where: { $0.modelID == qwen }) else {
+            throw NativeFailure(message: "Qwen model fixture recipe unavailable")
+        }
+        let header = Data(#"{"weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.utf8)
+        var length = UInt64(header.count).littleEndian
+        var tensor = withUnsafeBytes(of: &length) { Data($0) }
+        tensor.append(header); tensor.append(contentsOf: [0, 0])
+        for path in recipe.include where path.hasSuffix(".safetensors") { try write(path, tensor) }
+        let config = directory.appendingPathComponent("imported-model-paths.json")
+        try JSONEncoder().encode(["modelPaths": [flux: incomplete.path, qwen: ready.path]]).write(to: config)
+        let studio = StudioState(directory: directory.appendingPathComponent("model-path-import-draft"), models: [])
+        studio.draft.modelPaths[flux] = previousPath.path
+        studio.draft.prompt = "Keep this draft"
+        let controller = ModelLibraryController(root: root)
+        controller.importPaths(config, studio: studio)
+        try await wait("validate models from path configuration") { !controller.busy }
+        try check(studio.draft.modelPaths[flux] == previousPath.path,
+                  "An incomplete imported path replaced the user's configured model")
+        try check(studio.draft.modelPaths[qwen] == ready.resolvingSymlinksInPath().path && studio.draft.prompt == "Keep this draft",
+                  "Invalid entry prevented a valid model or modified unrelated draft inputs")
+        try check(controller.message?.contains(flux) == true && controller.message?.contains("tokenizer/tokenizer.json") == true,
+                  "Model path import omitted the model and the component that needs repair")
+        let persisted = try LibraryStore(root: root).read()
+        try check(persisted.installations.map(\.modelID) == [qwen],
+                  "An invalid import left a registration the App could select after restarting")
+
+        let delayed = Helper()
+        defer { delayed.release() }
+        delayed.indexes[root.path] = persisted
+        delayed.holdCommand = "list"
+        let delayedController = ModelLibraryController(root: root, metadataRunner: delayed.run)
+        delayedController.importPaths(config, studio: studio)
+        try await wait("hold import before applying draft paths") { delayed.isHeld }
+        studio.draft.modelPaths[qwen] = previousPath.path
+        delayed.release()
+        try await wait("finish import after changing the current model") { !delayedController.busy }
+        try check(studio.draft.modelPaths[qwen] == previousPath.path &&
+                  delayedController.installations.map(\.modelID) == [qwen] &&
+                  delayedController.message?.contains("创作配置已变化") == true,
+                  "A delayed import overrode the new draft selection or lost the validated registration")
+        print("PASS: model-path import rejects invalid entries and preserves valid registrations, existing paths and newer draft choices")
     }
 
     private static func managedInstallationSelection(directory: URL) async throws {

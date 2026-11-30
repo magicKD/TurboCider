@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct LibrarySettings: Codable, Sendable {
     var modelRoot: String
@@ -12,6 +13,9 @@ struct LibrarySettings: Codable, Sendable {
             throw LibraryFailure(message: "TURBOCIDER_MODEL_LIBRARY overrides saved settings; change that environment variable first.")
         }
         let store = try LibraryStore(root: root)
+        guard Darwin.access(store.root.path, W_OK | X_OK) == 0 else {
+            throw LibraryFailure(message: "模型库需要可写目录来保存登记。只读磁盘上的权重可单独导入模型路径。")
+        }
         _ = try store.read()
         let file = file
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

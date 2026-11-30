@@ -101,6 +101,23 @@ import UniformTypeIdentifiers
         }
     }
 
+    private static func checkPickedModel(runtime: MiniAppRuntime, library: ModelLibraryController, root: URL) async throws {
+        let model = "flux2-klein-4b"
+        let path = root.appendingPathComponent("empty-model")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        let originalPath = runtime.studio.draft.modelPaths[model]
+        let webStudio = WebStudioRuntime(runtime: runtime, library: library, api: nil)
+        var message: String?
+        do { try await webStudio.registerPickedModel(path, model: model) }
+        catch { message = error.localizedDescription }
+        try check(message?.contains("tokenizer/tokenizer.json") == true,
+                  "The Web model picker accepted an empty FLUX directory or lost its diagnostic: \(message ?? "no error")")
+        let index = try LibraryStore(root: URL(fileURLWithPath: library.root)).read()
+        try check(index.installations.allSatisfy { $0.path != path.resolvingSymlinksInPath().path }
+                    && runtime.studio.draft.modelPaths[model] == originalPath,
+                  "The rejected folder changed the model index or the desktop draft")
+    }
+
     static func run() async throws {
         let args = CommandLine.arguments
         guard args.count == 3 || (args.count == 7 && args[3] == "--serve") else {
@@ -174,6 +191,7 @@ import UniformTypeIdentifiers
             try await serveBrowserTest(root: root, web: web, apiURL: apiURL, installation: install, store: store, model: model)
             return
         }
+        try await checkPickedModel(runtime: runtime, library: library, root: root)
 
         let landing = try await fetch(url, "/")
         try check(landing.status == 200 && landing.text().contains("viewport"), "Responsive application shell missing")

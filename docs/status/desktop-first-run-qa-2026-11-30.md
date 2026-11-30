@@ -42,6 +42,28 @@
 
 当前本地包的 `LSMinimumSystemVersion` 为 macOS 26.2，使用 ad-hoc 签名。`spctl --assess --type execute` 实测退出码为 3，结论为 rejected。本机的代码签名身份没有 Developer ID Application，面向新用户的 Gatekeeper 验收仍需正式签名和公证。
 
+## 第二轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 缺少构建助手后重新打包 | 缺少 `ltx-video-finalizer` 时，先删除了原有 App 和 CLI，再退出。 | 在同样故障下保留两者的原文件。用移动失败夹具验证发布回滚及后续条目仍尝试恢复。同目录并发发布两套测试产物，连续十轮的 App、CLI、ComfyUI 和 ZIP 均来自同一套。 |
+| 声明的 macOS 最低版本低于二进制要求 | 强制声明 15.0 成功，主程序的 Mach-O 加载命令实际要求 26.2。 | 从 App、助手和动态库取最高要求。低于实际要求或传入 Intel 单架构文件时拒绝打包。 |
+| 运行助手的构建路径含空格 | `install_name_tool` 收到截断后的路径后失败。 | 真实助手植入带空格的 RPATH 后重新打包，发布产物只保留 `@loader_path`，严格验签通过。 |
+| 复制 App 时未保留扩展属性 | 旧包复制后在 `ltx_shaders.metal` 处严格验签失败。 | 将资源交给 bundle 封印，同时保留原生加载器所需的相对符号链接。用 `ditto --noextattr --norsrc` 复制后严格验签，包内 CLI 的无模型 GPU 自检通过。 |
+| 用普通 ZIP 工具解压安装包 | 来源文件继承的扩展属性被写成 AppleDouble 数据。解压后出现 `._MLX-LICENSE.txt` 和 `._mlx.metallib`，严格验签失败。 | 装配时去除来源文件的扩展属性，再为 App 签名。用 `/usr/bin/unzip` 解压最终 ZIP，检查没有 `._*` 文件，严格验签与包内 CLI 五项自检通过，包括实际 Metal 运算。 |
+| 切换模型库后目录不可写或索引读取失败 | 只读目录可被保存，随后登记无法加锁。新目录读索引失败时，界面仍显示旧目录的模型、LoRA 和 ANE。 | 实际只读目录被拒绝，旧配置保留。模拟读失败后清除旧索引，重试取得新索引。 |
+| 导入不完整的模型路径 | 空目录覆盖已配置的可用路径，错误登记还会留到重启后。 | 测试确认保留有效路径、登记有效的同批条目并忽略过期的导入结果。 |
+| 网页工作台在 Mac 上选取模型目录 | 旧助手登记了空 FLUX 目录。 | 现有 Swift LAN 套件覆盖选择后的登记处理，空目录提示缺少 tokenizer，索引和草稿保留。有效夹具可登记，重复操作复用登记 ID。 |
+| 共享 HTTP 历史超过 10,000 项或当前页被删空 | 用 10,001 条终态记录加载失败。删到一条后刷新仍停在偏移 10,000 的空页。 | 同一套真实回环 API 和 Swift 测试验证合法总数与最后有效页恢复。 |
+| 网页重连时旧请求和批量操作仍在进行 | 旧的 401 可断开新会话，批量上传或重试可继续送到新工作区。 | Playwright 验证旧响应不影响新连接、停止跨连接批次、同一连接内重试复用请求 ID。 |
+| 人物工作室上传重叠或中途清空 | 并发上传可加入超过三张人物参考，清空后仍会出现旧请求传回的素材。 | 在解码回传时复核当前分组和容量。Playwright 同时覆盖旧草稿清空和并发上限，WebKit 集成通过。 |
+
+分发脚本增加显式的 `--notarize` 入口。在本地替身下，公证拒绝保留旧产物，接受后重新压缩已装订的 App 并验证解压副本。在本机缺少所需签名身份时，命令会在创建发布产物前退出。实际 Developer ID 签名、Apple 公证和 Gatekeeper 通过仍待发布机验证。
+
+本轮仓库测试 74 项、原生包测试 10 项、Chromium 交互测试 47 项通过，另通过本轮修改对应的 Swift 模型库、CLI、共享 API、LAN 及 WebKit 集成测试。实际解压包的模型中心验证了空库禁止生成、模型路径配置报告缺失 tokenizer、只读目录被拒绝，以及失败后可切换到可写目录。结束后核对隔离设置已保存可写目录，两个测试模型库都没有登记不完整模型。真实推理使用前一轮的本地模型生成证据，本轮无新增模型下载。
+
+第二轮原始记录在 `build/desktop-first-run-followup.zaxRCTWa/`、`build/qa-library-continuation.5NxSyw1s/`、`build/qa-recovery.Xsjbmh/`、`build/qa-interaction.2vORTPnD/` 和 `build/qa-model-picker.7N3Up47K/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。

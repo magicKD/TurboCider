@@ -15,7 +15,7 @@
   const pageNames = { create: '创作', upscale: '超分', apps: '应用', template: '创作模板', library: '素材库',
     jobs: '任务', models: '模型', settings: '设置' };
   const darkSystem = matchMedia('(prefers-color-scheme: dark)');
-  let session, pendingTimer, toastTimer, connecting = false;
+  let session, pendingTimer, toastTimer, connecting = false, sessionRevision = 0;
   let ticket = new URLSearchParams(location.hash.slice(1)).get('ticket');
   if (ticket) history.replaceState(null, '', '/#apps');
 
@@ -58,6 +58,7 @@
   }
 
   async function api(path, body, options) {
+    const revision = sessionRevision;
     const response = await fetch(path, options || (body === undefined ? {} : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
     }));
@@ -66,7 +67,7 @@
       const error = new Error(value.error || '无法连接 TurboCider。');
       error.status = response.status;
       error.code = value.code;
-      if (error.status === 401 && session && !path.startsWith('/api/session')) {
+      if (error.status === 401 && session && revision === sessionRevision && !path.startsWith('/api/session')) {
         showSession({ state: 'unpaired' }, '网页服务连接已失效，请重新连接。');
       }
       throw error;
@@ -142,12 +143,16 @@
       $('workspace').hidden = false;
       $('rail-device').textContent = value.direct ? '局域网直连' : value.name || '已配对设备';
       if (changed) {
+        sessionRevision++;
         window.dispatchEvent(new CustomEvent('tc-session', { detail: value }));
         route();
       }
       return;
     }
-    if (session) window.dispatchEvent(new Event('tc-disconnect'));
+    if (session) {
+      sessionRevision++;
+      window.dispatchEvent(new Event('tc-disconnect'));
+    }
     session = undefined;
     $('entry').classList.add('is-pairing');
     $('entry').hidden = false;
