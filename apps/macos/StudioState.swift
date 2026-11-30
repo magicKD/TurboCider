@@ -1707,7 +1707,13 @@ final class StudioState: ObservableObject {
     private var qwenEditOptimizationsDirty = false
     private var changingInstallation = false
     private var saveTask: Task<Void, Never>?
-    private var undoAssets: [([StudioAsset], UUID?, UUID?)] = []
+    private struct AssetUndo {
+        let assets: [StudioAsset]
+        let initial: UUID?
+        let last: UUID?
+        let seedVR2Size: (operation: String, width: Int, height: Int)?
+    }
+    private var undoAssets: [AssetUndo] = []
     /// Importing may suspend while a provider or disk is slow. Only inputs that
     /// change the destination editing context invalidate a staged copy; typing
     /// a prompt or adjusting sampling settings remains safe during that wait.
@@ -2410,11 +2416,23 @@ final class StudioState: ObservableObject {
             draft.assets.removeAll(); draft.initImageID = nil
         }
     }
-    func rememberAssets() { undoAssets.append((draft.assets, draft.initImageID, draft.lastImageID)); undoAssets = Array(undoAssets.suffix(20)) }
+    func rememberAssets() {
+        let size = draft.modelID == UpscaleModelChoice.seedvr2.rawValue ? (draft.operation, draft.width, draft.height) : nil
+        undoAssets.append(AssetUndo(assets: draft.assets, initial: draft.initImageID,
+                                   last: draft.lastImageID, seedVR2Size: size))
+        undoAssets = Array(undoAssets.suffix(20))
+    }
     func remove(_ id: UUID) {
         guard !imageInputsBusy, draft.assets.contains(where: { $0.id == id }) else { return }
         rememberAssets(); draft.assets.removeAll { $0.id == id }
-        if draft.initImageID == id { draft.initImageID = draft.operation == "video.keyframes" ? nil : draft.assets.first?.id }
+        if draft.initImageID == id {
+            if draft.isNativeUpscale {
+                draft.initImageID = nil
+                synchronizeUpscaleSource(resetSeedSize: true)
+            } else {
+                draft.initImageID = draft.operation == "video.keyframes" ? nil : draft.assets.first?.id
+            }
+        }
         if draft.lastImageID == id { draft.lastImageID = nil }
     }
     func move(_ id: UUID, offset: Int) {
@@ -2475,9 +2493,15 @@ final class StudioState: ObservableObject {
     func undoAssetChange() {
         guard !imageInputsBusy else { return }
         if let previous = undoAssets.popLast() {
-            draft.assets = previous.0; draft.initImageID = previous.1; draft.lastImageID = previous.2
-            if supportsVideoInputs {
-                synchronizeUpscaleSource(resetSeedSize: true)
+            let currentSource = draft.activeAssets.first
+            draft.assets = previous.assets; draft.initImageID = previous.initial; draft.lastImageID = previous.last
+            if draft.isNativeUpscale {
+                let sourceChanged = currentSource != draft.activeAssets.first
+                synchronizeUpscaleSource(resetSeedSize: sourceChanged)
+                if sourceChanged, draft.modelID == UpscaleModelChoice.seedvr2.rawValue,
+                   let size = previous.seedVR2Size, size.operation == draft.operation, !draft.activeAssets.isEmpty {
+                    draft.width = size.width; draft.height = size.height
+                }
                 message = "已撤销超分源更改。"
             } else { message = "已撤销素材修改，恢复之前的图片顺序与原图选择。" }
         }

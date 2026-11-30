@@ -76,6 +76,40 @@ import Foundation
         memset(bitmap.bitmapData!, 255, bitmap.bytesPerRow * bitmap.pixelsHigh)
         let sourceImage = root.appendingPathComponent("source.png")
         try bitmap.representation(using: .png, properties: [:])!.write(to: sourceImage, options: .atomic)
+        let undoStudio = StudioState(directory: root.appendingPathComponent("upscale-undo"))
+        undoStudio.draft.modelPaths[model.id] = root.path
+        try check(undoStudio.activateSeedVR2Upscaling(kind: "video"), "SeedVR2 undo fixture route is unavailable")
+        await undoStudio.addFiles([localVideo], videoName: "First clip")
+        let priorVideo = try undoStudio.draft.activeAssets.first.unwrap("Missing first undo fixture video")
+        undoStudio.applySeedVR2OutputPreset(.long512)
+        await undoStudio.addFiles([localVideo], videoName: "Replacement clip")
+        try check(undoStudio.draft.activeAssets.first?.id != priorVideo.id && undoStudio.draft.width == 1024,
+                  "The replacement did not reset the output size for its own source")
+        undoStudio.applySeedVR2MemoryAdvice()
+        undoStudio.undoAssetChange()
+        let restoredVideoRequest = try undoStudio.draft.request(output: root.appendingPathComponent("undo.mp4"))
+        try check(undoStudio.draft.activeAssets == [priorVideo] &&
+                  restoredVideoRequest.width == 512 && restoredVideoRequest.height == 512 &&
+                  restoredVideoRequest.frames == priorVideo.frames && restoredVideoRequest.fps == priorVideo.fps &&
+                  restoredVideoRequest.residency == "component_staged",
+                  "Video undo did not restore the prior source and its chosen size while retaining new memory settings")
+        undoStudio.changeCreationKind("image")
+        await undoStudio.addFiles([sourceImage])
+        let priorImage = try undoStudio.draft.activeAssets.first.unwrap("Missing first undo fixture image")
+        undoStudio.applySeedVR2OutputPreset(.long512)
+        await undoStudio.addFiles([sourceImage])
+        let nextImage = try undoStudio.draft.activeAssets.first.unwrap("Missing replacement undo fixture image")
+        try check(nextImage.id != priorImage.id && undoStudio.draft.width == 1024, "Image replacement did not reset its output size")
+        undoStudio.remove(nextImage.id)
+        try check(undoStudio.draft.activeAssets == [priorImage],
+                  "Removing the selected image fell back to a retained video instead of the next image")
+        undoStudio.undoAssetChange()
+        try check(undoStudio.draft.activeAssets == [nextImage] && undoStudio.draft.width == 1024,
+                  "Undoing source removal failed to recover the replacement image and its size")
+        undoStudio.undoAssetChange()
+        try check(undoStudio.draft.activeAssets == [priorImage] && undoStudio.draft.width == 512 && undoStudio.draft.height == 512,
+                  "Image undo left the replacement source's output size")
+        print("PASS SeedVR2 source removal and undo restore the correct media and chosen output size")
         await studio.addFiles([sourceImage])
         studio.draft.prompt = "This old text must not become SeedVR2 conditioning"
         let image = try studio.draft.request(output: root.appendingPathComponent("image.png"))
