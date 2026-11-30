@@ -955,6 +955,85 @@ test('Web library loads older uploads and removes one through its own media acti
   await button(page, '查看 ' + own.name).waitFor();
 });
 
+test('a confirmed gallery trash stays removed when Mac lists cannot refresh', async t => {
+  const output = { ...job, id: 'gallery-job', label: '要移入废纸篓的作品', output: { ...own, id: 'generated-image' } };
+  const view = { uploads: [own], outputs: [output] };
+  let attempts = 0, trashed = false, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'jobs', {
+    readLibrary: () => view,
+    readJobs: () => ({ items: [output], busy: false, queued: 0 })
+  });
+  await button(page, '查看结果').waitFor();
+  await page.route(/\/api\/studio\/jobs(?:\?.*)?$/, async route => {
+    if (trashed) return route.fulfill({ status: 503, json: { error: '队列状态暂不可用' } });
+    if (!new URL(route.request().url()).search) await pending;
+    return route.fulfill({ json: { items: [output], busy: false, queued: 0 } });
+  });
+  const previousRead = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await button(page, '刷新').click();
+  const stale = await previousRead;
+  await page.locator('.rail [data-nav=library]').click();
+  const card = button(page, '查看 ' + output.label);
+  await card.waitFor();
+  await page.route('**/api/studio/trash', route => {
+    assert.deepEqual(route.request().postDataJSON(), { id: output.id });
+    if (++attempts === 1) return route.fulfill({ status: 503, json: { error: 'Mac 暂时无法移动作品' } });
+    trashed = true;
+    return route.fulfill({ json: true });
+  });
+  await page.route('**/api/studio/library', route => trashed
+    ? route.fulfill({ status: 503, json: { error: '素材库暂不可用' } }) : route.fulfill({ json: view }));
+
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '移入废纸篓').click();
+  await page.getByText('Mac 暂时无法移动作品', { exact: true }).waitFor();
+  assert.equal(await card.isVisible(), true);
+
+  const failedRefresh = page.waitForResponse(response => response.status() === 503 &&
+    new URL(response.url()).pathname === '/api/studio/jobs');
+  page.once('dialog', dialog => dialog.accept());
+  await button(page, '移入废纸篓').click();
+  await (await failedRefresh).finished();
+  await page.getByText('已移入 Mac 废纸篓。素材库刷新失败。素材库暂不可用', { exact: true }).waitFor();
+  release();
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await card.isVisible(), false);
+  assert.equal(await button(page, '查看 ' + own.name).isVisible(), true);
+  assert.equal(await page.locator('#queue-text').textContent(), '连接中断');
+  assert.equal(attempts, 2);
+  await page.locator('.rail [data-nav=jobs]').click();
+  const row = page.locator('#job-list li').filter({ hasText: output.label });
+  await row.waitFor();
+  assert.equal(await button(row, '查看结果').count(), 0);
+});
+
+test('a removed upload disappears even when reloading the media list fails', async t => {
+  const another = { ...own, id: 'another-upload', name: '其它上传素材' };
+  let removed = false;
+  const page = await workspace(t, 'library', { uploads: [own, another], removeUpload: ({ id }) => {
+    assert.equal(id, own.id);
+    removed = true;
+  } });
+  const card = button(page, '查看 ' + own.name);
+  await card.waitFor();
+  await page.route('**/api/studio/library', route => removed
+    ? route.fulfill({ status: 503, json: { error: '素材库暂不可用' } })
+    : route.fulfill({ json: { uploads: [own, another], outputs: [] } }));
+  await card.click();
+  const failedRefresh = page.waitForResponse(response => response.status() === 503 &&
+    new URL(response.url()).pathname === '/api/studio/library');
+  page.once('dialog', dialog => dialog.accept());
+  await button(page.getByRole('dialog'), '移除上传素材').click();
+  await (await failedRefresh).finished();
+  await page.getByText('已移除上传素材。素材库刷新失败。素材库暂不可用', { exact: true }).waitFor();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await card.isVisible(), false);
+  assert.equal(await button(page, '查看 ' + another.name).isVisible(), true);
+});
+
 test('another tab cannot remove an upload that is referenced by the latest saved draft', async t => {
   const context = await browser.newContext();
   t.after(() => context.close());

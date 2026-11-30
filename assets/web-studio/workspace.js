@@ -1407,7 +1407,19 @@
   function jobTitle(job) { return job ? job.label || operations[job.operation] || '任务' : ''; }
   async function mutateJob(path, job, ask) {
     if (ask && !confirm(ask)) return;
+    const workspace = getSession()?.workspace;
     await studio(path, { id: job.id });
+    if (getSession()?.workspace !== workspace) return;
+    if (path === 'trash') {
+      const withoutOutput = row => row.id === job.id ? { ...row, output: undefined } : row;
+      // A queue reply started before the confirmed trash can still contain the file.
+      jobReply = jobRequest;
+      jobs = jobs.map(withoutOutput);
+      if (canvasTask?.job?.id === job.id) canvasTask.job = withoutOutput(canvasTask.job);
+      renderJobs(); renderPreview();
+      await Promise.allSettled([discardGalleryItem('outputs', job.id, '已移入 Mac 废纸篓。'), refreshJobs()]);
+      return;
+    }
     await refreshJobs();
     if (page === 'library') await renderLibrary();
   }
@@ -1561,6 +1573,19 @@
     } else library = view;
     renderGallery();
   }
+  async function discardGalleryItem(collection, id, notice) {
+    library[collection] = library[collection].filter(item => item.id !== id);
+    toast(notice);
+    if (page !== 'library') return;
+    const workspace = getSession()?.workspace, version = libraryScopeVersion;
+    renderGallery();
+    try { await renderLibrary(); }
+    catch (error) {
+      if (page === 'library' && getSession()?.workspace === workspace && libraryScopeVersion === version) {
+        toast(notice + '素材库刷新失败。' + (error.message || '请稍后重试。'), true);
+      }
+    }
+  }
   function draftUsesUpload(collection, id) {
     const { preserved, ...current } = collection;
     return [...Object.values(current), ...Object.values(preserved || {}).flat()].some(draft =>
@@ -1623,8 +1648,7 @@
         await studio('remove-upload', { id: asset.id });
         if (getSession()?.workspace !== workspace) return;
         if (view.isConnected && $('media-dialog').open) $('media-dialog').close();
-        if (page === 'library') await renderLibrary();
-        toast('已移除上传素材。');
+        await discardGalleryItem('uploads', asset.id, '已移除上传素材。');
       })));
     }
     const empty = () => emptyState('library', libraryFilter === 'all' ? '素材库还是空的' : '这个分类还没有素材',
