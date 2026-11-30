@@ -465,6 +465,7 @@ import Darwin
         try await refreshSkipsUnavailableInstallations(directory: directory)
         try await pinnedVAERepairUsesLatest(directory: directory)
         try await compositionSurvivesIndexFailure(directory: directory)
+        try await removingAliasedRegistrationsSurvivesRelaunch(directory: directory)
         let root = directory.appendingPathComponent("fixture-library")
         let a = URL(fileURLWithPath: "/fixture/a.safetensors"), b = URL(fileURLWithPath: "/fixture/b.safetensors")
         // A failed inspection must still drain additions, without concurrent writes.
@@ -566,6 +567,68 @@ import Darwin
         try await switchingRootInvalidatesInspectionState(directory: directory)
         try await importingPathsChecksInstallations(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func removingAliasedRegistrationsSurvivesRelaunch(directory: URL) async throws {
+        let fm = FileManager.default
+        let store = try LibraryStore(root: directory.appendingPathComponent("alias-removal-library"))
+        let modelPath = directory.appendingPathComponent("alias-source-model")
+        let modelAlias = directory.appendingPathComponent("selected-model-link")
+        let modelID = "seedvr2-3b"
+        try fm.createDirectory(at: modelPath, withIntermediateDirectories: true)
+        let modelFile = modelPath.appendingPathComponent("original.bin")
+        let bytes = Data("local model path fixture".utf8)
+        try bytes.write(to: modelFile)
+        try fm.createSymbolicLink(at: modelAlias, withDestinationURL: modelPath)
+        let upscale = UpscaleVariant.x2plus
+        let upscaleFile = directory.appendingPathComponent("external-coreml.mlmodel")
+        let upscaleAlias = directory.appendingPathComponent("selected-coreml.mlmodel")
+        try bytes.write(to: upscaleFile)
+        try fm.createSymbolicLink(at: upscaleAlias, withDestinationURL: upscaleFile)
+
+        let previous = getenv("TURBOCIDER_MODEL_LIBRARY").map { String(cString: $0) }
+        setenv("TURBOCIDER_MODEL_LIBRARY", store.root.path, 1)
+        defer {
+            if let previous { setenv("TURBOCIDER_MODEL_LIBRARY", previous, 1) }
+            else { unsetenv("TURBOCIDER_MODEL_LIBRARY") }
+        }
+        let studioDirectory = directory.appendingPathComponent("alias-removal-studio")
+        let studio = StudioState(directory: studioDirectory, models: [])
+        studio.draft.modelPaths[modelID] = modelAlias.path
+        studio.draft.upscaleVariant = upscale
+        studio.draft.upscaleModelPath = upscaleAlias.path
+        studio.draft.upscaleModelPaths[upscale.rawValue] = nil
+        studio.save()
+        let controller = ModelLibraryController(root: store.root)
+        controller.refresh(studio: studio, migrate: true)
+        try await wait("register aliased model and legacy Core ML paths", timeout: .seconds(10)) { !controller.busy }
+        let initial = try store.read().installations
+        guard let model = initial.first(where: { $0.modelID == modelID }),
+              let coreML = initial.first(where: { $0.modelID == upscale.modelID }),
+              model.path == modelPath.resolvingSymlinksInPath().path,
+              coreML.path == upscaleFile.resolvingSymlinksInPath().path else {
+            throw NativeFailure(message: "Alias fixture did not register its canonical source paths")
+        }
+        for item in [model, coreML] {
+            controller.remove(item, studio: studio)
+            try await wait("remove the aliased model registration") { !controller.busy }
+        }
+        try check(try store.read().installations.isEmpty, "Model removal did not reach the saved index")
+
+        let reopened = StudioState(directory: studioDirectory, models: [])
+        let freshController = ModelLibraryController(root: store.root)
+        freshController.refresh(studio: reopened, migrate: true)
+        try await wait("sync paths after reopening the App", timeout: .seconds(10)) { !freshController.busy }
+        try check(try store.read().installations.isEmpty,
+                  "Startup sync restored a removed registration because the draft retained an aliased path")
+        try check(reopened.draft.modelPaths[modelID] == "" && reopened.draft.upscaleModelPath.isEmpty &&
+                  reopened.draft.upscaleModelPaths[upscale.rawValue] == nil,
+                  "Removed model bindings remained in the reopened draft")
+        try check(try Data(contentsOf: modelFile) == bytes && Data(contentsOf: upscaleFile) == bytes &&
+                  fm.destinationOfSymbolicLink(atPath: modelAlias.path) == modelPath.path &&
+                  fm.destinationOfSymbolicLink(atPath: upscaleAlias.path) == upscaleFile.path,
+                  "Removing an aliased registration modified original model files or their links")
+        print("PASS: removing a symlink-selected model or legacy upscaler stays removed after real startup path sync")
     }
 
     private static func compositionSurvivesIndexFailure(directory: URL) async throws {

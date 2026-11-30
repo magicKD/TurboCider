@@ -434,11 +434,30 @@ enum LibraryTool {
     }
     func remove(_ item: LibraryInstallation, studio: StudioState) {
         perform { [self] in
+            let variant = UpscaleVariant.from(modelID: item.modelID)
+            let candidates: [String?] = [
+                studio.draft.modelPaths[item.modelID],
+                variant.flatMap { studio.draft.upscaleModelPaths[$0.rawValue] },
+                variant == studio.draft.upscaleVariant ? studio.draft.upscaleModelPath : nil,
+            ]
+            let paths = candidates.compactMap { $0 }.filter { !$0.isEmpty }
+            let matchingPaths = try await Self.fileIO {
+                let registeredPath = URL(fileURLWithPath: item.path).standardizedFileURL.resolvingSymlinksInPath().path
+                return Set(paths.filter {
+                    URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path == registeredPath
+                })
+            }
             _ = try await LibraryTool.run(["remove", item.id, "--root", root])
-            if studio.draft.modelPaths[item.modelID] == item.path { studio.draft.modelPaths[item.modelID] = "" }
-            if let variant = UpscaleVariant.from(modelID: item.modelID), studio.draft.upscaleModelPaths[variant.rawValue] == item.path {
-                studio.draft.upscaleModelPaths.removeValue(forKey: variant.rawValue)
-                if studio.draft.upscaleVariant == variant { studio.draft.upscaleModelPath = "" }
+            if let path = studio.draft.modelPaths[item.modelID], matchingPaths.contains(path) {
+                studio.draft.modelPaths[item.modelID] = ""
+            }
+            if let variant {
+                if let path = studio.draft.upscaleModelPaths[variant.rawValue], matchingPaths.contains(path) {
+                    studio.draft.upscaleModelPaths.removeValue(forKey: variant.rawValue)
+                }
+                if studio.draft.upscaleVariant == variant, matchingPaths.contains(studio.draft.upscaleModelPath) {
+                    studio.draft.upscaleModelPath = ""
+                }
             }
             studio.save()
             try await readIndex(); message = "已移除登记，模型文件仍保留。"
