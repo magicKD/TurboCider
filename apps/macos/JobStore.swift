@@ -1599,7 +1599,11 @@ final class NativeJobStore: ObservableObject {
         current.firstDenoiseStepSeconds = telemetry.firstDenoiseStepSeconds
         jobs[i] = current
         if Date().timeIntervalSince(lastPersist) > 1 {
-            do { try persist() } catch { historyStorageError = error.localizedDescription; cancel() }
+            do { try persist() } catch {
+                // Keep admission paused until this job's cancellation is durably saved.
+                cancellationSaveFailure = (id, error.localizedDescription)
+                cancel()
+            }
         }
     }
 }

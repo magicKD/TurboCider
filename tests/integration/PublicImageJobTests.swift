@@ -26,23 +26,25 @@ enum PublicImageJobTests {
             if sys.stdin.buffer.read(1)!=b'\\1':sys.exit(1)
             wire=json.loads(Path(sys.argv[2]).read_text());request=wire['native_request_v2'];out=request['outputs'][0]
             mode='\(mode)'
-            if mode in ['hang','gated-cancel']:signal.signal(signal.SIGTERM,signal.SIG_IGN)
+            if mode in ['hang','gated-cancel','gated-progress']:signal.signal(signal.SIGTERM,signal.SIG_IGN)
             pixels=base64.b64decode('\(png.base64EncodedString())') if mode!='invalid_png' else b'not a PNG'
             Path(out['path']).write_bytes(pixels)
             if mode=='hang':
                 while True:time.sleep(1)
-            if mode in ['gated','gated-cancel']:
-                release=Path(sys.argv[2]).with_name('fixture-release')
+            def wait_for_gate(name):
+                release=Path(sys.argv[2]).with_name(name)
                 for _ in range(400):
                     if release.is_file():break
                     time.sleep(0.025)
                 else:sys.exit('Fixture was not released')
+            if mode in ['gated','gated-cancel']:wait_for_gate('fixture-release')
+            if mode=='gated-progress':wait_for_gate('fixture-progress')
             selector=request['execution']['streaming'];budget=selector['target_request_memory_bytes']
             exact=dict(selector,selection='preset',preset_id='fixture',preset_revision=1,catalog_revision='catalog',expected_resolution_digest='resolution')
             selection=dict(preset_id='fixture',preset_revision=1,record_digest='record',release_channel='public',target_request_memory_bytes=budget,calibrated_request_bytes=1024,memory_scope='request',layout_digest='layout',component_policy_revision='policy',execution_container='cli_worker')
             identity=dict(source_digest='source',runtime_digest='runtime',device_digest='device')
             resolution=dict(schema_version=1,status='resolved',request_digest='workload',resolution_digest='resolution',catalog_revision='catalog',requested_selector=selector,exact_selector=exact,selection=selection,identity=identity)
-            if mode in ['events','bad_event','partial_event']:
+            if mode in ['events','bad_event','partial_event','gated-progress']:
                 event=dict(event_schema_version=1,kind='resolved',sequence=1,job_id=wire['job_id'],request_id=wire['request_id'],request_digest=wire['request_digest'],execution_container='cli_worker',runtime_fingerprint='\(NativeEngine.runtimeBuildIdentity())',payload=resolution)
                 print('TC_EVENT\\t'+json.dumps(event),file=sys.stderr,flush=True)
                 event.update(kind='progress',sequence=2,payload=dict(sequence=10,phase='denoise',completed=0,total=4,elapsed_seconds=1))
@@ -51,7 +53,8 @@ enum PublicImageJobTests {
                 event.update(sequence=3,payload=dict(sequence=11,phase='denoise',completed=2,total=4,elapsed_seconds=3))
                 print('TC_EVENT\\t'+json.dumps(event),file=sys.stderr,flush=True)
                 if mode=='partial_event':sys.stderr.write('TC_EVENT\\t{');sys.stderr.flush()
-                time.sleep(1)
+                if mode=='gated-progress':wait_for_gate('fixture-release')
+                else:time.sleep(1)
             summary=dict(selection,**identity,schema_version=1,catalog_revision='catalog',resolution_digest='resolution',workload_digest='workload',authorized_layout_digest='layout',actual_layout_digest='layout',receipt_schema_version=3,receipt_source_generation=1,receipt_digest='receipt',receipt_verifier_revision='verifier',actual_plan_verified=True)
             result=dict(schema_version=1,model=request['model'],operation=request['operation'],output=out['path'],width=out['width'],height=out['height'],steps=request['sampling']['steps'],seed=request['sampling']['seed'],warmup=False,public_streaming=summary)
             artifact=dict(path=out['path'],size=len(pixels),sha256=hashlib.sha256(pixels).hexdigest() if mode!='bad_hash' else '0'*64)
@@ -418,9 +421,10 @@ enum PublicImageJobTests {
         }
         print("PASS: queued cancellation reports a failed save promptly, and a successful retry resumes unaffected callers")
 
-        for activeStartedInQueue in [true, false] {
-            let folder = root.appendingPathComponent("active-cancel-recovery-\(activeStartedInQueue)")
-            let cancelling = NativeJobStore(directory: folder, workerExecutable: gatedWorker)
+        let progressWorker = try worker("gated-progress")
+        for (activeStartedInQueue, failProgressSave) in [(true, false), (false, false), (true, true), (false, true)] {
+            let folder = root.appendingPathComponent("active-cancel-recovery-\(activeStartedInQueue)-\(failProgressSave)")
+            let cancelling = NativeJobStore(directory: folder, workerExecutable: failProgressSave ? progressWorker : gatedWorker)
             let cancellingRequest = request(cancelling)
             let cancellingIntent = NativeRequestV2(legacy: cancellingRequest, targetBytes: 10 << 30)
             let cancellable = Task {
@@ -429,7 +433,7 @@ enum PublicImageJobTests {
                 }
                 return try await cancelling.generate(modelURL: root, request: cancellingRequest, streamingRequest: cancellingIntent)
             }
-            let (cancellingJob, _) = try await waitForGatedWorker(cancelling)
+            let (cancellingJob, cancelGate) = try await waitForGatedWorker(cancelling)
             var pending = cancellingRequest
             pending.output = folder.appendingPathComponent("outputs/pending.png").path
             let pendingRequest = pending
@@ -437,14 +441,22 @@ enum PublicImageJobTests {
                 streamingRequest: NativeRequestV2(legacy: pendingRequest, targetBytes: 10 << 30)) }
             for _ in 0..<200 where !cancelling.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
             try check(cancelling.hasQueuedGeneration, "Another job did not enter the queue before active cancellation")
+            // Progress is normally saved only once a second.
+            if failProgressSave { try await Task.sleep(for: .milliseconds(1100)) }
             let cancellingHistory = folder.appendingPathComponent("jobs.json")
             let cancellingBackup = folder.appendingPathComponent("jobs.backup")
             try fm.moveItem(at: cancellingHistory, to: cancellingBackup)
             try fm.createDirectory(at: cancellingHistory, withIntermediateDirectories: false)
-            cancelling.cancel()
+            if failProgressSave {
+                try Data().write(to: cancelGate.deletingLastPathComponent().appendingPathComponent("fixture-progress"))
+                for _ in 0..<200 where cancelling.activeJob?.state != "cancelling" {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+            } else { cancelling.cancel() }
             let reportedCancellationSaveFailure = cancelling.storageError != nil && cancelling.activeJob?.state == "cancelling"
             try fm.removeItem(at: cancellingHistory)
             try fm.moveItem(at: cancellingBackup, to: cancellingHistory)
+            if failProgressSave { try Data().write(to: cancelGate) }
             do { _ = try await cancellable.value; throw NativeFailure(message: "Cancelled active worker published its image") }
             catch is CancellationError {}
             let saved = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: cancellingHistory))
@@ -456,14 +468,18 @@ enum PublicImageJobTests {
                 if let pendingJob = cancelling.jobs.first(where: { $0.state == "queued" }) { try cancelling.cancelGeneration(pendingJob.id) }
                 _ = try? await next.value
             }
-            try check(admissionRestored, "Terminal cancellation saved successfully, but the App still blocked new work")
+            try check(admissionRestored,
+                      "Durable cancellation did not reopen the queue (active in queue: \(activeStartedInQueue), failed progress save: \(failProgressSave))")
             let (_, nextGate) = try await waitForGatedWorker(cancelling)
+            if failProgressSave {
+                try Data().write(to: nextGate.deletingLastPathComponent().appendingPathComponent("fixture-progress"))
+            }
             try Data().write(to: nextGate)
             let nextResult = try await next.value
             try check(nextResult.state == "succeeded" && nextResult.id != cancellingJob.id,
                       "A recovered queue could not complete the waiting caller's job")
         }
-        print("PASS: a durable active cancellation clears its transient save error and resumes waiting callers")
+        print("PASS: durable active cancellation clears transient cancellation and progress save errors and resumes waiting callers")
 
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
         let recoveryAPI = LocalAPIController(directory: root.appendingPathComponent("shared-recovery-api"), httpPort: 0)
