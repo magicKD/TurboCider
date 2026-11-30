@@ -197,6 +197,23 @@
 
 第十一轮原始记录在 `build/desktop-first-run-eleventh.y5nAMpzB/`、`build/qa-startup-history-retry.1rg4af/`、`build/qa-composition-refresh.ZPUH4n4P/` 和 `build/qa-web-gallery-removal.dVwrv0dZ/`。
 
+## 第十二轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 从历史复用视频超分 | 旧解压 App 从素材库打开结果并点击「复用参数」，原 64×64 视频仍能播放，恢复到草稿的源宽高却是 0，按钮提示源尺寸超限。 | Swift 回归验证按提交顺序保留视频快照。旧 RelayVSR 任务按有效的 2× 输出恢复源宽高，CLI 自动尺寸任务从同一输出的回执取得源尺寸、帧数和帧率。另覆盖 29.97 FPS、错误回执路径和旧 SeedVR2 源尺寸。 |
+| 从超分工作区通过素材库再次打开结果 | 第一次打开历史视频可以播放。复用参数进入超分后，经素材库再次打开同一视频，创作页只显示空画布。 | 最终解压 App 重走相同路径，预览、播放和结果菜单都正常。用户主动切换创作类型时画布仍会更新。 |
+| 已选视频被移动或原路径变成文件夹 | 旧代码的 RelayVSR 请求接受缺失的原视频，任务进入执行后才会失败。 | Swift 验证有效文件、缺失路径及同名目录。最终解压 App 中移走测试视频后再次复用，按钮禁用并提示具体文件名。恢复原片后再次复用，按钮可用，草稿里的原片为 64×64、9 帧、24 FPS。 |
+| 网页批量导入两张参考图时第二张被拒绝 | Chromium 隔离环境实际收到一张上传成功和一张 HTTP 415，旧页面丢弃了第一张。 | 保留已确认的参考图及顺序，显示失败原因，可只重传失败的一张。刷新后检查列表，并核对实际提交携带两张正确图片的 ID。 |
+| 通过符号链接选择外部模型后移除登记 | 助手保存实际目录，而草稿还指向符号链接。真实 App 启动同步又登记了已移除的模型。已有旧版 Core ML 超分路径也可触发。 | 成功移除后清除仍指向该安装的当前绑定，期间选择的新路径保留。16 组模型库回归连续通过三轮，确认重新启动同步后安装仍未登记，模型文件及符号链接保留。 |
+| Finder 复制任务历史 JSON 后重启独立服务 | 同目录的「UUID copy.json」使 Unix Socket 服务初始化失败。 | 只加载 UUID 命名的任务文件，已识别的任务仍校验文件名与内容 ID。CPU 夹具和生产 CLI 实际 Unix Socket 测试分别用 Finder 副本及普通 JSON 验证重启，三类原文件逐字节保留。 |
+
+本轮通过 74 项仓库测试、62 项 Chromium 工作流、12 项无模型服务回归，以及 Swift LAN、SeedVR2／RelayVSR 草稿、视频导入和桌面素材集成测试。包内生产 CLI 通过 8 项生命周期与 RPC 检查及 5 项无模型自检。最终 ZIP 普通解压后通过严格验签，六个生产源码哈希和包内网页脚本已核对。
+
+最后在实际解压 App 上从历史复用 64×64 的 9 帧视频，点击「开始视频超分」，使用本机已有的 RelayVSR 2× INT8 权重约 5.2 秒完成。输出在素材库可再次打开并显示同步播放控制。AVFoundation 独立读出 MP4 为 128×128、9 帧、24 FPS，原片字节一致。未下载模型。Gatekeeper 拒绝临时签名包，本机有效签名身份数为 0。
+
+原始记录在 `build/desktop-first-run-twelfth.mki1PeOj/`、`build/qa-web-reference-batch.Fyfvc6xs/`、`build/qa-aliased-model-removal.EjpYyLb9/` 和 `build/qa-service-unrelated-history.DMKFXk/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
