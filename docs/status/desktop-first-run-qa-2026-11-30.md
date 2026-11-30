@@ -127,6 +127,19 @@
 
 第六轮原始记录在 `build/desktop-first-run-sixth.lWgeF3J4/`、`build/qa-moved-model-refresh.roO2sICK/`、`build/qa-history-trash-type.AAfdH9/` 和 `build/qa-web-history-reuse.IYYzw9pA/`。
 
+## 第七轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 模型目录移动后复用历史任务或再次编辑结果 | 旧版解压 App 从历史选择「复用参数」和「保留草稿并复用」后，把工作草稿绑定到已不存在的旧目录。相同 Swift 回归在旧代码上失败。 | 新版解压 App 走同一操作，显示历史提示词和旧路径提醒，退出后两个草稿文件都绑定当前路径。原草稿已归档，历史记录和 PNG 保留。Swift 回归也验证再次编辑、恢复仍可读取的历史路径及分别保留两个 Core ML 倍率的路径。 |
+| 模型库目录暂时失去读取权限 | 真实文件权限使登记文件无法读取。CLI 误报空库，已加载的模型和 LoRA 清单从 App 消失。 | CLI 报出读取错误，App 在同一个库暂时读取失败时保留已加载的登记。恢复权限后重新取得同一安装 ID。测试也覆盖正常读取超过发现接口大小上限的本地索引。 |
+| 网页参考图正在替换或处理时提交 | 在 Chromium 中暂停替换上传，旧版仍发送了引用旧图的生成请求。 | 在当前草稿的素材更新完成前禁用提交。回归确认上传期间没有发出请求，完成后只发送一次且引用新图。现有排序、移除和草稿切换回归通过。 |
+| 工作进程结果已验证，诊断文件暂时写不进去 | 让 `stdout.json` 的目标被目录占据，旧版丢弃了已有合法 PNG 的工作进程结果。 | 两份诊断日志独立写入，macOS 系统日志记录了写入错误。回归确认发布的 PNG 字节、另一个日志、原目录内容和重开后的任务成功状态，工作进程的退出、完整性和取消校验仍通过。 |
+
+本轮通过 74 项仓库测试、54 项 Chromium 工作流，以及桌面媒体、参考图处理、Swift LAN、模型登记和模拟工作进程集成。另通过 36 项运行时缓存检查和 83 项运行时契约检查，均使用小型夹具。核对了本轮 6 个生产文件的源码哈希，以及包内网页脚本字节。普通解压后的 ZIP 通过严格验签及包内五项无模型自检。使用了合成素材和隔离数据，本轮没有下载或运行真实模型。Gatekeeper 检查仍拒绝临时签名包，本机有效签名身份数为 0。
+
+第七轮原始记录在 `build/desktop-first-run-seventh.Ffi832iQ/`、`build/qa-unreadable-index.VynnB8ZV/`、`build/qa-worker-diagnostics.KEt9UD/` 和 `build/qa-web-pending-reference.tGBBnZWY/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
