@@ -643,6 +643,7 @@
     const guidance = actions(requirement, focusRequired);
     const refreshSubmission = refreshComposerSubmission = () => {
       const instructions = resolveInstructions(draft, template);
+      const processingMedia = referenceUpdates.get(draft)?.size > 0;
       issue = blockingRequirement(draft, model, installation, template, instructions);
       guidance.hidden = !issue;
       const message = issue?.[0] ?? '';
@@ -650,10 +651,10 @@
       const estimate = plannedOutput(draft, model, template);
       if (output.textContent !== estimate) output.textContent = estimate;
       output.hidden = !estimate;
-      submit.disabled = Boolean(issue || busyToken);
-      const label = busyToken ? '正在提交…' : submitLabel;
+      submit.disabled = Boolean(issue || busyToken || processingMedia);
+      const label = busyToken ? '正在提交…' : processingMedia ? '正在处理素材…' : submitLabel;
       if (submit.textContent !== label) submit.textContent = label;
-      return issue ? null : instructions.prompt;
+      return issue || processingMedia ? null : instructions.prompt;
     };
     run.append(submit, link('查看队列', '#jobs', 'button'));
     form.append(guidance, output, run, resultMessage);
@@ -879,14 +880,27 @@
     const updates = referenceUpdates.get(draft) ?? new Map();
     referenceUpdates.set(draft, updates);
     const sameDraft = () => getSession()?.workspace === session && drafts[targetPage] === draft && draft.operation === operation;
-    const uploadSlot = limit === 1 ? (role ? 'upload:role:' + role : 'upload:source') : null;
+    const refreshPending = () => {
+      if (sameDraft() && key() === targetPage && activeDraft === draft) refreshComposerSubmission();
+    };
+    const trackUpdate = (slot = Symbol()) => {
+      const token = Symbol();
+      updates.set(slot, token);
+      refreshPending();
+      return {
+        isCurrent: () => sameDraft() && updates.get(slot) === token,
+        finish() {
+          if (updates.get(slot) !== token) return;
+          updates.delete(slot);
+          refreshPending();
+        }
+      };
+    };
+    const uploadSlot = limit === 1 ? (role ? 'upload:role:' + role : 'upload:source') : undefined;
     const add = async (files, existing) => {
       if (!sameDraft()) return;
       if (refs.length + (existing ? 1 : files.length) > limit && limit !== 1) throw new Error('此工作流最多接受 ' + limit + ' 个素材。');
-      const token = Symbol();
-      const selection = uploadSlot ?? token;
-      updates.set(selection, token);
-      const isCurrent = () => sameDraft() && updates.get(selection) === token;
+      const { isCurrent, finish } = trackUpdate(uploadSlot);
       try {
         const items = [];
         if (existing) items.push(existing);
@@ -907,9 +921,7 @@
         if (targetPage === key()) { hideRecentPreview = true; renderComposer(); }
       } catch (error) {
         if (isCurrent()) throw error;
-      } finally {
-        if (updates.get(selection) === token) updates.delete(selection);
-      }
+      } finally { finish(); }
     };
     const mediaType = kind === 'video' ? '.mp4,.mov,.m4v,video/mp4,video/quicktime' : 'image/*,.heic,.heif';
     box.append(node('strong', name), actions(buildFileInput(kind === 'video' ? '上传视频' : '上传图片', mediaType, add, limit > 1),
@@ -941,12 +953,10 @@
       up.setAttribute('aria-label', '向前移动参考图'); down.setAttribute('aria-label', '向后移动参考图');
       up.disabled = index === 0; down.disabled = index === refs.length - 1;
       const beginUpdate = () => {
-        const slot = binding(ref);
-        const token = Symbol();
-        updates.set(slot, token);
+        const tracked = trackUpdate(binding(ref));
         const position = () => role ? (slots[role]?.id === ref.id ? 0 : -1)
           : draft.refs.findIndex(item => item.id === ref.id);
-        const isCurrent = () => updates.get(slot) === token && sameDraft() && position() >= 0;
+        const isCurrent = () => tracked.isCurrent() && position() >= 0;
         const apply = (updated, append = false) => {
           if (!isCurrent()) return;
           if (append) {
@@ -960,8 +970,7 @@
           saveDraft(targetPage);
           if (key() === targetPage) renderComposer();
         };
-        const finish = () => { if (updates.get(slot) === token) updates.delete(slot); };
-        return { apply, isCurrent, finish };
+        return { apply, isCurrent, finish: tracked.finish };
       };
       const prepare = ref.kind === 'image' ? select('_prepare', [['', '缩放参考图'], ...imagePrep], '', action(async event => {
         const input = event.target, preset = input.value;

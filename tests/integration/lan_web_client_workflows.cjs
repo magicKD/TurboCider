@@ -659,6 +659,41 @@ test('a newer single-source choice wins over an earlier upload', async t => {
   assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [own.name]);
 });
 
+test('generation waits for the replacement reference instead of sending the old source', async t => {
+  const replacement = { ...own, id: 'replacement', name: '替换后的参考图' };
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const submissions = [];
+  const model = { ...catalog.models[0], id: 'flux2-klein-4b', operations: ['image.transform'] };
+  const page = await workspace(t, 'create', {
+    additionalCatalog: { ...catalog, models: [model], preferred: model.id },
+    uploadMedia: async () => { await pending; return replacement; },
+    submit: request => submissions.push(request)
+  });
+  await selectUploaded(page, own);
+  await prompt(page).fill('保留主体并提亮画面');
+  const submit = page.locator('#create button[type=submit]');
+  assert.equal(await submit.isEnabled(), true);
+  const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/upload'));
+  await page.locator('#create input[type=file]').setInputFiles({ name: 'replacement.png', mimeType: 'image/png', buffer: Buffer.from('fixture') });
+  await sent;
+  try {
+    const disabled = await submit.isDisabled();
+    assert.deepEqual(await page.locator('#create .ref-name').allTextContents(), [own.name]);
+    const premature = disabled ? null : page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+    await page.locator('#create form').evaluate(form => form.requestSubmit());
+    await premature;
+    assert.deepEqual({ disabled, media: submissions.map(request => request.media) }, { disabled: true, media: [] });
+  } finally { release(); }
+  await page.getByText(replacement.name, { exact: true }).waitFor();
+  assert.equal(await submit.isEnabled(), true);
+  const posted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await submit.click();
+  await posted;
+  assert.equal(submissions.length, 1);
+  assert.deepEqual(submissions[0].media, [replacement.id]);
+});
+
 test('saving cache retention does not overwrite a newer choice equal to the old device value', async t => {
   let saved = 30, release;
   const pending = new Promise(resolve => { release = resolve; });
