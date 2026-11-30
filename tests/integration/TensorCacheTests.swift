@@ -126,15 +126,21 @@ import Darwin
 
         let settingsFile = root.appendingPathComponent("cache-settings.json")
         setenv("TURBOCIDER_CACHE_SETTINGS", settingsFile.path, 1)
-        defer { unsetenv("TURBOCIDER_CACHE_SETTINGS") }
+        setenv("TURBOCIDER_LTX_CONDITIONING_CACHE_DIR", cacheRoot.path, 1)
+        setenv("TURBOCIDER_NATIVE_STATE", root.appendingPathComponent("state").path, 1)
+        defer {
+            unsetenv("TURBOCIDER_CACHE_SETTINGS")
+            unsetenv("TURBOCIDER_LTX_CONDITIONING_CACHE_DIR")
+            unsetenv("TURBOCIDER_NATIVE_STATE")
+        }
         let automaticCandidate = try fixture("1", date: old)
         try TensorCacheSettings(retentionDays: 7).save()
         try check(try TensorCacheSettings.read().retentionDays == 7, "Could not read the original retention")
         try TensorCacheSettings(retentionDays: 0).save()
-        try check(try cache.pruneRetained(now: now, leaseURL: freeLock) == nil && fm.fileExists(atPath: automaticCandidate.path),
+        try check(try TensorCache.pruneRetained(now: now, leaseURL: freeLock) == nil && fm.fileExists(atPath: automaticCandidate.path),
                   "An automatic sweep removed entries after retention was turned off")
         try TensorCacheSettings(retentionDays: 90).save()
-        let retained = try cache.pruneRetained(now: now, leaseURL: freeLock)
+        let retained = try TensorCache.pruneRetained(now: now, leaseURL: freeLock)
         try check(retained?.removedEntries == 0 && fm.fileExists(atPath: automaticCandidate.path),
                   "An automatic sweep used the superseded shorter retention")
         try TensorCacheSettings(retentionDays: 30).save()
@@ -142,17 +148,56 @@ import Darwin
             let settingsWriter = try TensorCacheSettings.acquireLease()
             defer { withExtendedLifetime(settingsWriter) {} }
             do {
-                _ = try cache.pruneRetained(now: now, leaseURL: freeLock)
+                _ = try TensorCache.pruneRetained(now: now, leaseURL: freeLock)
                 throw LibraryFailure(message: "Automatic cleanup ignored a settings write in progress")
             } catch {
                 try check(error.localizedDescription.contains("busy in another") && fm.fileExists(atPath: automaticCandidate.path),
                           "Settings contention did not prevent cleanup")
             }
         }
-        let swept = try cache.pruneRetained(now: now, leaseURL: freeLock)
+        let swept = try TensorCache.pruneRetained(now: now, leaseURL: freeLock)
         try check(swept?.removedEntries == 1 && !fm.fileExists(atPath: automaticCandidate.path),
                   "Automatic cleanup did not use the most recently committed retention")
         print("PASS: automatic cleanup obeys the latest retention, excludes concurrent saves and honors disabled cleanup")
+
+        let finalCandidate = try fixture("2", date: old)
+        let retainedDump = relocatedDumps.appendingPathComponent(freshDump.lastPathComponent)
+        let retainedBytes = try Data(contentsOf: retainedDump)
+        let savedRegistry = try Data(contentsOf: registryFile)
+        let damagedRegistry = Data("{broken".utf8)
+        try damagedRegistry.write(to: registryFile, options: .atomic)
+        do {
+            _ = try TensorCache.standard.inventory()
+            throw LibraryFailure(message: "Inventory accepted a damaged diagnostic registry")
+        } catch is DecodingError {}
+        do {
+            _ = try TensorCache.pruneStandard(olderThanDays: 0, now: now, leaseURL: freeLock)
+            throw LibraryFailure(message: "Manual cleanup accepted a damaged diagnostic registry")
+        } catch is DecodingError {}
+        do {
+            _ = try TensorCache.pruneRetained(now: now, leaseURL: freeLock)
+            throw LibraryFailure(message: "Automatic cleanup accepted a damaged diagnostic registry")
+        } catch is DecodingError {}
+        try check(try Data(contentsOf: registryFile) == damagedRegistry && fm.fileExists(atPath: finalCandidate.path),
+                  "A damaged diagnostic registry led to a write or cleanup")
+
+        try savedRegistry.write(to: registryFile, options: .atomic)
+        do {
+            let registryWriter = try DiagnosticTensorRegistry.acquireLease()
+            defer { withExtendedLifetime(registryWriter) {} }
+            do {
+                _ = try TensorCache.pruneStandard(olderThanDays: 0, now: now, leaseURL: freeLock)
+                throw LibraryFailure(message: "Cleanup overlapped a diagnostic registration change")
+            } catch {
+                try check(error.localizedDescription.contains("无法锁定输出张量目录登记") && fm.fileExists(atPath: finalCandidate.path),
+                          "Diagnostic registry contention did not prevent cleanup")
+            }
+        }
+        _ = try DiagnosticTensorRegistry.update(relocatedDumps, remove: true)
+        let cleanedAfterForget = try TensorCache.pruneStandard(olderThanDays: 0, now: now, leaseURL: freeLock)
+        try check(cleanedAfterForget.removedEntries == 1 && !fm.fileExists(atPath: finalCandidate.path) &&
+                  (try Data(contentsOf: retainedDump)) == retainedBytes, "Cleanup after a confirmed forget removed its unmanaged tensor")
+        print("PASS: damaged registry and registration contention stop cleanup, and forgetting preserves files")
         print("PASS: tensor retention, manual cleanup, active-runtime exclusion, unknown/media/model preservation, symlink safety, explicit diagnostic registration, nonrecursive age cleanup and forget-without-deletion")
     }
 }

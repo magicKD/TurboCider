@@ -14,7 +14,7 @@ import Combine
             retentionDays = try LibraryTool.decode(TensorCacheSettings.self, from: await LibraryTool.run(["cache", "settings"])).retentionDays
             diagnosticDirectories = try LibraryTool.decode(DiagnosticTensorRegistry.self, from: await LibraryTool.run(["cache", "dump-directories"])).directories
             report = try LibraryTool.decode(TensorCacheReport.self, from: await LibraryTool.run(["cache", "inventory"]))
-        } catch { message = error.localizedDescription }
+        } catch { report = nil; message = error.localizedDescription }
     }
     func retain(_ days: Int) async {
         guard !busy else { return }; busy = true; defer { busy = false }
@@ -30,7 +30,7 @@ import Combine
                 await LibraryTool.run(["cache", remove ? "forget-dumps" : "register-dumps", directory.path])).directories
             report = try LibraryTool.decode(TensorCacheReport.self, from: await LibraryTool.run(["cache", "inventory"]))
             message = remove ? "已停止管理此目录，文件保留。" : "已登记输出张量目录，未删除文件；这些张量将使用上方保留期限。"
-        } catch { message = error.localizedDescription }
+        } catch { report = nil; message = error.localizedDescription }
     }
     func prune(store: NativeJobStore, days: Int?) async {
         guard !busy, !store.busy, !store.externalServiceActive, !store.resolvingAcceleration else { return }
@@ -40,7 +40,7 @@ import Combine
             guard let result = try LibraryTool.decode(TensorCacheReport?.self, from: data) else { return }
             report = result
             message = "已清理 \(result.removedEntries) 项，释放 \(ByteCountFormatter.string(fromByteCount: result.removedBytes, countStyle: .file))。"
-        } catch { message = error.localizedDescription }
+        } catch { report = nil; message = error.localizedDescription }
     }
     func automaticSweep(store: NativeJobStore) async {
         guard !busy, !store.busy, !store.externalServiceActive, !store.resolvingAcceleration else { return }

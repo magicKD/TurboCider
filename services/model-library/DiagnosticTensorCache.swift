@@ -8,15 +8,19 @@ struct DiagnosticTensorRegistry: Codable {
         return TensorCacheSettings.file.deletingLastPathComponent().appendingPathComponent("diagnostic-tensor-directories.json")
     }
     static func read() throws -> Self {
-        guard FileManager.default.fileExists(atPath: file.path) else { return Self() }
-        let value = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        guard let data = try LibraryMetadataFile.read(file) else { return Self() }
+        let value = try JSONDecoder().decode(Self.self, from: data)
         guard value.directories.allSatisfy({ $0.hasPrefix("/") && $0 != "/" }) else { throw LibraryFailure(message: "Invalid diagnostic tensor directory registry.") }
         return value
     }
+    static func acquireLease() throws -> LibraryLease {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do { return try LibraryLease(file.appendingPathExtension("lock")) }
+        catch { throw LibraryFailure(message: "无法锁定输出张量目录登记，请稍后重试。\n\(error.localizedDescription)") }
+    }
     static func update(_ root: URL, remove: Bool) throws -> Self {
         let fm = FileManager.default
-        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let lease = try LibraryLease(file.appendingPathExtension("lock")); defer { withExtendedLifetime(lease) {} }
+        let lease = try acquireLease(); defer { withExtendedLifetime(lease) {} }
         var value = try read()
         let path = root.standardizedFileURL.resolvingSymlinksInPath().path
         if remove { value.directories.removeAll { $0 == path || $0 == root.standardizedFileURL.path } }

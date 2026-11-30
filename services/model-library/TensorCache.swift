@@ -50,11 +50,13 @@ struct TensorCache {
         return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TurboCider/ltx-conditioning")
     }
     static var standard: Self {
-        let state = ProcessInfo.processInfo.environment["TURBOCIDER_NATIVE_STATE"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TurboCiderNative")
-        let directories = (try? DiagnosticTensorRegistry.read().directories) ?? []
-        return Self(roots: [sharedRoot, state.appendingPathComponent("api-service/jobs/ltx-conditioning-cache")],
-                    diagnosticDirectories: directories.map { URL(fileURLWithPath: $0) })
+        get throws {
+            let state = ProcessInfo.processInfo.environment["TURBOCIDER_NATIVE_STATE"].map { URL(fileURLWithPath: $0) }
+                ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TurboCiderNative")
+            let directories = try DiagnosticTensorRegistry.read().directories
+            return Self(roots: [sharedRoot, state.appendingPathComponent("api-service/jobs/ltx-conditioning-cache")],
+                        diagnosticDirectories: directories.map { URL(fileURLWithPath: $0) })
+        }
     }
     private func entry(_ folder: URL) throws -> TensorCacheEntry? {
         let fm = FileManager.default, key = folder.lastPathComponent
@@ -128,13 +130,19 @@ struct TensorCache {
         }
         report.entries.sort { $0.modifiedAt < $1.modifiedAt }; return report
     }
-    func pruneRetained(now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport? {
+    static func pruneRetained(now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport? {
         // Use the current setting and exclude retention writes until this sweep finishes.
         let settingsLease = try TensorCacheSettings.acquireLease()
         defer { withExtendedLifetime(settingsLease) {} }
         let days = try TensorCacheSettings.read().retentionDays
         guard days > 0 else { return nil }
-        return try prune(olderThanDays: days, now: now, leaseURL: leaseURL)
+        return try pruneStandard(olderThanDays: days, now: now, leaseURL: leaseURL)
+    }
+    static func pruneStandard(olderThanDays days: Int, now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport {
+        // No directory can become unmanaged until cleanup releases its view of the registry.
+        let registryLease = try DiagnosticTensorRegistry.acquireLease()
+        defer { withExtendedLifetime(registryLease) {} }
+        return try standard.prune(olderThanDays: days, now: now, leaseURL: leaseURL)
     }
     func prune(olderThanDays days: Int, now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport {
         guard (0...3650).contains(days) else { throw LibraryFailure(message: "Invalid age threshold.") }
