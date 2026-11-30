@@ -68,6 +68,22 @@
 
 第二轮原始记录在 `build/desktop-first-run-followup.zaxRCTWa/`、`build/qa-library-continuation.5NxSyw1s/`、`build/qa-recovery.Xsjbmh/`、`build/qa-interaction.2vORTPnD/`、`build/qa-model-picker.7N3Up47K/`、`build/qa-slow-model-import.scSXsZYN/` 和 `build/qa-api-slow-start.3hyv61/`。
 
+## 第三轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 在同一路径替换视频 | 视频缩略图只使用路径、大小和修改时间作为标识。换成大小和修改时间相同的损坏文件后，依然显示旧画面。 | 使用同一个真实 MP4 夹具，读取当前文件标识并拒绝损坏的替换文件。恢复有效文件后可继续读取。AVFoundation 播放、取消、同步拖动和解码器释放回归通过。 |
+| 另存为较大的视频 | 复制 192 MiB 文件时，原 `Data` 拷贝进程的峰值 RSS 约 198 MiB。 | 文件在目标目录内暂存后原子发布。使用同一输入重复测量，峰值 RSS 约 6.5 MiB，输出逐字节相同。回归覆盖正常写入、覆盖、失败保留旧数据和清理暂存目录。 |
+| 下载模型时已有同尺寸损坏权重缓存 | 旧助手识别缓存损坏并取得正确字节，但提交时再次拒绝损坏缓存，重试一直失败。 | 本地回环下载验证新字节后原子替换缓存。已有快照仍持有原文件。第三次安装复用已修复的缓存，三次安装总共实际传输了两次权重夹具。 |
+| 人物工作室已入队但提交回执丢失 | 点击重试时生成了不同的请求 ID，Mac 可收到重复的批次。 | 浏览器模拟回执丢失，重试重放原请求并找回原任务。真实的终态失败仍可发起新任务。Chromium 48 项和桌面 WebKit 集成通过。 |
+| 素材归档索引损坏 | 一个损坏的 `retained-results.json` 阻止了主任务历史正常时的新任务提交。两个索引同时损坏时，归档错误还会覆盖主历史错误。 | 使用现有无模型工作进程，验证健康主历史可继续入队、生成、重开。素材库显示单独的归档错误，原归档字节保留，需要写入归档的操作仍停止并报告问题。 |
+
+第三轮仓库测试 74 项通过，AVFoundation 预览、导出及同步播放回归连续通过六轮。在普通解压后的新版 App 中，素材库同时显示归档读取提示和可用的视频。双击结果后实际播放，分别以默认文件名和自定义文件名另存，两个副本与源 MP4 字节一致，退出后受损归档字节保持原样。最终 ZIP 通过严格验签和包内五项无模型自检。临时签名包的 Gatekeeper 检查仍为 rejected。本轮没有下载模型或重复运行真实推理。
+
+隔离工作树的完整 `make test` 退出码为 0。日志中的 61 组 unittest 共记录 1,123 项，其中 37 项按原有环境条件跳过，另有独立原生探针通过。用现有 Metal 合成夹具补跑了 Z-Image 权重流、取消重试和 INT8，13 项通过，另 1 项仅在无性能测量记录的硬件上运行。对解压包内的发布动态库另行确认未暴露仅供测试的 streaming catalog 接口。完整日志为 `build/desktop-first-run-third.LlDrQvJL/make-test.log`。
+
+第三轮原始记录在 `build/desktop-first-run-third.LlDrQvJL/`、`build/qa-cache-repair.RJmLjjg3/`、`build/qa-people-retry.njTYEaTE/` 和 `build/qa-archive-recovery.5uTbte/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
