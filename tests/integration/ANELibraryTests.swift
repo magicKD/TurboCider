@@ -37,6 +37,7 @@ import Foundation
         try check(try store.registerANE(modelID: "auto", manifest: alias).id == item.id, "Manifest alias was duplicated")
         let match = AccelerationDiscovery.find(modelPath: model.path, minimumRows: 1088, modelID: "z-image-turbo", requireCompiled: false)
         try check(match?.manifest == manifest.path && match?.rows == 1088, "Registered variable source was not discovered without draft paths")
+        try verifyDamagedSettings(root: root, library: store.root, model: model, manifest: manifest)
         try check(AccelerationDiscovery.find(modelPath: model.path, minimumRows: 1568, modelID: "z-image-turbo", requireCompiled: false) == nil, "Capacity overflow accepted")
         try check(AccelerationDiscovery.find(modelPath: model.path, minimumRows: 1088, modelID: "z-image-turbo", loras: [StudioLoRA(path: "/missing.safetensors")], requireCompiled: false) == nil, "Base source accepted active LoRA")
         let int8 = checkpoint.deletingLastPathComponent().appendingPathComponent("z_image_turbo_int8_convrot.safetensors")
@@ -88,6 +89,51 @@ import Foundation
         try write(); try rejects { _ = try store.registerANE(modelID: "qwen-image-2.1", manifest: manifest) }
         try testManifestPresets(root: root, model: model, checkpoint: checkpoint, store: store)
         print("PASS: ANE registration, alias deduplication, model/LoRA/capacity matching, dynamic source discovery, refresh, import, stale-artifact checks and non-destructive removal")
+    }
+
+    private static func verifyDamagedSettings(root: URL, library: URL, model: URL, manifest: URL) throws {
+        let fm = FileManager.default
+        guard let home = ProcessInfo.processInfo.environment["TURBOCIDER_TEST_LIBRARY_HOME"] else { return }
+        let fallback = LibrarySettings.defaultModelRoot.resolvingSymlinksInPath()
+        let expected = URL(fileURLWithPath: home).appendingPathComponent("Library/Application Support/TurboCider/Models").resolvingSymlinksInPath()
+        guard fallback.path == expected.path, !fm.fileExists(atPath: fallback.path) else {
+            throw NativeFailure(message: "ANE registry fixture needs an empty isolated application support directory")
+        }
+        let store = try LibraryStore(root: fallback)
+        let item = try store.registerANE(modelID: "z-image-turbo", manifest: manifest)
+        let indexFile = store.root.appendingPathComponent("library.json")
+        let indexBytes = try Data(contentsOf: indexFile)
+        defer { try? fm.removeItem(at: fallback) }
+
+        let settings = root.appendingPathComponent("damaged-library-settings.json")
+        let previous = getenv("TURBOCIDER_LIBRARY_SETTINGS").map { String(cString: $0) }
+        setenv("TURBOCIDER_LIBRARY_SETTINGS", settings.path, 1)
+        unsetenv("TURBOCIDER_MODEL_LIBRARY")
+        defer {
+            if let previous { setenv("TURBOCIDER_LIBRARY_SETTINGS", previous, 1) } else { unsetenv("TURBOCIDER_LIBRARY_SETTINGS") }
+            setenv("TURBOCIDER_MODEL_LIBRARY", library.path, 1)
+        }
+        func find(preferred: String = "") -> AccelerationDiscovery.Match? {
+            AccelerationDiscovery.find(modelPath: model.path, preferred: preferred, cache: root.appendingPathComponent("empty-cache"),
+                                       minimumRows: 1088, modelID: item.modelID, requireCompiled: false)
+        }
+        guard find()?.manifest == manifest.path else {
+            throw NativeFailure(message: "The default library fixture was not discovered with no saved settings")
+        }
+        let broken = Data("{broken".utf8)
+        try broken.write(to: settings)
+        guard find() == nil else {
+            throw NativeFailure(message: "ANE discovery silently selected a partition from the default registry after saved model library settings were damaged")
+        }
+        guard find(preferred: manifest.path)?.manifest == manifest.path,
+              try Data(contentsOf: settings) == broken, try Data(contentsOf: indexFile) == indexBytes else {
+            throw NativeFailure(message: "Damaged settings blocked an explicit ANE manifest or changed saved metadata")
+        }
+        try LibrarySettings.configure(library)
+        guard find()?.manifest == manifest.path else {
+            throw NativeFailure(message: "ANE registry discovery did not recover after library reconfiguration")
+        }
+        print("PASS: ANE discovery respects damaged library settings, preserves explicit paths, and resumes after reconfiguration")
     }
 
     private static func testManifestPresets(root: URL, model: URL, checkpoint: URL, store: LibraryStore) throws {

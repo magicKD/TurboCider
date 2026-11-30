@@ -131,9 +131,9 @@ struct LibraryANEPartition: Codable, Identifiable, Sendable {
     }
 
     /// Read only: do not create directories while resolving a generation request.
-    static func registered(modelID: String, root: URL = LibraryStore.defaultRoot) -> [Self] {
-        guard let data = try? Data(contentsOf: root.appendingPathComponent("library.json")),
-              let index = try? JSONDecoder().decode(LibraryIndex.self, from: data), index.schemaVersion == 1 else { return [] }
+    static func registered(modelID: String, root: URL? = nil) -> [Self] {
+        guard let store = try? LibraryStore(root: root, createIfMissing: false),
+              let index = try? store.read() else { return [] }
         return (index.anePartitions ?? []).filter { $0.modelID == modelID }
     }
 }

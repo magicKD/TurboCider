@@ -207,9 +207,24 @@ import os
             controller.message?.contains(settings.lastPathComponent) != true {
             errors.append("Desktop LoRA registration wrote to a fallback model library at \(unintendedRoot.path)")
         }
-        if canUseFallback {
-            let runtime = MiniAppRuntime(store: NativeJobStore(directory: scratch), studio: studio, builtIn: nil)
-            let web = WebStudioRuntime(runtime: runtime, library: controller, api: nil)
+        let web = canUseFallback ? WebStudioRuntime(
+            runtime: MiniAppRuntime(store: NativeJobStore(directory: scratch), studio: studio, builtIn: nil),
+            library: controller, api: nil) : nil
+        let manager = LANWebServer.Device(id: UUID(), name: "fixture host", expires: .distantFuture, canManage: true)
+        let upload = LocalHTTPGateway.Request(method: "POST", path: "/api/studio/host/upload", headers: [
+            "x-turbocider-kind": "lora", "x-turbocider-model": "z-image-turbo", "x-turbocider-filename": "fixture.safetensors",
+        ], body: Data(), bodyFile: adapter)
+        // RelayVSR planning uses shipped file pins and makes no network request.
+        let plan = LocalHTTPGateway.Request(method: "POST", path: "/api/studio/host", headers: [:], body: Data(
+            #"{"action":"planDownload","model":"relayvsr-2x","variant":"relayvsr-x2-convrot","provider":"huggingface"}"#.utf8))
+        if let web {
+            for (action, request) in [("LoRA upload", upload), ("download plan", plan)] {
+                do {
+                    _ = try await web.route(request, path: request.path, device: manager, modelRequests: [:]) { manager }
+                    errors.append("Web \(action) used the fallback model library after saved settings were damaged")
+                } catch let error as LocalHTTPGateway.Failure where error.status == 400 && error.message.contains(settings.lastPathComponent) {}
+                try await waitForRefresh(controller)
+            }
             do {
                 try await web.registerPickedModel(model, model: "seedvr2-3b")
                 errors.append("Web picker registered the local model under the fallback directory")
@@ -255,9 +270,20 @@ import os
               try LibraryStore().read().loras?.map(\.id) == controller.loras.map(\.id) else {
             throw NativeFailure(message: "The App could not resume registrations after reconfiguring the model library")
         }
+        if let web {
+            let planned = try await web.route(plan, path: plan.path, device: manager, modelRequests: [:]) { manager }
+            let response = try JSONSerialization.jsonObject(with: planned.data) as? [String: Int64]
+            let uploaded = try await web.route(upload, path: upload.path, device: manager, modelRequests: [:]) { manager }
+            let entries = try LibraryStore().read().loras ?? []
+            guard planned.status == 200, response?["files"] ?? 0 > 0, uploaded.status == 201,
+                  entries.contains(where: { $0.path.hasPrefix(libraryRoot.appendingPathComponent("web-adapters").path + "/") }) else {
+                throw NativeFailure(message: "The restored library could not resume Web LoRA upload and download planning")
+            }
+            try await waitForRefresh(controller)
+        }
         guard errors.isEmpty else { throw NativeFailure(message: errors.joined(separator: "\n")) }
         print("PASS: damaged App library settings preserve local inspection, prevent fallback writes, and permit explicit recovery")
-        if canUseFallback { print("PASS: Web model picker and Z-Image binding honor the damaged library settings") }
+        if canUseFallback { print("PASS: Web LoRA upload, download plan, model picker and Z-Image binding honor the damaged library settings") }
     }
 
     @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {
