@@ -345,6 +345,19 @@
 
 原始记录在 `build/desktop-first-run-twenty-first.T6EEPHrR/`、`build/qa-web-submit-queue.Hr8N7Ev6/`、`build/qa-legacy-lora-refresh.iq1xKUpS/` 和 `build/qa-embedded-cancel-restart.43TF93/`。
 
+## 第二十二轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 未编辑的创作草稿已锁定 | 旧解压 App 读取有效的两份锁定草稿，自动写入失败，退出要求放弃修改。 | 最终解压 App 打开同一草稿并正常退出，两份文件摘要保持一致。实际修改时仍报告写入失败并保留新内容，解锁后继续编辑可保存，两份磁盘记录都写入新内容，旧错误消失。 |
+| 网页收到取消确认，随后任务刷新失败 | 挂起取消前的列表请求，Mac 接受取消后让新请求返回 503。旧界面重新启用取消按钮。 | 等待同一任务的新状态时避免重复取消，分别显示取消已请求和连接状态。Mac 拒绝时仍可重试，74 项 Chromium 工作流通过。 |
+| 工作进程退出，但共享队列仍在完成清理或补写 | 真实回环 `/v1/health` 报告空闲，桌面仍暂停接单。 | 健康接口及控制器显示挡住队列的任务，同时保留「工作进程已退出」。下一项开始后更新为真正运行，空闲后清除。15 项无模型工作进程检查通过。 |
+| 启动迁移缺 tokenizer 的旧 Z-Image 绑定 | 用真正的旧绑定移除共享 tokenizer，启动中断，已登记的 SeedVR2 和其它有效 LoRA 都未显示。 | 保留旧绑定和草稿路径供修复，报告具体原因。已有模型及其它登记继续加载。补回文件后重启迁移成功。助手隔离回归 9 组、模型库现有回归 17 组通过。 |
+
+74 项仓库测试、74 项 Chromium 工作流、Swift Studio、共享 LAN 和模拟工作进程回归通过。三次桌面验收均经进程环境核验使用独立状态目录、用户目录和空模型库。同机默认历史和草稿文件的写入时间未变化。最终 ZIP 普通解压后通过严格验签、五项无模型自检和 SHA-256 核验。未下载或运行模型。临时签名包仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-twenty-second.dB1b9SIf/`、`build/qa-web-cancel-confirmed.F49hEb7U/`、`build/qa-shared-api-post-exit-status.6AA8me/` 和 `build/qa-legacy-zimage-binding.A3bAm4qg/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
