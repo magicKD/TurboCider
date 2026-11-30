@@ -481,7 +481,7 @@ struct PlaygroundView: View {
                                 .accessibilityIdentifier("playgroundReplace.\(role.rawValue)")
                             Button("移除") { state.remove(role) }
                                 .accessibilityIdentifier("playgroundRemove.\(role.rawValue)")
-                        }.font(.caption).disabled(controlsLocked)
+                        }.font(.caption).disabled(controlsLocked || !state.canEditSettings)
                     } else {
                         Text(state.template.detail(for: role)).font(.caption).foregroundStyle(.secondary)
                         Button("选择图片") { chooseFiles(replacing: role) }.font(.caption).disabled(controlsLocked)
@@ -590,6 +590,7 @@ struct PlaygroundView: View {
                 if state.storageError != nil {
                     HStack {
                         Button("重新读取保存文件") { state.reload() }
+                            .disabled(!state.canReloadSavedDocument)
                         Button("重试保存") { state.save() }
                         Button("显示保存文件") { NSWorkspace.shared.activateFileViewerSelecting([state.fileURL]) }
                     }.font(.caption).disabled(controlsLocked)

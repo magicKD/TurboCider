@@ -250,6 +250,24 @@ import UniformTypeIdentifiers
                       (try Data(contentsOf: backup)) == payload,
                       "The new draft did not reopen or overwrote the preserved \(name) file")
         }
+        let directory = root.appendingPathComponent("protected-loaded-references")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var previous = validDocument
+        previous.selectedTemplate = .outfit
+        let file = directory.appendingPathComponent("playground.json")
+        try bytes(previous).write(to: file)
+        let state = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
+        guard let person = state.asset(for: .person) else { throw NativeFailure(message: "Missing original reference fixture") }
+        let damaged = Data("{broken external replacement".utf8)
+        try damaged.write(to: file)
+        state.reload()
+        state.remove(.person)
+        try check(state.asset(for: .person) == person && !state.hasUnsavedEdits && state.storageError != nil &&
+                  (try Data(contentsOf: file)) == damaged, "Removing a reference bypassed damaged draft protection")
+        try FileManager.default.removeItem(at: file)
+        state.reload()
+        state.remove(.person)
+        try check(state.asset(for: .person) == nil && state.saved, "Recovered draft still blocked normal reference removal")
     }
 
     @MainActor private static func unsavedEditsOnWriteFailure(root: URL, model: StudioModel, initial: StudioDraft) throws {
@@ -270,6 +288,12 @@ import UniformTypeIdentifiers
                   state.instruction == instruction && manager.fileExists(atPath: marker.path),
                   "A failed template save lost edits or cleared the quit protection state")
         try manager.moveItem(at: state.fileURL, to: directory.appendingPathComponent("previous-blocker"))
+        let savedDraft = try Data(contentsOf: previous)
+        try manager.copyItem(at: previous, to: state.fileURL)
+        state.reload()
+        try check(!state.saved && state.hasUnsavedEdits && state.instruction == instruction &&
+                  (try Data(contentsOf: state.fileURL)) == savedDraft,
+                  "Reload discarded the unsaved draft after a write failure")
         state.save()
         let reopened = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
         try check(state.saved && !state.hasUnsavedEdits && reopened.instruction == instruction,

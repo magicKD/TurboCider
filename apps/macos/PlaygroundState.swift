@@ -193,6 +193,7 @@ struct PlaygroundDocument: Codable, Sendable {
         return draft
     }
     var canEditSettings: Bool { !loadBlocked && !importing && importTask == nil && generationTask == nil }
+    var canReloadSavedDocument: Bool { !hasUnsavedEdits && !importing && importTask == nil }
 
     /// Edit this template's parameters without copying Creation content or
     /// normalizing incompatible combinations. The shared draft validator
@@ -328,7 +329,7 @@ struct PlaygroundDocument: Codable, Sendable {
         return true
     }
     func remove(_ role: PlaygroundRole) {
-        guard !importing, importTask == nil, template.roles.contains(role), asset(for: role) != nil else { return }
+        guard canEditSettings, template.roles.contains(role), asset(for: role) != nil else { return }
         var updated = document; updated.templates[template.rawValue]?.roleAssets.removeValue(forKey: role.rawValue)
         if template == .transparent, role == .source, current.instruction == template.extractionInstruction {
             updated.templates[template.rawValue]?.instruction = template.defaultInstruction
@@ -460,7 +461,7 @@ struct PlaygroundDocument: Codable, Sendable {
     }
 
     func reload() {
-        guard !importing, importTask == nil else { return }
+        guard canReloadSavedDocument else { return }
         saveTask?.cancel(); readSavedDocument()
     }
     private func readSavedDocument() {
