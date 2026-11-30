@@ -173,7 +173,9 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
             process = child
             do { try child.run() } catch { process = nil; try? output.close(); logHandle = nil; throw error }
             var nativeReady = false
-            for _ in 0..<50 {
+            // A cold packaged helper may still be loading its libraries under load.
+            let readinessDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while ContinuousClock.now < readinessDeadline {
                 guard lifecycleID == generation, process === child else { return }
                 guard child.isRunning else { throw NativeFailure(message: "服务未能启动，请查看日志。") }
                 if FileManager.default.fileExists(atPath: socketPath) {

@@ -335,6 +335,31 @@ import Foundation
         api.stop()
         try check(!api.running && !api.changing && api.jobsStale, "Shared service did not stop cleanly after history changes")
         print("PASS: App-backed API displays accumulated history and returns to a valid page after desktop deletions")
+
+        let slowRoot = root.appendingPathComponent("slow-start")
+        try FileManager.default.createDirectory(at: slowRoot, withIntermediateDirectories: true)
+        let launcher = slowRoot.appendingPathComponent("delayed-cli")
+        try FileManager.default.createSymbolicLink(at: slowRoot.appendingPathComponent("native-cli"),
+                                                   withDestinationURL: executable)
+        let script = """
+        #!/bin/sh
+        if [ "$1" = serve ]; then /bin/sleep 7; fi
+        exec "$(/usr/bin/readlink "${0%/*}/native-cli")" "$@"
+        """
+        try script.write(to: launcher, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let slowSocket = "/private/tmp/tc-slow-api-\(UUID().uuidString.prefix(8)).sock"
+        defer { try? FileManager.default.removeItem(atPath: slowSocket + ".lock") }
+        let slow = LocalAPIController(directory: slowRoot, executable: launcher, socketPath: slowSocket, httpPort: 0)
+        defer { slow.terminateNow() }
+        await slow.start(store: store)
+        try check(slow.running && store.externalServiceActive, "Slow packaged service did not start: \(slow.error ?? "")")
+        _ = try await health(slow.httpURL)
+        slow.stop()
+        try await wait("slow service stop", until: { !slow.running && !slow.changing })
+        try check(!store.externalServiceActive && !FileManager.default.fileExists(atPath: slowSocket),
+                  "Slow service did not release its socket or execution reservation")
+        print("PASS: independent service accepts cold startup beyond five seconds and releases its reservation on stop")
         print("PASS: App API lifecycle, execution ownership, history/result validation, safe pagination, retained stale history, slow-page and restarted-service isolation; automatic HTTP startup, occupied-port rollback, stop and native-exit shutdown")
     }
 }
