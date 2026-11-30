@@ -528,6 +528,60 @@ test('a delayed queue transport failure cannot overwrite a newer successful refr
   assert.equal(await page.locator('#queue-text').textContent(), '排队 3');
 });
 
+test('a confirmed task record deletion survives a failed refresh and an older queue reply', async t => {
+  const target = { ...job, label: '要删除的任务记录', output: { ...own, id: 'saved-output' } };
+  const other = { ...job, id: 'keep-job', label: '保留的任务记录' };
+  const original = { items: [target, other], busy: false, queued: 0 };
+  let attempts = 0, deleted = false, unavailable = true, reads = 0, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'jobs', {
+    readJobs: () => original,
+    readLibrary: () => ({ uploads: [], outputs: [target] })
+  });
+  const removedRow = page.locator('#job-list li').filter({ hasText: target.label });
+  const keptRow = page.locator('#job-list li').filter({ hasText: other.label });
+  await removedRow.waitFor();
+  await page.route(/\/api\/studio\/jobs(?:\?.*)?$/, async route => {
+    if (++reads === 1) { await pending; return route.fulfill({ json: original }); }
+    if (deleted && unavailable) return route.fulfill({ status: 503, json: { error: '队列暂不可读取' } });
+    return route.fulfill({ json: { ...original, items: deleted ? [other] : original.items } });
+  });
+  await page.route('**/api/studio/delete', route => {
+    assert.deepEqual(route.request().postDataJSON(), { id: target.id });
+    if (++attempts === 1) return route.fulfill({ status: 503, json: { error: 'Mac 暂时无法删除记录' } });
+    deleted = true;
+    return route.fulfill({ json: true });
+  });
+  const previousRead = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await button(page, '刷新').click();
+  const stale = await previousRead;
+  try {
+    page.once('dialog', dialog => dialog.accept());
+    await button(removedRow, '删除记录').click();
+    await page.getByText('Mac 暂时无法删除记录', { exact: true }).waitFor();
+    assert.equal(await removedRow.isVisible(), true);
+
+    page.once('dialog', dialog => dialog.accept());
+    await button(removedRow, '删除记录').click();
+    await page.locator('#queue.is-offline').waitFor();
+    assert.deepEqual({ attempts, deleted, target: await removedRow.count(), other: await keptRow.count() },
+      { attempts: 2, deleted: true, target: 0, other: 1 });
+    await page.getByText('已删除任务记录。', { exact: true }).waitFor();
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await removedRow.count(), 0);
+  assert.equal(await keptRow.isVisible(), true);
+
+  unavailable = false;
+  await button(page, '刷新').click();
+  await page.locator('#queue.is-offline').waitFor({ state: 'detached' });
+  assert.equal(await removedRow.count(), 0);
+  await page.locator('.rail [data-nav=library]').click();
+  await button(page, '查看 ' + target.label).waitFor();
+});
+
 test('queue polling continues while an earlier settings request is still waiting', async t => {
   let queued = 0, release;
   const pending = new Promise(resolve => { release = resolve; });

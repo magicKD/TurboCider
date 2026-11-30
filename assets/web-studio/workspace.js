@@ -1453,6 +1453,17 @@
     const workspace = getSession()?.workspace;
     await studio(path, { id: job.id });
     if (getSession()?.workspace !== workspace) return;
+    if (path === 'delete') {
+      // Queue replies started before the confirmed deletion can still contain the record.
+      jobReply = jobRequest;
+      jobs = jobs.filter(row => row.id !== job.id);
+      if (canvasTask?.job?.id === job.id) canvasTask.job = null;
+      renderJobs(); renderPreview();
+      toast('已删除任务记录。');
+      try { await refreshJobs(); }
+      catch { /* Queue status already reports the refresh failure. */ }
+      return;
+    }
     if (path === 'trash') {
       const withoutOutput = row => row.id === job.id ? { ...row, output: undefined } : row;
       // A queue reply started before the confirmed trash can still contain the file.
