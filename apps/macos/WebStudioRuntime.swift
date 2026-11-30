@@ -1029,9 +1029,9 @@ import UniformTypeIdentifiers
                   studio.models.contains(where: { $0.id == model && $0.supports_lora == true }) else {
                 throw failure(400, "请为 LoRA 选择兼容模型。")
             }
-            let libraryRoot = LibraryStore.defaultRoot
+            let libraryRoot = try library.registryRoot()
             let stored = try await Task.detached(priority: .utility) {
-                let library = try LibraryStore(root: libraryRoot)
+                let library = try LibraryStore(root: URL(fileURLWithPath: libraryRoot))
                 let directory = try library.managedDirectory("web-adapters").appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
@@ -1059,8 +1059,9 @@ import UniformTypeIdentifiers
                 throw failure(400, "下载正在进行，或所选模型版本不存在。")
             }
             let download = try selected.request(modelID: model, provider: request.provider)
+            let libraryRoot = try library.registryRoot()
             if request.action == "planDownload" {
-                let data = try await LibraryTool.run(["plan", "{request}", "--root", library.root], payload: JSONEncoder().encode(download))
+                let data = try await LibraryTool.run(["plan", "{request}", "--root", libraryRoot], payload: JSONEncoder().encode(download))
                 let plan = try LibraryTool.decode(LibraryDownloadPlan.self, from: data)
                 return ["bytes": plan.downloadBytes, "cached": plan.cachedBytes, "files": plan.files.count]
             }
@@ -1164,7 +1165,7 @@ import UniformTypeIdentifiers
     }
 
     func registerPickedModel(_ file: URL, model: String) async throws {
-        let libraryRoot = library.root
+        let libraryRoot = try library.registryRoot()
         let data = try await LibraryTool.run(["register", model, file.path, "--validate-installations", "--root", libraryRoot])
         let install = try LibraryTool.decode(LibraryInstallation.self, from: data)
         try Task.checkCancellation()

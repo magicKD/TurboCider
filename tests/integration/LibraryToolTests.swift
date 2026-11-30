@@ -120,6 +120,7 @@ import os
             throw NativeFailure(message: "Rejected configuration replaced the previous writable library")
         }
         try await verifyDamagedSettings(executable: executable, settings: settings, libraryRoot: newRoot, model: folder)
+        try await verifyDamagedSettingsInApp(executable: executable, settings: settings, libraryRoot: newRoot, adapter: adapter)
 
         let stub = root.appendingPathComponent("slow-helper")
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
@@ -169,6 +170,94 @@ import os
             throw NativeFailure(message: "Reconfiguring damaged settings could not recover the original registry")
         }
         print("PASS: corrupt library settings report errors while explicit roots and reconfiguration preserve the registry")
+    }
+
+    @MainActor private static func verifyDamagedSettingsInApp(executable: URL, settings: URL, libraryRoot: URL,
+                                                             adapter: URL) async throws {
+        let scratch = settings.deletingLastPathComponent()
+        let model = scratch.appendingPathComponent("offline-model")
+        let broken = Data("{broken".utf8)
+        try broken.write(to: settings)
+        let fallback = LibrarySettings.defaultModelRoot.resolvingSymlinksInPath()
+        let isolatedHome = ProcessInfo.processInfo.environment["TURBOCIDER_TEST_LIBRARY_HOME"].map {
+            URL(fileURLWithPath: $0).appendingPathComponent("Library/Application Support/TurboCider/Models").resolvingSymlinksInPath()
+        }
+        let canUseFallback = isolatedHome?.path == fallback.path && !FileManager.default.fileExists(atPath: fallback.path)
+        let alternate = scratch.appendingPathComponent("unexpected-registry")
+        var errors: [String] = []
+        let controller = ModelLibraryController(metadataRunner: { arguments in
+            var arguments = arguments
+            // Exercise the real helper without ever writing the regular user Library.
+            if !canUseFallback, let path = arguments.last, URL(fileURLWithPath: path).resolvingSymlinksInPath().path == fallback.path {
+                arguments[arguments.count - 1] = alternate.path
+            }
+            return try await LibraryTool.run(arguments, executable: executable)
+        })
+        let studio = StudioState(directory: scratch.appendingPathComponent("damaged-library-studio"), models: StudioModel.catalog())
+        let originallySelected = studio.draft.modelPaths
+        controller.refresh(studio: studio)
+        try await waitForRefresh(controller)
+        guard controller.message?.contains(settings.lastPathComponent) == true else {
+            throw NativeFailure(message: "The App startup refresh lost its library settings diagnostic")
+        }
+        controller.registerLoRA(adapter, modelID: "z-image-turbo")
+        try await waitForRefresh(controller)
+        let unintendedRoot = canUseFallback ? fallback : alternate
+        if FileManager.default.fileExists(atPath: unintendedRoot.path) || !controller.loras.isEmpty ||
+            controller.message?.contains(settings.lastPathComponent) != true {
+            errors.append("Desktop LoRA registration wrote to a fallback model library at \(unintendedRoot.path)")
+        }
+        if canUseFallback {
+            let runtime = MiniAppRuntime(store: NativeJobStore(directory: scratch), studio: studio, builtIn: nil)
+            let web = WebStudioRuntime(runtime: runtime, library: controller, api: nil)
+            do {
+                try await web.registerPickedModel(model, model: "seedvr2-3b")
+                errors.append("Web picker registered the local model under the fallback directory")
+            } catch where error.localizedDescription.contains(settings.lastPathComponent) {}
+            try await waitForRefresh(controller)
+
+            let zImage = scratch.appendingPathComponent("split-z-image")
+            for name in ["diffusion_models/z_image_turbo_bf16.safetensors", "vae/ae.safetensors",
+                         "text_encoder/model.safetensors", "tokenizer/tokenizer.json"] {
+                let file = zImage.appendingPathComponent(name)
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("fixture".utf8).write(to: file)
+            }
+            do {
+                try studio.installZImage(model: zImage, sharedText: nil)
+                errors.append("Z-Image created a split-model binding under the fallback directory")
+            } catch where error.localizedDescription.contains(settings.lastPathComponent) {}
+        }
+        let savedSettings = try Data(contentsOf: settings)
+        if studio.draft.modelPaths != originallySelected || savedSettings != broken {
+            errors.append("An installation modified the draft or the corrupt settings")
+        }
+        controller.inspect(modelID: "seedvr2-3b", path: model.path)
+        try await waitForRefresh(controller)
+        guard controller.inspection(modelID: "seedvr2-3b", path: model.path)?.status == "files_present" else {
+            throw NativeFailure(message: "Damaged library settings blocked local model inspection")
+        }
+        let completeZImage = scratch.appendingPathComponent("complete-z-image")
+        for name in ["transformer/model.safetensors", "vae/model.safetensors", "text_encoder/model.safetensors", "tokenizer/tokenizer.json"] {
+            let file = completeZImage.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: file)
+        }
+        try studio.installZImage(model: completeZImage, sharedText: nil)
+        guard studio.draft.modelPaths["z-image-turbo"] == completeZImage.path else {
+            throw NativeFailure(message: "Damaged library settings blocked selecting a self-contained local Z-Image installation")
+        }
+        controller.configure(root: libraryRoot, studio: studio)
+        try await waitForRefresh(controller)
+        controller.registerLoRA(adapter, modelID: "z-image-turbo")
+        try await waitForRefresh(controller)
+        guard controller.root == libraryRoot.path, controller.loras.map(\.path) == [adapter.resolvingSymlinksInPath().path],
+              try LibraryStore().read().loras?.map(\.id) == controller.loras.map(\.id) else {
+            throw NativeFailure(message: "The App could not resume registrations after reconfiguring the model library")
+        }
+        guard errors.isEmpty else { throw NativeFailure(message: errors.joined(separator: "\n")) }
+        print("PASS: damaged App library settings preserve local inspection, prevent fallback writes, and permit explicit recovery")
+        if canUseFallback { print("PASS: Web model picker and Z-Image binding honor the damaged library settings") }
     }
 
     @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {

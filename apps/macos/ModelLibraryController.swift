@@ -107,7 +107,7 @@ enum LibraryTool {
     func inspectComponents(modelID: String, path: String, force: Bool = false) {
         let key = modelID + "\n" + path
         guard !path.isEmpty, !busy, force || (componentInventories[key] == nil && componentErrors[key] == nil) else { return }
-        perform { [self] in
+        perform(requiresRegistry: false) { [self] in
             do {
                 let data = try await metadataRunner(["components", modelID, path, "--root", root])
                 let inventory = try LibraryTool.decode(LibraryComponentInventory.self, from: data)
@@ -161,6 +161,7 @@ enum LibraryTool {
         }
     }
     private var operation: Task<Void, Never>?
+    private var rootResolutionError: Error?
     private weak var compilationStore: NativeJobStore?
     private let metadataRunner: MetadataRunner
     private struct LoRARegistration: Equatable {
@@ -177,11 +178,21 @@ enum LibraryTool {
     private var cancellationMessage: String?
     var canCancel: Bool { busy }
 
-    init(root: URL = LibraryStore.defaultRoot, accelerationHardware: AccelerationHardware? = .current,
+    init(root: URL? = nil, accelerationHardware: AccelerationHardware? = .current,
          metadataRunner: @escaping MetadataRunner = { try await LibraryTool.run($0) }) {
-        self.root = root.standardizedFileURL.path
         self.accelerationHardware = accelerationHardware
         self.metadataRunner = metadataRunner
+        do {
+            self.root = try (root ?? LibrarySettings.resolvedModelRoot()).standardizedFileURL.path
+        } catch {
+            self.root = LibrarySettings.defaultModelRoot.standardizedFileURL.path
+            rootResolutionError = error
+            message = error.localizedDescription
+        }
+    }
+    func registryRoot() throws -> String {
+        if let rootResolutionError { throw rootResolutionError }
+        return root
     }
     func cancel() {
         if activeLoRARegistration != nil || !pendingLoRARegistrations.isEmpty {
@@ -242,7 +253,7 @@ enum LibraryTool {
         return report
     }
     func inspect(modelID: String, path: String) {
-        perform { [self] in _ = try await readInspection(modelID: modelID, path: path) }
+        perform(requiresRegistry: false) { [self] in _ = try await readInspection(modelID: modelID, path: path) }
     }
     func useInstallation(modelID: String, path: String, studio: StudioState, checkSelectedFolder: Bool = false,
                          select: @escaping () -> Void) {
@@ -253,7 +264,7 @@ enum LibraryTool {
             select()
             return
         }
-        perform { [self] in
+        perform(requiresRegistry: false) { [self] in
             try await validateInstallation(modelID: modelID, path: path, studio: studio,
                                            allowUnsupported: checkSelectedFolder || !downloaded)
             select()
@@ -272,13 +283,18 @@ enum LibraryTool {
             throw NativeFailure(message: "安装已检查；创作配置已变化，请重新选择。")
         }
     }
-    private func perform(downloading: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
+    private func perform(downloading: Bool = false, requiresRegistry: Bool = true,
+                         _ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         downloadActive = downloading
         busy = true; event = nil; message = nil
         operation = Task { [weak self] in
             defer { self?.finishOperation() }
-            do { try await work(); try Task.checkCancellation() }
+            do {
+                if requiresRegistry { _ = try self?.registryRoot() }
+                try await work()
+                try Task.checkCancellation()
+            }
             catch {
                 self?.message = Task.isCancelled || error is CancellationError
                     ? (self?.cancellationMessage ?? "已取消；完整且已校验的文件可在重试时复用。")
@@ -292,6 +308,7 @@ enum LibraryTool {
         startNextLoRARegistration()
     }
     private func updateRoot(_ path: String) {
+        rootResolutionError = nil
         guard root != path else { return }
         root = path
         installations = []
@@ -336,10 +353,16 @@ enum LibraryTool {
         } onCancel: { task.cancel() }
     }
     func refresh(studio: StudioState, migrate: Bool = false) {
-        perform { [self] in
+        perform(requiresRegistry: false) { [self] in
             let workspace = studio.workspaceResetID
-            let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"]))
-            updateRoot(location["root"] ?? root)
+            do {
+                let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"]))
+                guard let path = location["root"] else { throw NativeFailure(message: "无法读取模型库目录。") }
+                updateRoot(path)
+            } catch {
+                if !(error is CancellationError) { rootResolutionError = error }
+                throw error
+            }
             if migrate {
                 // Older App versions stored bindings beside test/job output. Rebuild
                 // links from their resolved sources in the persistent library.
@@ -427,7 +450,7 @@ enum LibraryTool {
         }
     }
     func configure(root url: URL, studio: StudioState) {
-        perform { [self] in
+        perform(requiresRegistry: false) { [self] in
             let result = try LibraryTool.decode([String: String].self, from: await metadataRunner(["configure", url.path]))
             updateRoot(result["root"] ?? url.path)
             try await readIndex()

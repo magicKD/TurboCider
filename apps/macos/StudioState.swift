@@ -2077,7 +2077,7 @@ final class StudioState: ObservableObject {
     }
     func installZImage(model: URL, sharedText: URL?) throws {
         let installed = try ZImageInstallation.install(model: model, sharedText: sharedText,
-            directory: LibraryStore.defaultRoot.appendingPathComponent("bindings"))
+            directory: LibrarySettings.resolvedModelRoot().appendingPathComponent("bindings"))
         selectModel("z-image-turbo")
         draft.modelPaths["z-image-turbo"] = installed.path
         save()

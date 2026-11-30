@@ -62,7 +62,7 @@ struct ZImageInstallation {
         return !hasSharedText(model) && !(FileManager.default.fileExists(atPath: split.appendingPathComponent("text_encoders/qwen_3_4b.safetensors").path)
             && FileManager.default.fileExists(atPath: model.appendingPathComponent("tokenizer/tokenizer.json").path))
     }
-    static func install(model: URL, sharedText: URL?, directory: URL) throws -> URL {
+    static func install(model: URL, sharedText: URL?, directory: @autoclosure () throws -> URL) throws -> URL {
         guard let split = splitDirectory(model) else {
             guard hasSharedText(model), FileManager.default.fileExists(atPath: model.appendingPathComponent("transformer").path),
                   FileManager.default.fileExists(atPath: model.appendingPathComponent("vae").path) else {
@@ -80,7 +80,7 @@ struct ZImageInstallation {
             guard hasSharedText(text) else { throw NativeFailure(message: "共享文本模型需包含 tokenizer/tokenizer.json 和 text_encoder 权重，例如 FLUX.2-klein-4B。") }
         }
         let fm = FileManager.default
-        let target = directory.appendingPathComponent("z-image-\(UUID().uuidString)")
+        let target = try directory().appendingPathComponent("z-image-\(UUID().uuidString)")
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
         do {
             try fm.createSymbolicLink(at: target.appendingPathComponent("split_files"), withDestinationURL: split.resolvingSymlinksInPath())
