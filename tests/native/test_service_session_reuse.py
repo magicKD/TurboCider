@@ -270,9 +270,9 @@ class ServiceSessionReuseTests(unittest.TestCase):
         self.assertEqual(self.records("generate"), [first_id, after_id, after_id])
         self.assert_clean_shutdown()
 
-    def hold_worker(self, model_path):
+    def hold_worker(self, model_path, publish_output=False):
         held_request = self.request()
-        held_request["prompt"] = "CPU lifecycle fixture hold"
+        held_request["prompt"] = "CPU lifecycle fixture hold output" if publish_output else "CPU lifecycle fixture hold"
         self.rpc({"action": "plan", "request": held_request})
         active = self.rpc({"action": "submit", "model_path": str(model_path), "request": held_request})["id"]
         deadline = time.monotonic() + 5
@@ -369,6 +369,59 @@ class ServiceSessionReuseTests(unittest.TestCase):
             backup.rename(history)
         self.submit_and_wait(model_path, self.request())
         self.assert_clean_shutdown()
+
+    def fail_completed_save(self):
+        active = self.hold_worker(self.root / "absent-model", publish_output=True)
+        history = self.root / "jobs" / (active + ".json")
+        backup = history.with_suffix(".backup")
+        history.rename(backup)
+        history.mkdir()
+        try:
+            (self.root / "hold-release").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                terminal = self.rpc({"action": "status", "id": active})
+                if terminal["state"] == "succeeded":
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("CPU fixture did not publish while history was unwritable")
+            self.assertIn("cannot persist job state", terminal["storage_error"])
+            output = Path(terminal["result"]["output"])
+            self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+        finally:
+            history.rmdir()
+            backup.rename(history)
+        self.assertEqual(json.loads(history.read_text())["state"], "running")
+        return active, history, output
+
+    def test_terminal_save_retries_on_status_after_store_recovers(self):
+        active, history, output = self.fail_completed_save()
+        recovered = self.rpc({"action": "status", "id": active})
+        self.assertNotIn("storage_error", recovered)
+        self.assertEqual(json.loads(history.read_text()), recovered)
+        self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+
+    def test_history_page_retries_completed_save_after_store_recovers(self):
+        active, history, output = self.fail_completed_save()
+        page = self.rpc({"action": "jobs", "offset": 0, "limit": 1})
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["jobs"][0]["id"], active)
+        self.assertNotIn("storage_error", page["jobs"][0])
+        self.assertEqual(json.loads(history.read_text()), page["jobs"][0])
+        self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+
+    def test_shutdown_saves_completed_output_after_store_recovers(self):
+        active, history, output = self.fail_completed_save()
+        self.assert_clean_shutdown()
+        self.start_service()
+        recovered = self.rpc({"action": "status", "id": active})
+        self.assertEqual(recovered["state"], "succeeded", recovered)
+        self.assertEqual(recovered["result"]["output"], str(output))
+        self.assertNotIn("storage_error", recovered)
+        self.assertEqual(json.loads(history.read_text()), recovered)
+        self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+        self.assertEqual(len(self.records("generate")), 1)
 
 
 if __name__ == "__main__":

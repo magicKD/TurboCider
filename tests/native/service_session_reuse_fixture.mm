@@ -99,7 +99,8 @@ extern "C" int tc_engine_generate(tc_engine *engine, const char *request,
         engine->cancelled.store(false);
         if (callback)
             callback("{\"schema_version\":1,\"phase\":\"fixture_cpu\",\"completed\":1,\"total\":1}", context);
-        if ([parsed[@"prompt"] isEqual:@"CPU lifecycle fixture hold"]) {
+        const bool publish_output = [parsed[@"prompt"] isEqual:@"CPU lifecycle fixture hold output"];
+        if (publish_output || [parsed[@"prompt"] isEqual:@"CPU lifecycle fixture hold"]) {
             // Keep the real worker occupied so queued cancellation and queue
             // capacity are observable without weights, GPU work or timing luck.
             const char *release_path = std::getenv("TC_SERVICE_REUSE_HOLD_RELEASE");
@@ -116,13 +117,20 @@ extern "C" int tc_engine_generate(tc_engine *engine, const char *request,
             if (error) *error = ::strdup("CPU fixture cancelled");
             return 2;
         }
-        NSDictionary *receipt = @{
+        NSMutableDictionary *receipt = [@{
             @"schema_version": @1,
             @"creation_id": @(engine->creation_id),
             @"fixture_engine_model": @(engine->model.c_str()),
             @"fixture_model_path": @(engine->path.c_str()),
             @"fixture_cpu_no_inference": @YES,
-        };
+        } mutableCopy];
+        if (publish_output) {
+            std::ofstream output([parsed[@"output"] UTF8String], std::ios::binary);
+            output << "published CPU fixture\n";
+            output.close();
+            if (!output) return failure(error, "cannot publish CPU fixture output");
+            receipt[@"output"] = parsed[@"output"];
+        }
         NSData *data = [NSJSONSerialization dataWithJSONObject:receipt options:0 error:nil];
         if (!data) return failure(error, "cannot encode CPU fixture receipt");
         std::string text(static_cast<const char *>(data.bytes), data.length);

@@ -217,6 +217,7 @@ struct Job {
     bool external_worker=false;
     bool resident_candidate=false;
     bool route_resolved=false;
+    bool terminal_save_pending=false;
     std::chrono::steady_clock::time_point persisted{};
 };
 class Service {
@@ -237,6 +238,16 @@ class Service {
         auto text=encode(job.value);NSError *error=nil;
         check([[NSData dataWithBytes:text.data() length:text.size()] writeToFile:@(path.c_str()) options:NSDataWritingAtomic error:&error],"cannot persist job state");
         job.persisted=std::chrono::steady_clock::now();
+    }
+    void persist_terminal(Job& job) {
+        [job.value removeObjectForKey:@"storage_error"];
+        try {
+            persist(job);
+            job.terminal_save_pending = false;
+        } catch (const std::exception& e) {
+            job.terminal_save_pending = true;
+            job.value[@"storage_error"] = @(e.what());
+        }
     }
     static void event(const char *text,void *opaque) noexcept {
         auto self=static_cast<Service*>(opaque);
@@ -471,7 +482,7 @@ class Service {
                 result_value[@"service_session_reused"] = @(session_reuse);
                 job.value[@"result"] = result_value;
             }
-            try{persist(job);}catch(const std::exception& e){job.value[@"storage_error"]=@(e.what());}
+            persist_terminal(job);
             active_.clear();
         }}
     }
@@ -509,7 +520,26 @@ public:
         }
         worker_=std::thread([this]{run();});
     }
-    ~Service(){ {std::lock_guard<std::mutex> lock(mutex_);closing_=true;tc_engine_cancel(engine_);if(active_child_>0)::kill(active_child_,SIGTERM);for(auto& id:pending_){auto&job=jobs_.at(id);if(![job.value[@"state"] isEqual:@"queued"])continue;job.value[@"state"]=@"interrupted";try{persist(job);}catch(...){}}}available_.notify_one();worker_.join();tc_engine_free(engine_);}
+    ~Service() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closing_ = true;
+            tc_engine_cancel(engine_);
+            if (active_child_ > 0) ::kill(active_child_, SIGTERM);
+            for (auto& id : pending_) {
+                auto& job = jobs_.at(id);
+                if (![job.value[@"state"] isEqual:@"queued"]) continue;
+                job.value[@"state"] = @"interrupted";
+                try { persist(job); } catch (...) {}
+            }
+        }
+        available_.notify_one();
+        worker_.join();
+        for (auto& [id, job] : jobs_) {
+            if (job.terminal_save_pending) persist_terminal(job);
+        }
+        tc_engine_free(engine_);
+    }
     id rpc(NSDictionary *request, const std::function<bool()> &shouldStop) {
         auto action=validate_rpc(request);
         if(action=="capabilities")return tc_service_capabilities();
@@ -572,7 +602,12 @@ public:
             NSMutableArray *values=[NSMutableArray array];for(auto& [id,job]:jobs_)[values addObject:job.value];
             [values sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){return [b[@"created_at"] compare:a[@"created_at"]];}];
             NSUInteger start=std::min(NSUInteger(offset),values.count),count=std::min(NSUInteger(limit),values.count-start);
-            return decode(encode(@{@"jobs":[values subarrayWithRange:NSMakeRange(start,count)],@"total":@(values.count),@"next_offset":start+count<values.count?@(start+count):[NSNull null]}));
+            NSArray *page = [values subarrayWithRange:NSMakeRange(start,count)];
+            for (NSDictionary *record in page) {
+                auto& job = jobs_.at(field(record, @"id"));
+                if (job.terminal_save_pending) persist_terminal(job);
+            }
+            return decode(encode(@{@"jobs":page,@"total":@(values.count),@"next_offset":start+count<values.count?@(start+count):[NSNull null]}));
         }
         auto id=field(request,@"id");auto found=jobs_.find(id);check(found!=jobs_.end(),"unknown job");auto& job=found->second;
         if(action=="cancel") {
@@ -595,6 +630,7 @@ public:
                 }
             }
         }else check(action=="status","unknown action");
+        if (job.terminal_save_pending) persist_terminal(job);
         return decode(encode(job.value));
     }
 };
