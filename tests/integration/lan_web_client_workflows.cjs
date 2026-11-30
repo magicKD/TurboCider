@@ -303,6 +303,82 @@ test('status polling leaves an edited cache retention option and uses a queue su
   assert.deepEqual(submitted, { action: 'cacheRetention', days: 30 });
 });
 
+test('a failed settings read leaves a successful queue status connected', async t => {
+  let deviceUnavailable = false;
+  const page = await workspace(t, 'settings', {
+    readJobs: () => ({ busy: true, queued: 2 }),
+    readDevice: () => deviceUnavailable ? { status: 503, json: { error: '设备状态暂不可用' } }
+      : { json: { cacheDays: 7, download: false } }
+  });
+  await page.waitForFunction(() => document.querySelector('#settings select')?.value === '7');
+  deviceUnavailable = true;
+  const failed = page.waitForResponse(response => response.status() === 503 && response.url().endsWith('/api/studio/device'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await (await failed).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator('#queue-text').textContent(), '排队 2');
+  assert.equal(await page.locator('#queue.is-offline').count(), 0);
+});
+
+test('a delayed queue transport failure cannot overwrite a newer successful refresh', async t => {
+  const page = await workspace(t, 'jobs');
+  await page.locator('#job-list li').first().waitFor();
+  let release, reads = 0, unavailable = false;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/studio/jobs', async route => {
+    if (++reads === 1) {
+      await pending;
+      return route.abort('failed');
+    }
+    if (unavailable) return route.abort('failed');
+    return route.fulfill({ json: { items: [job], busy: true, queued: 3 } });
+  });
+  const request = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const stale = await request;
+  const failure = page.waitForEvent('requestfailed', { predicate: request => request === stale });
+  try {
+    await button(page, '刷新').click();
+    await page.waitForFunction(() => document.querySelector('#queue-text')?.textContent === '排队 3');
+  } finally { release(); }
+  await failure;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator('#queue-text').textContent(), '排队 3');
+  assert.equal(await page.locator('#queue.is-offline').count(), 0);
+
+  unavailable = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.locator('#queue.is-offline').waitFor();
+  unavailable = false;
+  await button(page, '刷新').click();
+  await page.locator('#queue.is-offline').waitFor({ state: 'detached' });
+  assert.equal(await page.locator('#queue-text').textContent(), '排队 3');
+});
+
+test('queue polling continues while an earlier settings request is still waiting', async t => {
+  let queued = 0, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'settings', {
+    readJobs: () => ({ items: [job], busy: queued > 0, queued })
+  });
+  await page.waitForFunction(() => document.querySelector('#settings select')?.value === '7');
+  await page.route('**/api/studio/device', async route => {
+    await pending;
+    await route.fulfill({ json: { cacheDays: 7, download: false } });
+  });
+  const settings = page.waitForRequest(request => request.url().endsWith('/api/studio/device'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await settings;
+  try {
+    queued = 1;
+    await page.locator('.rail [data-nav=jobs]').click();
+    await page.waitForFunction(() => document.querySelector('#queue-text')?.textContent === '排队 1');
+    queued = 2;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => document.querySelector('#queue-text')?.textContent === '排队 2', null, { timeout: 1250 });
+  } finally { release(); }
+});
+
 test('task progress updates keep mounted history rows and keyboard focus', async t => {
   let completed = 1;
   const queued = { ...job, id: 'active', label: '正在运行', state: 'running', completed, total: 10 };

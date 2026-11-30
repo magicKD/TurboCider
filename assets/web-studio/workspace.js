@@ -40,7 +40,8 @@
   let appsRequest = 0;
   let libraryFilters = { own: 'all', host: 'all' }, libraryScopeVersion = 0, libraryRequest = 0;
   let pickerVersion = 0;
-  let timer, pollBusy = false, busyToken, catalogPromise, catalogWorkspace, scopeVersion = 0;
+  let timer, queuePoll, busyToken, catalogPromise, catalogWorkspace, scopeVersion = 0;
+  const panelPolls = new Map();
   let updateSettings, deviceRequest = 0, deviceReply = 0;
   let nextInstallationCheck = 0;
   const referenceUpdates = new WeakMap();
@@ -1921,8 +1922,18 @@
     const query = summary ? '?summary=1' : requestID ? '?submission=' + encodeURIComponent(requestID)
       : page === 'jobs' && jobScope === 'host' ? '?scope=host' : '';
     const request = ++jobRequest;
-    const reply = await studio('jobs' + query);
-    if (getSession()?.workspace !== workspace || scopeVersion !== version) return;
+    const isCurrent = () => getSession()?.workspace === workspace && scopeVersion === version;
+    let reply;
+    try { reply = await studio('jobs' + query); }
+    catch (error) {
+      if (!isCurrent() || request <= queueReply) return;
+      queueReply = request;
+      $('queue-text').textContent = '连接中断';
+      $('queue').classList.remove('is-busy');
+      $('queue').classList.add('is-offline');
+      throw error;
+    }
+    if (!isCurrent()) return;
     if (request > queueReply) {
       queueReply = request;
       $('job-count').textContent = reply.queued;
@@ -1957,15 +1968,21 @@
     if (page === 'models') showDownload();
   }
   async function poll() {
-    if (pollBusy || !getSession() || document.hidden) return;
-    pollBusy = true;
-    try {
-      await refreshJobs();
-      if (['models', 'settings'].includes(page)) await refreshDevices();
-      else await refreshRequestedInstallation();
-    } catch (error) {
-      if (getSession()) { $('queue-text').textContent = '连接中断'; $('queue').classList.remove('is-busy'); $('queue').classList.add('is-offline'); }
-    } finally { pollBusy = false; }
+    const session = getSession();
+    if (queuePoll || !session || document.hidden) return;
+    const queueRequest = refreshJobs();
+    queuePoll = queueRequest;
+    try { await queueRequest; }
+    catch { return; }
+    finally { if (queuePoll === queueRequest) queuePoll = null; }
+
+    const refresh = ['models', 'settings'].includes(page) ? refreshDevices : refreshRequestedInstallation;
+    if (getSession() !== session || panelPolls.has(refresh)) return;
+    const panelRequest = refresh();
+    panelPolls.set(refresh, panelRequest);
+    try { await panelRequest; }
+    catch { /* Keep the last panel values after a background read fails. */ }
+    finally { if (panelPolls.get(refresh) === panelRequest) panelPolls.delete(refresh); }
   }
 
   async function openPage({ name, parameter }) {
@@ -2004,6 +2021,7 @@
     libraryFilters = { own: 'all', host: 'all' };
     libraryScopeVersion++;
     pickerVersion++; nextInstallationCheck = 0;
+    queuePoll = null; panelPolls.clear();
     clearInterval(timer); timer = setInterval(poll, 2100);
   });
   window.addEventListener('tc-disconnect', () => {
