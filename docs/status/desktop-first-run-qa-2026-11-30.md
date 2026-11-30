@@ -155,6 +155,20 @@
 
 第八轮原始记录在 `build/desktop-first-run-eighth.UeV5EfIZ/`、`build/qa-queued-cancel-retry.bBBRTG/`、`build/qa-inspection-root-switch.gx6gCQsv/` 和 `build/qa-mini-app-reload.tKQm9uOR/`。
 
+## 第九轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 关闭自动清理时旧设置响应晚到 | 在解压 App 中暂停后台助手的 7 天设置响应，确认已保存 0 天后放行。旧版仍发出 `cache prune 7` 并删除一个合成缓存项。 | 新版解压 App 在同一时序下使用当前设置，退出后验证四个缓存文件和关闭状态仍在。Swift 回归覆盖关闭、延长保留期、保存冲突和启用后的正常清理。包内助手也验证关闭自动清理后仍能手动清理合成项。 |
+| 缓存配置修好后重复刷新 | 旧解压 App 已显示最新统计，但仍保留上一轮 JSON 格式错误。 | 新版解压 App 仍明确报告当前读取错误。修复文件后点击「刷新统计」，恢复统计并清除旧错误。用设置菜单切到 7 天再关闭自动清理，均确认保存。 |
+| 网页提交回执丢失后刷新页面再提交 | Mac 已接单但两次 HTTP 回执均丢失。手动重试创建了另一条请求 ID，实际测试记录出现重复任务。 | 相同、尚未确认的提交跨刷新沿用原请求编号。确认接单后再次生成使用新编号。回执晚到保留另一标签页较新的草稿。57 项 Chromium 工作流通过。 |
+| 登记的 LoRA 托管副本丢失 | 实际 CLI 中，源文件和清单均有效，但同版本重新导入报托管文件不存在。 | 用校验通过的原始字节恢复原登记路径，源文件改名也能使用。旧 ID、兼容性设置和强度保留，索引字节与 inode 保持，错误校验值不创建新记录。CLI 和 Swift 回归通过。 |
+| 独立本地 API 发布结果后，终态保存暂时失败 | 使用隔离的真实 Unix Socket 服务和合成结果，恢复写入条件后直接正常停止，再启动会把已完成任务标成中断。 | 查询任务、读取所在分页或正常停止时重试落盘。回归确认在恢复写入条件后，即使正常停止前没有额外读取，重启仍能取到原成功回执和结果字节。 |
+
+本轮通过 74 项仓库测试、57 项 Chromium 工作流、9 项无模型服务回归及 Swift LAN、模型库和缓存集成。最终解压包内的生产 CLI 另外通过 8 项服务生命周期和 RPC 检查。最终 ZIP 通过普通解压、严格验签、七个改动源文件哈希与包内网页脚本核对，以及五项无模型自检。本轮没有下载或运行真实模型。在终态回执首次写入失败后、恢复写盘前强制终止服务，仍可能丢失仅在内存中的回执。临时签名包依然未通过 Gatekeeper，本机有效签名身份数为 0。
+
+第九轮原始记录在 `build/desktop-first-run-ninth.2kYuFhAo/`、`build/qa-web-retry-receipt.IELMYgMl/`、`build/qa-lora-source-repair.RqKzWLzX/` 和 `build/qa-service-terminal-save.du1bGw/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
