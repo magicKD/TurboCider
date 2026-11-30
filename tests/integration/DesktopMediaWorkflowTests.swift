@@ -5,10 +5,11 @@ import UniformTypeIdentifiers
 
 /// UI workflow contracts using tiny images; no model weights or inference.
 @main struct DesktopMediaWorkflowTests {
+    private static func check(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+        guard try condition() else { throw NativeFailure(message: message) }
+    }
+
     @MainActor static func main() async throws {
-        func check(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
-            guard try condition() else { throw NativeFailure(message: message) }
-        }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("tc-desktop-media-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -133,6 +134,7 @@ import UniformTypeIdentifiers
         reloadedReuse.reuse(image, preservingCurrentDraft: false)
         try check(reloadedReuse.preservedHistoryDrafts.count == 1 && reloadedReuse.draft.prompt == image.request.prompt,
                   "Explicit replacement unexpectedly archived the draft")
+        try await reuseRelocatedModel(root: root, models: studio.models, result: image)
 
         let realFolder = root.appendingPathComponent("real-upscale-history")
         let realStudio = StudioState(directory: realFolder)
@@ -142,6 +144,9 @@ import UniformTypeIdentifiers
         try FileManager.default.createDirectory(at: oldRealModel, withIntermediateDirectories: true)
         realStudio.draft.upscaleModelPath = oldRealModel.path
         realStudio.draft.upscaleCompute = .gpu
+        let currentTwoTimesModel = root.appendingPathComponent("installed-x2.mlpackage")
+        try FileManager.default.createDirectory(at: currentTwoTimesModel, withIntermediateDirectories: true)
+        realStudio.draft.upscaleModelPaths[UpscaleVariant.x2plus.rawValue] = currentTwoTimesModel.path
         var realRequest = request
         realRequest.model = "real-esrgan-x2plus"; realRequest.operation = "image.upscale"; realRequest.execution = "ane"
         let realJob = NativeJob(id: UUID(), createdAt: Date(), request: realRequest,
@@ -149,8 +154,10 @@ import UniformTypeIdentifiers
             modelPath: root.appendingPathComponent("incoming.mlpackage").path)
         try check(realStudio.historyReuseReplacesDraft(realJob), "Core ML history bypassed protection of the current upscaling settings")
         try check(realStudio.reuse(realJob, imageUpscaleSource: source.path) &&
-                  realStudio.draft.upscaleVariant == .x2plus && realStudio.draft.upscaleCompute == .ane,
-                  "Core ML history did not apply the new upscaling settings")
+                  realStudio.draft.upscaleVariant == .x2plus && realStudio.draft.upscaleCompute == .ane &&
+                  realStudio.draft.upscaleModelPath == currentTwoTimesModel.path &&
+                  realStudio.draft.upscaleModelPaths[UpscaleVariant.x4plus.rawValue] == oldRealModel.path,
+                  "Core ML history overwrote an installed model path or lost the previous variant")
         let reopenedReal = StudioState(directory: realFolder)
         let savedReal = try checkArchive(reopenedReal)
         try check(savedReal.imageUpscaleSource == source.path &&
@@ -292,6 +299,33 @@ import UniformTypeIdentifiers
         try restoreQwenSettings(root: root, models: studio.models)
         try await dropImageRepresentations(root: root, models: studio.models, png: png)
         print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership including linked references, undo, persistence and damaged-draft recovery, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
+    }
+
+    @MainActor private static func reuseRelocatedModel(root: URL, models: [StudioModel], result: NativeJob) async throws {
+        let statePath = root.appendingPathComponent("relocated-history-model")
+        let oldLocation = root.appendingPathComponent("model-old-location")
+        let current = root.appendingPathComponent("model-current-location")
+        try FileManager.default.createDirectory(at: oldLocation, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: oldLocation, to: current)
+        var history = result
+        history.modelPath = oldLocation.path
+        let studio = StudioState(directory: statePath, models: models)
+        studio.selectModel(result.request.model)
+        studio.draft.modelPaths[result.request.model] = current.path
+        try check(studio.reuse(history, preservingCurrentDraft: false) &&
+                  studio.draft.modelPath == current.path && studio.draft.prompt == result.request.prompt,
+                  "History reuse replaced the relocated model with its old missing path")
+        try check(StudioState(directory: statePath, models: models).draft.modelPath == current.path,
+                  "History reuse did not persist the retained model path")
+        let edited = await studio.editResult(history)
+        try check(edited && studio.draft.modelPath == current.path && studio.draft.assets.count == 1,
+                  "Using a history result for editing replaced the relocated model with its old path")
+        let stillAvailable = root.appendingPathComponent("existing-history-model")
+        try FileManager.default.createDirectory(at: stillAvailable, withIntermediateDirectories: true)
+        history.modelPath = stillAvailable.path
+        try check(studio.reuse(history, preservingCurrentDraft: false) && studio.draft.modelPath == stillAvailable.path,
+                  "History reuse no longer restores an available recorded model")
+        print("PASS history handoff retains relocated model bindings and restores reachable recorded paths")
     }
 
     @MainActor private static func dropImageRepresentations(root: URL, models: [StudioModel], png: Data) async throws {

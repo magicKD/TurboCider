@@ -2550,6 +2550,11 @@ final class StudioState: ObservableObject {
         if operationChanged { restoreActiveQwenEditOptimization() }
         message = operation == "image.edit" ? "已使用这张图片进行单图编辑，其他参考图可撤销恢复。" : nil
     }
+    private func readableHistoryModelPath(_ path: String?) -> String? {
+        guard let path, !path.isEmpty, FileManager.default.isReadableFile(atPath: path) else { return nil }
+        return path
+    }
+
     @discardableResult
     func editResult(_ job: NativeJob) async -> Bool {
         guard !imageInputsBusy, job.hasOutput else { return false }
@@ -2575,7 +2580,9 @@ final class StudioState: ObservableObject {
             try validateAssetImportContext(context)
             rememberAssets()
             if draft.modelID != model.id { applyModel(model) }
-            if model.id == job.request.model, let path = job.modelPath { draft.modelPaths[model.id] = path }
+            if model.id == job.request.model, let path = readableHistoryModelPath(job.modelPath) {
+                draft.modelPaths[model.id] = path
+            }
             draft.assets = [asset]; draft.initImageID = asset.id; draft.operation = operation
             draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
             if context.operation != operation || context.modelID != draft.modelID || context.modelPath != draft.modelPath {
@@ -3023,9 +3030,9 @@ final class StudioState: ObservableObject {
         let retained = historySnapshots(replaced, imageUpscaleSource: imageUpscaleSource) + preservedHistoryDrafts
         guard writePreservedHistory(retained) else { return false }
 
-        let savedInstallation = restored.modelPath
+        let savedInstallation = readableHistoryModelPath(restored.modelPath)
         restored.modelPaths = draft.modelPaths
-        if !savedInstallation.isEmpty, FileManager.default.isReadableFile(atPath: savedInstallation) {
+        if let savedInstallation {
             restored.modelPaths[restored.modelID] = savedInstallation
         }
         restored.modelLoRAs = draft.modelLoRAs
@@ -3033,10 +3040,10 @@ final class StudioState: ObservableObject {
         restored.tinyVAEPaths = draft.tinyVAEPaths
         restored.ltxPrunaVAEPath = draft.ltxPrunaVAEPath
         restored.promptEnhancerPath = draft.promptEnhancerPath
-        let savedUpscaleModel = restored.upscaleModelPath
+        let savedUpscaleModel = readableHistoryModelPath(restored.upscaleModelPath)
         restored.upscaleModelPaths = draft.upscaleModelPaths
         if !draft.upscaleModelPath.isEmpty { restored.upscaleModelPaths[draft.upscaleVariant.rawValue] = draft.upscaleModelPath }
-        if !savedUpscaleModel.isEmpty, FileManager.default.isReadableFile(atPath: savedUpscaleModel) {
+        if let savedUpscaleModel {
             restored.upscaleModelPaths[restored.upscaleVariant.rawValue] = savedUpscaleModel
         }
         restored.upscaleModelPath = restored.upscaleModelPaths[restored.upscaleVariant.rawValue] ?? ""
@@ -3064,20 +3071,24 @@ final class StudioState: ObservableObject {
             }
         }
         let request = job.request
+        let recordedModelPath = readableHistoryModelPath(job.modelPath)
+        let modelPathNotice = job.modelPath?.isEmpty == false && recordedModelPath == nil
+            ? "原模型位置不可用，请核对当前模型配置。" : ""
         if request.operation?.hasSuffix(".upscale") == true, isCreationDraft(draft) { save() }
-        if UpscaleVariant.from(modelID: request.model) != nil, request.operation == "image.upscale" {
-            draft.upscaleModelPath = job.modelPath ?? ""
-            draft.upscaleCompute = UpscaleCompute(rawValue: request.execution) ?? .gpu
-            draft.upscaleVariant = request.model == "real-esrgan-x2plus" ? .x2plus : .x4plus
+        if let variant = UpscaleVariant.from(modelID: request.model), request.operation == "image.upscale" {
             draft.upscaleModelPaths[draft.upscaleVariant.rawValue] = draft.upscaleModelPath
-            message = "已恢复超分模型；点击图片超分可重新选择原图。"
+            draft.upscaleVariant = variant
+            if let recordedModelPath { draft.upscaleModelPaths[variant.rawValue] = recordedModelPath }
+            draft.upscaleModelPath = draft.upscaleModelPaths[variant.rawValue] ?? ""
+            draft.upscaleCompute = UpscaleCompute(rawValue: request.execution) ?? .gpu
+            message = "已恢复超分设置，可以重新选择原图。" + modelPathNotice
             save(); workspaceResetID = UUID(); return true
         }
         changingInstallation = true
         defer { changingInstallation = false }
         draft.modelLoRAs[draft.modelID] = draft.loras
         draft.modelID = request.model
-        if let path = job.modelPath { draft.modelPaths[request.model] = path }
+        if let recordedModelPath { draft.modelPaths[request.model] = recordedModelPath }
         draft.prompt = request.prompt; draft.width = request.width; draft.height = request.height
         draft.steps = request.steps; draft.frames = request.frames; draft.fps = request.fps ?? 24
         draft.normalizeLTXTiming()
@@ -3163,7 +3174,7 @@ final class StudioState: ObservableObject {
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
         rememberQwenEditOptimization()
         undoAssets = []
-        message = "已恢复此任务的模型、输入顺序与生成参数，请核对后重新生成。"
+        message = "已恢复此任务的模型、输入顺序与生成参数，请核对后重新生成。" + modelPathNotice
         if request.model == "ltx-2.5-distilled", draft.residency == "streamed",
            request.residency != "streamed", !draft.usesPublicStreaming {
             message = (message ?? "") + "已按当前默认设置启用分块流式加载，避免恢复旧的常驻内存策略。"
