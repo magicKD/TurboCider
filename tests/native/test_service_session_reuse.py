@@ -369,8 +369,7 @@ class ServiceSessionReuseTests(unittest.TestCase):
         self.start_service()
         self.assertEqual(self.rpc({"action": "status", "id": queued})["state"], "cancelled")
 
-    def test_failed_running_save_releases_active_job(self):
-        model_path = self.root / "absent-model"
+    def fail_running_save(self, model_path):
         self.hold_worker(model_path)
         queued = self.rpc({"action": "submit", "model_path": str(model_path), "request": self.request()})["id"]
         history = self.root / "jobs" / (queued + ".json")
@@ -393,8 +392,30 @@ class ServiceSessionReuseTests(unittest.TestCase):
         finally:
             history.rmdir()
             backup.rename(history)
+        self.assertEqual(json.loads(history.read_text())["state"], "queued")
+        return queued, history, job
+
+    def test_failed_running_save_releases_active_job(self):
+        model_path = self.root / "absent-model"
+        self.fail_running_save(model_path)
         self.submit_and_wait(model_path, self.request())
         self.assert_clean_shutdown()
+
+    def test_failed_running_save_remains_failed_after_forced_restart(self):
+        model_path = self.root / "absent-model"
+        job_id, history, failed = self.fail_running_save(model_path)
+        self.process.kill()
+        self.assertEqual(self.process.wait(timeout=5), -signal.SIGKILL)
+        self.start_service()
+
+        recovered = self.rpc({"action": "status", "id": job_id})
+        self.assertEqual(recovered["state"], "failed", recovered)
+        self.assertEqual(recovered["error"], failed["error"])
+        self.assertNotIn("storage_error", recovered)
+        self.assertNotIn("result", recovered)
+        self.assertEqual(json.loads(history.read_text()), recovered)
+        self.assertEqual(len(self.records("generate")), 1, "The failed queued job must not run")
+        self.submit_and_wait(model_path, self.request())
 
     def fail_completed_save(self):
         active = self.hold_worker(self.root / "absent-model", publish_output=True)

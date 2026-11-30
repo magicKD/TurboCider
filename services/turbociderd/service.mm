@@ -472,6 +472,7 @@ class Service {
             } catch (const std::exception& e) {
                 job.value[@"state"] = @"failed";
                 job.value[@"error"] = @(e.what());
+                persist_terminal(job);
                 active_.clear();
                 continue;
             }
