@@ -218,12 +218,28 @@ struct StudioView: View {
         let assets: [StudioAsset]
         let initialImageID: UUID?
     }
+    private struct GenerationPreviewFocus: Equatable {
+        let page: StudioPage?
+        let workspace: UUID
+        let draftInput: DraftInputFocus
+        let previewAssetID: UUID?
+        let selectedResult: UUID?
+        let selectedResults: Set<UUID>
+        let comparisonRole: String?
+        let showingRecentResults: Bool
+    }
     private struct ResultOpening {
         let id: UUID
         var restoredFocus: DraftInputFocus? = nil
     }
     private var draftInputFocus: DraftInputFocus {
         DraftInputFocus(operation: studio.draft.operation, assets: studio.draft.assets, initialImageID: studio.draft.initImageID)
+    }
+    private var generationPreviewFocus: GenerationPreviewFocus {
+        GenerationPreviewFocus(page: page, workspace: studio.workspaceResetID, draftInput: draftInputFocus,
+                               previewAssetID: previewAssetID, selectedResult: selected, selectedResults: resultSelection.ids,
+                               comparisonRole: compareOriginal ? comparisonInputRole : nil,
+                               showingRecentResults: showingRecentResults)
     }
     private var selectedJob: NativeJob? { selected.flatMap(store.libraryResult) }
     private var previewAsset: StudioAsset? {
@@ -2293,6 +2309,7 @@ struct StudioView: View {
         let ext = snapshot.operation.hasPrefix("video.") ? "mp4" : "png"
         let output = store.directory.appendingPathComponent("outputs/\(UUID().uuidString).\(ext)")
         let upscaleAfter = snapshot.upscaleAfterGeneration && ext == "png" && !snapshot.isNativeUpscale
+        let previewFocus = generationPreviewFocus
         submitting = true; studio.message = nil
         studioGenerationTask = Task {
             defer { submitting = false; studioGenerationTask = nil }
@@ -2310,8 +2327,10 @@ struct StudioView: View {
                     runtimeOptions: try resolved.runtimeOptions(store: store.directory),
                     inputAssets: resolved.activeAssets,
                     upscaleAfter: upscaleAfter ? (URL(fileURLWithPath: snapshot.upscaleModelPath), snapshot.upscaleCompute) : nil)
-                selected = job.id; compareOriginal = false
-                resultSelection.select(job.id, orderedIDs: outputIDs)
+                if generationPreviewFocus == previewFocus {
+                    selected = job.id; compareOriginal = false
+                    resultSelection.select(job.id, orderedIDs: outputIDs)
+                }
                 if upscaleAfter, let info = store.upscaleReady { studio.rememberUpscaleModel(info) }
             } catch { studio.message = error is CancellationError ? "生成已取消，草稿与原图已保留。" : Qwen21MemoryPresentation.message(for: error) }
         }
