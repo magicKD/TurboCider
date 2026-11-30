@@ -111,6 +111,7 @@ struct PlaygroundDocument: Codable, Sendable {
     @Published private(set) var document: PlaygroundDocument
     @Published private(set) var importing = false
     @Published private(set) var saved = true
+    private(set) var hasUnsavedEdits = false
     @Published private(set) var storageError: String?
     @Published var message: String?
     // The submission outlives the SwiftUI page when the user visits another
@@ -502,6 +503,7 @@ struct PlaygroundDocument: Codable, Sendable {
                 decoded.schemaVersion = 2
             }
             document = decoded; revision = UUID(); loadBlocked = false; storageError = nil; saved = !migrated
+            hasUnsavedEdits = false
             message = nil
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             // Re-reading after the user moved a damaged file aside keeps the in-memory draft editable.
@@ -520,12 +522,14 @@ struct PlaygroundDocument: Codable, Sendable {
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try JSONEncoder().encode(document).write(to: fileURL, options: .atomic)
+            hasUnsavedEdits = false
             saved = true; storageError = nil
         } catch {
             saved = false; storageError = "Playground 保存失败：\(error.localizedDescription)"
         }
     }
     private func commit(_ updated: PlaygroundDocument, immediate: Bool = true) {
+        hasUnsavedEdits = true
         revision = UUID(); document = updated; saved = false
         saveTask?.cancel()
         if immediate { save() }

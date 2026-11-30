@@ -324,13 +324,14 @@ import Foundation
         try Data("fixture blocker".utf8).write(to: marker)
         recovered.draft.qwen21ReferenceSize = 1024
         recovered.save()
-        guard !recovered.saved, manager.fileExists(atPath: marker.path) else {
+        guard !recovered.saved, recovered.hasUnsavedEdits, manager.fileExists(atPath: marker.path) else {
             throw NativeFailure(message: "A failed edit preference write reported that the draft was saved")
         }
         try manager.moveItem(at: settings, to: directory.appendingPathComponent("removed-blocker"))
         recovered.save()
         let reopened = StudioState(directory: directory, models: models)
-        guard recovered.saved, reopened.qwenEditOptimization(for: installation.path)?.referenceSize == 1024 else {
+        guard recovered.saved, !recovered.hasUnsavedEdits,
+              reopened.qwenEditOptimization(for: installation.path)?.referenceSize == 1024 else {
             throw NativeFailure(message: "Edit preferences were not saved after the storage path recovered")
         }
         print("PASS Qwen edit preferences: damaged bytes backed up, partial-save error and successful retry")

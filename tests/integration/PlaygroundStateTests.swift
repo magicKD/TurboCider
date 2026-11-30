@@ -71,6 +71,7 @@ import UniformTypeIdentifiers
         try await failedImportRollback(state, directory: stateDirectory, person: person, root: root)
         try await resultOwnership(state, directory: stateDirectory, model: model, initial: initial, output: scene)
         try damagedFileProtection(root: root, model: model, initial: initial, validDocument: state.document)
+        try unsavedEditsOnWriteFailure(root: root, model: model, initial: initial)
         try await preprocessingAndPending(root: root, model: model, initial: initial, clothing: clothing)
         try await expandedWorkflows(root: root, model: model, initial: initial, person: person, target: scene)
         try await editableConfiguration(root: root, model: model, initial: initial, person: person, clothing: clothing)
@@ -228,7 +229,7 @@ import UniformTypeIdentifiers
             let file = directory.appendingPathComponent("playground.json")
             try payload.write(to: file)
             let state = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
-            try check(state.storageError != nil && !state.saved && state.generationBlocker != nil,
+            try check(state.storageError != nil && !state.saved && !state.hasUnsavedEdits && state.generationBlocker != nil,
                       "\(name) persistence was accepted or enabled generation")
             state.setInstruction("This must not overwrite the unread file")
             state.selectTemplate(.identity)
@@ -249,6 +250,31 @@ import UniformTypeIdentifiers
                       (try Data(contentsOf: backup)) == payload,
                       "The new draft did not reopen or overwrote the preserved \(name) file")
         }
+    }
+
+    @MainActor private static func unsavedEditsOnWriteFailure(root: URL, model: StudioModel, initial: StudioDraft) throws {
+        let directory = root.appendingPathComponent("failed-template-save")
+        let state = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
+        state.save()
+        try check(state.saved && !state.hasUnsavedEdits, "A clean template reports unsaved edits")
+        let manager = FileManager.default
+        let previous = directory.appendingPathComponent("previous.json")
+        try manager.moveItem(at: state.fileURL, to: previous)
+        try manager.createDirectory(at: state.fileURL, withIntermediateDirectories: false)
+        let marker = state.fileURL.appendingPathComponent("marker")
+        try Data("occupied".utf8).write(to: marker)
+        let instruction = "Keep changes until they can be written"
+        state.setInstruction(instruction)
+        state.save()
+        try check(!state.saved && state.hasUnsavedEdits && state.storageError != nil &&
+                  state.instruction == instruction && manager.fileExists(atPath: marker.path),
+                  "A failed template save lost edits or cleared the quit protection state")
+        try manager.moveItem(at: state.fileURL, to: directory.appendingPathComponent("previous-blocker"))
+        state.save()
+        let reopened = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
+        try check(state.saved && !state.hasUnsavedEdits && reopened.instruction == instruction,
+                  "Successful template retry did not save edits and clear quit protection state")
+        print("PASS Playground failed save retains quit protection until a successful retry")
     }
 
     @MainActor private static func preprocessingAndPending(root: URL, model: StudioModel,

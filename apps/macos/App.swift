@@ -83,13 +83,25 @@ struct TurboCiderNativeApp: App {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         studio?.save()
         playground?.save()
-        guard submitting || store?.busy == true || store?.hasQueuedGeneration == true || api?.running == true ||
-                (web?.mode ?? .off) != .off || library?.downloadActive == true ||
-                studio?.imageInputsBusy == true || playground?.importing == true ||
-                playground?.importTask != nil else { return .terminateNow }
-        let alert = NSAlert(); alert.messageText = "任务仍在进行中"; alert.informativeText = "退出会中断本机任务。草稿与历史记录会保留。"
-        alert.addButton(withTitle: "继续运行"); alert.addButton(withTitle: "退出并中断")
-        return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+        let hasUnsavedEdits = studio?.hasUnsavedEdits == true || playground?.hasUnsavedEdits == true
+        let workInProgress = submitting || store?.busy == true || store?.hasQueuedGeneration == true ||
+            api?.running == true || (web?.mode ?? .off) != .off || library?.downloadActive == true ||
+            studio?.imageInputsBusy == true || playground?.importing == true || playground?.importTask != nil
+        guard hasUnsavedEdits || workInProgress else { return .terminateNow }
+        let alert = NSAlert()
+        if hasUnsavedEdits {
+            alert.messageText = "草稿无法保存"
+            alert.informativeText = "退出会丢失尚未写入的编辑。可返回应用，处理保存错误后重试。"
+            if workInProgress { alert.informativeText += "退出也会中断进行中的任务。" }
+            alert.addButton(withTitle: "返回应用")
+            alert.addButton(withTitle: "放弃未保存的编辑并退出")
+        } else {
+            alert.messageText = "任务仍在进行中"
+            alert.informativeText = "退出会中断本机任务。草稿与历史记录会保留。"
+            alert.addButton(withTitle: "继续运行")
+            alert.addButton(withTitle: "退出并中断")
+        }
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
 }
 private enum StudioPage: String, CaseIterable, Identifiable {

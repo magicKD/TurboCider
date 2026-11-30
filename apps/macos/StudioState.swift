@@ -1682,6 +1682,7 @@ final class StudioState: ObservableObject {
     @Published private(set) var workspaceResetID = UUID()
     @Published private(set) var preservedHistoryDrafts: [PreservedHistoryDraft] = []
     @Published var saved = true
+    private(set) var hasUnsavedEdits = false
     @Published var lastSeed: Int?
     let models: [StudioModel]
     let importer: StudioAssetImporter
@@ -1916,6 +1917,7 @@ final class StudioState: ObservableObject {
         save()
     }
     private func scheduleSave() {
+        hasUnsavedEdits = true
         saved = false; saveTask?.cancel()
         saveTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
@@ -2030,6 +2032,7 @@ final class StudioState: ObservableObject {
                 return
             }
         }
+        hasUnsavedEdits = false
         saved = true
     }
     func applySeedVR2MemoryAdvice() {
