@@ -117,7 +117,9 @@ enum LibraryTool {
                 try Task.checkCancellation()
                 componentInventories[key] = inventory; componentErrors.removeValue(forKey: key)
             } catch {
-                componentErrors[key] = Task.isCancelled || error is CancellationError ? "组件检查已取消；可手动刷新重试。" : error.localizedDescription
+                let cancelled = Task.isCancelled || error is CancellationError
+                if !cancelled { componentInventories.removeValue(forKey: key) }
+                componentErrors[key] = cancelled ? "组件检查已取消；可手动刷新重试。" : error.localizedDescription
                 throw error
             }
         }

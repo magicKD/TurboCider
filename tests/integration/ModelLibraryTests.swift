@@ -466,6 +466,7 @@ import Darwin
         try await pinnedVAERepairUsesLatest(directory: directory)
         try await compositionSurvivesIndexFailure(directory: directory)
         try await removingAliasedRegistrationsSurvivesRelaunch(directory: directory)
+        try await failedComponentRefreshClearsStaleFiles(directory: directory)
         let root = directory.appendingPathComponent("fixture-library")
         let a = URL(fileURLWithPath: "/fixture/a.safetensors"), b = URL(fileURLWithPath: "/fixture/b.safetensors")
         // A failed inspection must still drain additions, without concurrent writes.
@@ -561,12 +562,57 @@ import Darwin
         try await wait("manual component retry") { !componentController.busy }
         try check(componentController.components(modelID: "qwen-image-2.1", path: "/fixture/qwen")?.supported == true && componentController.componentError(modelID: "qwen-image-2.1", path: "/fixture/qwen") == nil,
                   "Manual component retry did not clear cancellation state")
+        componentHelper.holdCommand = "components"
+        componentController.inspectComponents(modelID: "qwen-image-2.1", path: "/fixture/qwen", force: true)
+        try await wait("hold another component scan after a successful check") { componentHelper.isHeld }
+        componentController.cancel(); componentHelper.release()
+        try await wait("cancel component refresh with an existing inventory") { !componentController.busy }
+        try check(componentController.components(modelID: "qwen-image-2.1", path: "/fixture/qwen")?.supported == true,
+                  "User cancellation discarded the last completed component inventory")
         try await managedInstallationSelection(directory: directory)
         try await aneSelection(directory: directory)
         try await switchingRootAfterIndexFailure(directory: directory)
         try await switchingRootInvalidatesInspectionState(directory: directory)
         try await importingPathsChecksInstallations(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func failedComponentRefreshClearsStaleFiles(directory: URL) async throws {
+        let fm = FileManager.default
+        let modelID = "qwen-image-2.1"
+        let model = directory.appendingPathComponent("components-before-move")
+        let moved = directory.appendingPathComponent("components-after-move")
+        let previousDiT = "diffusion_models/qwen_image_2.1_bf16.safetensors"
+        let newerDiT = "diffusion_models/qwen_image_2.1_turbo_bf16.safetensors"
+        for relative in [previousDiT, "text_encoders/qwen3vl_8b_bf16.safetensors", "vae/qwen_image_2.1_vae_bf16.safetensors"] {
+            let file = model.appendingPathComponent(relative)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("component metadata fixture".utf8).write(to: file)
+        }
+        let controller = ModelLibraryController(root: directory.appendingPathComponent("components-library"))
+        controller.inspectComponents(modelID: modelID, path: model.path)
+        try await wait("read original component paths") { !controller.busy }
+        try check(controller.components(modelID: modelID, path: model.path)?.components.first(where: { $0.kind == "dit" })?.path ==
+                  model.appendingPathComponent(previousDiT).path, "Original component inventory fixture did not load")
+
+        try fm.moveItem(at: model, to: moved)
+        controller.inspectComponents(modelID: modelID, path: model.path, force: true)
+        try await wait("refresh component inventory after the model folder moved") { !controller.busy }
+        try check(controller.componentError(modelID: modelID, path: model.path)?.contains("组件不存在") == true,
+                  "Component refresh did not report the actual missing folder")
+        try check(controller.components(modelID: modelID, path: model.path) == nil,
+                  "A failed component refresh kept unavailable files marked as found")
+        controller.inspectComponents(modelID: modelID, path: model.path)
+        try check(!controller.busy, "A failed refresh immediately restarted itself")
+
+        try fm.moveItem(at: moved.appendingPathComponent(previousDiT), to: moved.appendingPathComponent(newerDiT))
+        try fm.moveItem(at: moved, to: model)
+        controller.inspectComponents(modelID: modelID, path: model.path, force: true)
+        try await wait("retry component refresh after restoring changed files") { !controller.busy }
+        try check(controller.componentError(modelID: modelID, path: model.path) == nil &&
+                  controller.components(modelID: modelID, path: model.path)?.components.first(where: { $0.kind == "dit" })?.path ==
+                  model.appendingPathComponent(newerDiT).path, "A successful retry did not show the restored component path")
+        print("PASS: failed component refresh hides stale files and retry discovers the restored path")
     }
 
     private static func removingAliasedRegistrationsSurvivesRelaunch(directory: URL) async throws {

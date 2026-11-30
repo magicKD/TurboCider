@@ -497,6 +497,8 @@ struct ModelLibraryView: View {
     private func componentSection(_ model: StudioModel) -> some View {
         let path = studio.draft.modelPaths[model.id] ?? ""
         let inventory = library.components(modelID: model.id, path: path)
+        let error = library.componentError(modelID: model.id, path: path)
+        let placeholder = path.isEmpty ? "导入完整模型后可分别管理" : (error == nil ? "正在读取组件信息…" : "请刷新组件状态")
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("模型组件").font(.headline)
@@ -508,14 +510,14 @@ struct ModelLibraryView: View {
                 Text(inventory?.detail ?? "此模型请使用完整安装目录管理。").font(.caption).foregroundStyle(.secondary)
             } else {
                 ForEach(["encoder", "dit", "vae"], id: \.self) { kind in
-                    componentCard(kind, component: inventory?.components.first { $0.kind == kind }, model: model, path: path)
+                    componentCard(kind, component: inventory?.components.first { $0.kind == kind }, model: model, path: path, placeholder: placeholder)
                 }
                 Text("Tokenizer 继承当前安装的配套词表。替换组件只建立新的文件链接，原安装与权重保留。").font(.caption).foregroundStyle(.secondary)
             }
-            if let error = library.componentError(modelID: model.id, path: path) { Text(error).font(.caption).foregroundStyle(.orange) }
+            if let error { Text(error).font(.caption).foregroundStyle(.orange) }
         }
     }
-    private func componentCard(_ kind: String, component: LibraryResolvedComponent?, model: StudioModel, path: String) -> some View {
+    private func componentCard(_ kind: String, component: LibraryResolvedComponent?, model: StudioModel, path: String, placeholder: String) -> some View {
         let names = ["encoder": "Encoder · 文本与参考编码", "dit": "DiT · 图像生成", "vae": "VAE · 图像编解码"]
         let symbols = ["encoder": "text.viewfinder", "dit": "square.stack.3d.up", "vae": "photo.stack"]
         return HStack(alignment: .top, spacing: 12) {
@@ -527,7 +529,7 @@ struct ModelLibraryView: View {
                     Text(component.status == "present" ? "\(component.format.isEmpty ? "目录" : component.format.uppercased()) · \(component.precision) · 已找到文件" : "缺少组件")
                         .font(.caption).foregroundStyle(component.status == "present" ? Color.secondary : Color.orange)
                     if !component.path.isEmpty { Text(component.path).font(.caption2).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled).help(component.path) }
-                } else { Text(path.isEmpty ? "导入完整模型后可分别管理" : "正在读取组件信息…").font(.caption).foregroundStyle(.secondary) }
+                } else { Text(placeholder).font(.caption).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 8) {
