@@ -1255,7 +1255,7 @@ final class NativeJobStore: ObservableObject {
                 if let current = jobs.firstIndex(where: { $0.id == id }) { jobs[current].runtimeWorker?.exitConfirmed = true }
                 await trimRuntimeProgramsAfterExit()
                 try persist()
-                try PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
+                PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
                 if cancelRequested || process.cancellationRequested { throw CancellationError() }
                 if let failure = process.failure { throw NativeFailure(message: failure) }
                 guard let exitCode = process.exitCode else { throw NativeFailure(message: "runtime_worker_terminated: 工作进程异常退出。") }
@@ -1318,7 +1318,7 @@ final class NativeJobStore: ObservableObject {
                 guard let current = jobs.firstIndex(where: { $0.id == id }) else { throw NativeFailure(message: "Missing job") }
                 jobs[current].publicWorker?.exitConfirmed = true
                 try persist()
-                try PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
+                PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
                 if cancelRequested || process.cancellationRequested { throw CancellationError() }
                 if let failure = process.failure { throw NativeFailure(message: failure) }
                 guard let exitCode = process.exitCode else { throw NativeFailure(message: "worker_terminated: 工作进程异常退出。") }

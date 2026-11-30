@@ -175,6 +175,31 @@ enum PublicImageJobTests {
             }
             throw NativeFailure(message: "Fake worker never became ready")
         }
+        let diagnosticStore = NativeJobStore(directory: root.appendingPathComponent("diagnostic-save-failure"), workerExecutable: gatedWorker)
+        let diagnosticRequest = request(diagnosticStore)
+        let diagnosticJob = Task { try await diagnosticStore.generateInQueue(modelURL: root, request: diagnosticRequest,
+            streamingRequest: NativeRequestV2(legacy: diagnosticRequest, targetBytes: 10 << 30)) }
+        let (diagnosticActiveJob, diagnosticGate) = try await waitForGatedWorker(diagnosticStore)
+        let diagnosticDirectory = diagnosticGate.deletingLastPathComponent()
+        let blockedLog = diagnosticDirectory.appendingPathComponent("stdout.json", isDirectory: true)
+        try fm.createDirectory(at: blockedLog, withIntermediateDirectories: false)
+        let diagnosticMarker = blockedLog.appendingPathComponent("keep")
+        try Data([11]).write(to: diagnosticMarker)
+        try Data().write(to: diagnosticGate)
+        let diagnosticResult: NativeJob
+        do { diagnosticResult = try await diagnosticJob.value }
+        catch { throw NativeFailure(message: "Worker discarded a valid image when the diagnostic copy could not be saved: \(error.localizedDescription)") }
+        let diagnosticOutput = try Data(contentsOf: URL(fileURLWithPath: diagnosticRequest.output))
+        let diagnosticPreserved = try Data(contentsOf: diagnosticMarker)
+        try check(diagnosticOutput == png && diagnosticPreserved == Data([11]) &&
+                  fm.fileExists(atPath: diagnosticDirectory.appendingPathComponent("stderr.log").path),
+                  "Failed diagnostic copy changed the verified image, blocked path or other log")
+        let diagnosticRestart = NativeJobStore(directory: diagnosticStore.directory)
+        try check(diagnosticResult.id == diagnosticActiveJob.id && diagnosticRestart.jobs.first?.state == "succeeded" &&
+                  diagnosticRestart.jobs.first?.publicWorker?.exitConfirmed == true && diagnosticRestart.storageError == nil,
+                  "A failed diagnostic copy changed durable job state or worker exit")
+        print("PASS: a diagnostic copy failure preserves verified publication, durable job state and the other log")
+
         let shared = NativeJobStore(directory: root.appendingPathComponent("shared-queue"), workerExecutable: gatedWorker)
         let sharedRequest = request(shared)
         let runningTask = Task { try await shared.generateInQueue(modelURL: root, request: sharedRequest,

@@ -1,8 +1,10 @@
 import Foundation
+import OSLog
 
 /// Persist this reference with the pending job before invoking the runner.
 /// Authority remains in the worker; the reference only binds recovery evidence.
 enum PublicImageWorker {
+    private static let diagnosticsLog = Logger(subsystem: "org.turbocider.native", category: "WorkerDiagnostics")
     struct Reference: Codable, Sendable {
         let requestID: UUID
         let requestDigest: String
@@ -50,9 +52,14 @@ enum PublicImageWorker {
         guard let app = Bundle.main.executableURL else { throw NativeFailure(message: "worker_executable_missing") }
         return app.deletingLastPathComponent().appendingPathComponent("turbocider")
     }
-    static func saveDiagnostics(_ process: NativeProcessRunner.Result, reference: Reference, jobID: UUID, store: URL) throws {
+    static func saveDiagnostics(_ process: NativeProcessRunner.Result, reference: Reference, jobID: UUID, store: URL) {
         let directory = reference.directory(jobID: jobID, store: store)
-        try process.stdout.write(to: directory.appendingPathComponent("stdout.json"), options: .atomic)
-        try process.stderr.write(to: directory.appendingPathComponent("stderr.log"), options: .atomic)
+        for (filename, contents) in [("stdout.json", process.stdout), ("stderr.log", process.stderr)] {
+            do {
+                try contents.write(to: directory.appendingPathComponent(filename), options: .atomic)
+            } catch {
+                diagnosticsLog.error("Could not save \(filename, privacy: .public) for job \(jobID.uuidString). \(error.localizedDescription)")
+            }
+        }
     }
 }
