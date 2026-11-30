@@ -257,7 +257,7 @@
         dialog.addEventListener('close', unlock);
       }
       try {
-        const draft = await loadDraft();
+        const draft = await loadDraft(isCurrent);
         if (!isCurrent()) return;
         if (!choices && (savedDraftVersions.has(target) || unsavedDrafts.has(slot) ||
             referenceUpdates.get(drafts[target])?.size || preference(slot)?.active)) {
@@ -1263,10 +1263,11 @@
 
   function useInComposer(item, target) {
     const chosenPage = target.endsWith('.upscale') ? 'upscale' : 'create';
-    const model = modelForOperation(target, drafts[chosenPage]?.model);
-    return offerDraftReuse(chosenPage, () => ({
-      ...draftDefaults(model, model?.installations[0], target), prompt: '', refs: [item]
-    }));
+    return offerDraftReuse(chosenPage, async () => {
+      await loadCatalog();
+      const model = modelForOperation(target, drafts[chosenPage]?.model);
+      return { ...draftDefaults(model, model?.installations[0], target), prompt: '', refs: [item] };
+    });
   }
   function reuseMedia(item) {
     const buttons = item.kind === 'video' ? [['视频超分', 'video.upscale']] :
@@ -1467,12 +1468,14 @@
   }
   function reuseJob(job) {
     const target = job.template ? 'template/' + job.template : job.operation.endsWith('.upscale') ? 'upscale' : 'create';
-    return offerDraftReuse(target, async () => {
+    return offerDraftReuse(target, async isCurrent => {
+      const modelCatalog = await loadCatalog();
+      if (!isCurrent()) return;
       const { installation, operation, prompt, media, roles, template, referenceAssets = [], referenceOrder, missingReferences, ...params } =
         await studio('reuse', { id: job.id });
       const byID = new Map(referenceAssets.map(asset => [asset.id.toLowerCase(), asset]));
       const find = id => typeof id === 'string' ? byID.get(id.toLowerCase()) : undefined;
-      const model = catalog.models.find(row => row.installations.some(item => item.id === installation));
+      const model = modelCatalog.models.find(row => row.installations.some(item => item.id === installation));
       const inputs = (referenceOrder ?? media ?? []).map(find);
       const keyframes = operation === 'video.keyframes'
         ? Object.fromEntries(keyframeSlots.map(([role], index) => [role, inputs[index]])) : undefined;
@@ -2127,11 +2130,14 @@
     page = name; templateID = name === 'template' ? parameter : undefined;
     if ((name === 'jobs' ? jobScope : 'own') !== previousScope) { jobs = []; scopeVersion++; }
     try {
-      if (['create', 'upscale', 'template', 'models'].includes(name) && !catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
-      const workspace = getSession()?.workspace;
-      await loadCatalog();
-      if (page !== name || getSession()?.workspace !== workspace) return;
-      if (['create', 'upscale', 'template'].includes(name)) { renderComposer(); await refreshJobs(); }
+      const composer = composerPages.includes(name);
+      if (composer || name === 'models' || name === 'apps') {
+        if (name !== 'apps' && !catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
+        const workspace = getSession()?.workspace;
+        await loadCatalog();
+        if (page !== name || getSession()?.workspace !== workspace) return;
+      }
+      if (composer) { renderComposer(); await refreshJobs(); }
       else if (name === 'apps') await renderApps();
       else if (name === 'jobs') { renderJobs(); await refreshJobs(); }
       else if (name === 'library') await renderLibrary();

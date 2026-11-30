@@ -22,7 +22,7 @@ before(async () => { browser = await chromium.launch({ executablePath: process.e
 after(async () => { await browser?.close(); });
 
 async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResults, uploads = [own],
-  additionalCatalog = catalog, readCatalog, readLibrary, readJobs, reuse, prepare, hostCommand,
+  additionalCatalog = catalog, readCatalog, catalogUnavailable, readLibrary, readJobs, reuse, prepare, hostCommand,
   readSession, readDevice, readApps, uploadMedia, requestModel, removeUpload, submit, submitResult, context } = {}) {
   const page = context ? await context.newPage() : await browser.newPage({ viewport: { width: 1280, height: 900 } });
   t.after(() => page.close());
@@ -33,7 +33,9 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
       case '/api/session':
         return route.fulfill({ json: readSession?.() ?? { state: 'ready', workspace: 'client-workflows', canManage: true } });
       case '/api/apps': return route.fulfill({ json: await readApps?.() ?? [] });
-      case '/api/studio/catalog': return route.fulfill({ json: readCatalog?.() ?? additionalCatalog });
+      case '/api/studio/catalog':
+        return route.fulfill(catalogUnavailable?.() ? { status: 503, json: { error: '模型目录暂不可读取' } }
+          : { json: readCatalog?.() ?? additionalCatalog });
       case '/api/studio/jobs':
         return route.fulfill({ json: readJobs?.(url) ?? { items: [job], busy: false, queued: 0 } });
       case '/api/studio/device': return route.fulfill(await readDevice?.() ?? { json: { cacheDays: 7, download: false } });
@@ -74,6 +76,48 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
 
 function button(page, name) { return page.getByRole('button', { name, exact: true }); }
 function prompt(page) { return page.getByRole('textbox', { name: '提示词', exact: true }); }
+
+test('the gallery, queue and settings work while the model catalog is unavailable', async t => {
+  let unavailable = true, catalogRequests = 0, libraryRequests = 0;
+  const page = await workspace(t, 'library', {
+    catalogUnavailable: () => { catalogRequests++; return unavailable; },
+    readLibrary: () => { libraryRequests++; return { uploads: [own], outputs: [] }; }
+  });
+  const media = button(page, '查看 我的图片');
+  const catalogError = page.getByText('模型目录暂不可读取', { exact: true });
+  await Promise.race([media.waitFor(), catalogError.waitFor()]);
+  assert.deepEqual({ media: await media.isVisible(), libraryRequests, catalogRequests },
+    { media: true, libraryRequests: 1, catalogRequests: 0 });
+
+  await page.getByRole('link', { name: '任务', exact: true }).click();
+  await page.getByText('网页任务', { exact: true }).waitFor();
+  await page.getByRole('link', { name: '设置', exact: true }).click();
+  await page.getByRole('heading', { name: '当前连接', exact: true }).waitFor();
+  assert.equal(catalogRequests, 0);
+
+  await page.getByRole('link', { name: '素材库', exact: true }).click();
+  await media.click();
+  await button(page, '用作素材').click();
+  await button(page, '继续编辑').click();
+  await catalogError.waitFor();
+  assert.equal(new URL(page.url()).hash, '#library');
+  unavailable = false;
+  await button(page, '继续编辑').click();
+  await page.locator('#create .ref-name').getByText(own.name, { exact: true }).waitFor();
+  assert.equal(catalogRequests, 2);
+});
+
+test('reusing a job from the initial queue page loads its model catalog on demand', async t => {
+  let catalogRequests = 0;
+  const page = await workspace(t, 'jobs', { readCatalog: () => { catalogRequests++; return catalog; } });
+  const reuse = button(page, '复用设置');
+  await reuse.waitFor();
+  assert.equal(catalogRequests, 0);
+  await reuse.click();
+  await page.locator('#create .ref-name').getByText(own.name, { exact: true }).waitFor();
+  assert.equal(await prompt(page).inputValue(), '历史任务提示词');
+  assert.equal(catalogRequests, 1);
+});
 
 test('Mac results are visible from the uploads filter and each scope keeps its own filter', async t => {
   const page = await workspace(t, 'library');
