@@ -108,10 +108,9 @@ struct PinnedVAEDownloader: Sendable {
                 return item
             }
         }
-        let staging = try store.managedDirectory("staging").appendingPathComponent(
-            UUID().uuidString)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: staging) }
+        let downloadStaging = try store.makeDownloadStaging()
+        let staging = downloadStaging.directory
+        defer { downloadStaging.cleanUp() }
         let cached = try store.managedDirectory("blobs").appendingPathComponent(asset.sha256)
         let blob: URL
         if FileManager.default.fileExists(atPath: cached.path) {

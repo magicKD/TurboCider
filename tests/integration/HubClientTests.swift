@@ -16,10 +16,14 @@ private final class ProgressProbe: @unchecked Sendable {
 
 @main struct HubClientTests {
     static func main() async throws {
-        guard CommandLine.arguments.count == 3, let endpoint = URL(string: CommandLine.arguments[1]) else {
+        guard (3...4).contains(CommandLine.arguments.count), let endpoint = URL(string: CommandLine.arguments[1]) else {
             throw LibraryFailure(message: "hub-client-tests FIXTURE_ENDPOINT TEMP_ROOT")
         }
         let root = URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath()
+        if CommandLine.arguments.count == 4 {
+            try await interruptedDownload(CommandLine.arguments[3], endpoint: endpoint, root: root)
+            return
+        }
         let store = try LibraryStore(root: root.appendingPathComponent("library"))
         let external = root.appendingPathComponent("shared-encoder")
         try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
@@ -359,5 +363,29 @@ private final class ProgressProbe: @unchecked Sendable {
         }
         try check(stripped, "Credentials leaked to the CDN redirect")
         print("PASS: MS traversal, HF pinned pagination, shared-component skip, cross-provider hard-link dedup, FLUX inspection/reuse, Qwen BF16/GGUF and offline pinned Turbo ConvRot catalog, explicit supplement selection, mapped component hardlinks/provenance/roundtrip/collisions, integrity errors, cancellation, redirect credentials")
+    }
+
+    private static func interruptedDownload(_ mode: String, endpoint: URL, root: URL) async throws {
+        let store = try LibraryStore(root: root)
+        let downloader = LibraryDownloader(store: store, client: HubClient(provider: .huggingface, testEndpoint: endpoint))
+        let request = LibraryDownloadRequest(modelID: "fixture", repository: "test/interrupted", provider: .huggingface)
+        switch mode {
+        case "pause-before-verifying":
+            _ = try await downloader.install(request) { event in
+                // The bytes are in staging, but the second file is not verified yet.
+                if event.phase == "verifying", event.file == "2-unverified.bin",
+                   FileManager.default.createFile(atPath: root.appendingPathComponent("ready").path, contents: nil) {
+                    while true { _ = Darwin.pause() }
+                }
+            }
+        case "require-busy-library":
+            do { _ = try await downloader.install(request) }
+            catch let error as LibraryFailure where error.message.contains("busy") { return }
+            throw LibraryFailure(message: "A second writer took over an active download")
+        case "retry-interrupted-download":
+            _ = try await downloader.install(request)
+        default:
+            throw LibraryFailure(message: "Unknown interrupted download fixture mode")
+        }
     }
 }

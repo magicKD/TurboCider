@@ -17,6 +17,7 @@ SLOW = b'x' * 131072
 SUPPLEMENT = b'{"tokenizer_fixture":true}'
 REVISION = 'a' * 40
 COUNTS = {}
+INTERRUPTED_FILES = {'1-verified.bin': CONFIG, '2-unverified.bin': WEIGHTS}
 
 
 def safetensors_fixture():
@@ -67,6 +68,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({'sha': REVISION})
         if '/tree/' in path:
             repo = path.split('/')[4]
+            if repo == 'interrupted':
+                return self.reply([{'type': 'file', 'path': name, 'size': len(data), 'lfs': {'oid': sha(data)}}
+                                   for name, data in INTERRUPTED_FILES.items()])
             if repo == 'flux':
                 return self.reply([{'type': 'file', 'path': name, 'size': len(data), 'lfs': {'oid': sha(data)}}
                                    for name, data in FLUX_FILES.items()])
@@ -102,6 +106,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith('/test/flux/resolve/'):
             return self.reply(FLUX_FILES[name])
+        if path.startswith('/test/interrupted/resolve/'):
+            return self.reply(INTERRUPTED_FILES[name])
         if name.startswith('text_encoder/'):
             raise AssertionError('Shared encoder must not be downloaded')
         if name == 'extra/tokenizer.json':
@@ -117,13 +123,58 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(CONFIG if name == 'config.json' else WEIGHTS)
 
 
+def retry_after_forced_exit(binary, endpoint, root):
+    args = [str(binary), endpoint, str(root)]
+    process = subprocess.Popen([*args, 'pause-before-verifying'])
+    staging = root / 'staging'
+    try:
+        deadline = time.monotonic() + 15
+        while not (root / 'ready').exists():
+            assert process.poll() is None, 'Download worker exited before verification'
+            assert time.monotonic() < deadline, 'Download worker failed to reach verification'
+            time.sleep(.01)
+        abandoned, = (entry for entry in staging.iterdir() if entry.is_dir())
+        partial, = abandoned.glob('.download-*')
+        assert partial.read_bytes() == INTERRUPTED_FILES['2-unverified.bin']
+        assert (root / 'blobs' / sha(INTERRUPTED_FILES['1-verified.bin'])).is_file()
+        assert not (root / 'library.json').exists()
+        subprocess.run([*args, 'require-busy-library'], check=True, timeout=15)
+        assert partial.is_file(), 'An active download lost its staging file'
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+
+    assert partial.is_file(), 'Forced exit did not leave staging for the retry to reclaim'
+    unrelated = staging / 'download-00000000-0000-0000-0000-000000000002'
+    unrelated.mkdir()
+    marker = unrelated / 'keep.txt'
+    marker.write_text('keep')
+    alias = staging / 'download-00000000-0000-0000-0000-000000000001'
+    alias.symlink_to(unrelated, target_is_directory=True)
+    alias_marker = staging / f'.{alias.name}'
+    alias_marker.touch()
+    subprocess.run([*args, 'retry-interrupted-download'], check=True, timeout=15)
+    assert not abandoned.exists(), 'A successful retry left abandoned download staging on disk'
+    assert set(staging.iterdir()) == {unrelated, alias, alias_marker}
+    assert alias.is_symlink() and marker.read_text() == 'keep'
+    installation, = json.loads((root / 'library.json').read_text())['installations']
+    for name, data in INTERRUPTED_FILES.items():
+        assert (Path(installation['path']) / name).read_bytes() == data
+    assert COUNTS[f'/test/interrupted/resolve/{REVISION}/1-verified.bin'] == 1
+    assert COUNTS[f'/test/interrupted/resolve/{REVISION}/2-unverified.bin'] == 2
+    print('PASS: retry after a forced exit reclaimed staging, reused the verified file, and preserved unrelated entries')
+
+
 def main(binary=ROOT / 'build/native/turbocider-hub-tests'):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
     try:
+        endpoint = f'http://127.0.0.1:{server.server_port}'
+        with tempfile.TemporaryDirectory(prefix='tc-hub-exit-fixture-') as temporary:
+            retry_after_forced_exit(binary, endpoint, Path(temporary))
         with tempfile.TemporaryDirectory(prefix='tc-hub-fixture-') as temporary:
-            subprocess.run([str(binary),
-                            f'http://127.0.0.1:{server.server_port}', temporary], check=True)
+            subprocess.run([str(binary), endpoint, temporary], check=True)
         assert COUNTS.get(f'/test/tiny/resolve/{REVISION}/weights.bin', 0) == 0, COUNTS
         assert COUNTS.get(f'/test/repair/resolve/{REVISION}/weights.bin', 0) == 2, COUNTS
         assert sum(COUNTS.get(f'/test/flux/resolve/{REVISION}/{component}/model.safetensors', 0)

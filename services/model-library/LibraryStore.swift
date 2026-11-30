@@ -104,6 +104,20 @@ final class LibraryLease: @unchecked Sendable {
 /// The same Foundation implementation is compiled into the native library helper
 /// used by App and CLI. It does not depend on Python, MLX or a visible GPU.
 struct LibraryStore: Sendable {
+    struct DownloadStaging {
+        let directory: URL
+        fileprivate let marker: URL
+
+        func cleanUp() {
+            let manager = FileManager.default
+            try? manager.removeItem(at: directory)
+            var info = stat()
+            if lstat(directory.path, &info) == -1, errno == ENOENT {
+                try? manager.removeItem(at: marker)
+            }
+        }
+    }
+
     let root: URL
     private var indexURL: URL { root.appendingPathComponent("library.json") }
 
@@ -381,6 +395,34 @@ struct LibraryStore: Sendable {
         }
         try FileManager.default.createDirectory(at: value, withIntermediateDirectories: true)
         return value
+    }
+
+    /// Caller holds the library lease. A private sidecar identifies abandoned downloads.
+    func makeDownloadStaging() throws -> DownloadStaging {
+        let parent = try managedDirectory("staging")
+        let manager = FileManager.default
+        let markerPrefix = ".download-"
+        for marker in try manager.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            let name = marker.lastPathComponent
+            guard name.hasPrefix(markerPrefix), UUID(uuidString: String(name.dropFirst(markerPrefix.count))) != nil else { continue }
+            var info = stat()
+            guard lstat(marker.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == 0 else { continue }
+            let directory = parent.appendingPathComponent(String(name.dropFirst()), isDirectory: true)
+            if lstat(directory.path, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+            } else if errno != ENOENT {
+                continue
+            }
+            // A killed worker cannot run its defer, but it no longer holds the lease.
+            DownloadStaging(directory: directory, marker: marker).cleanUp()
+        }
+        let name = "download-" + UUID().uuidString
+        let staging = DownloadStaging(directory: parent.appendingPathComponent(name, isDirectory: true),
+                                      marker: parent.appendingPathComponent("." + name))
+        try Data().write(to: staging.marker, options: .withoutOverwriting)
+        do { try manager.createDirectory(at: staging.directory, withIntermediateDirectories: false) }
+        catch { try? manager.removeItem(at: staging.marker); throw error }
+        return staging
     }
 
     static func validateIdentifier(_ value: String) throws {

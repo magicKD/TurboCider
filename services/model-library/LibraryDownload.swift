@@ -246,17 +246,17 @@ struct LibraryDownloader: Sendable {
                  progress: @escaping @Sendable (LibraryDownloadEvent) -> Void = { _ in }) async throws -> LibraryInstallation {
         let lease = try store.acquireLease(); defer { withExtendedLifetime(lease) {} }
         progress(LibraryDownloadEvent(phase: "resolving", file: "", completedFiles: 0, totalFiles: 0, completedBytes: 0, totalBytes: 0))
+        let downloadStaging = try store.makeDownloadStaging()
+        let staging = downloadStaging.directory
+        // Cancellation or failure leaves completed content-addressed blobs reusable,
+        // but never publishes a partially installed model.
+        defer { downloadStaging.cleanUp() }
         let plan = try await plan(request)
         let capacity = try FileManager.default.attributesOfFileSystem(forPath: store.root.path)[.systemFreeSize] as? NSNumber
         guard let capacity, capacity.int64Value > plan.downloadBytes,
               capacity.int64Value - plan.downloadBytes > min(plan.downloadBytes / 20, 1_073_741_824) else {
             throw LibraryFailure(message: "Not enough free space for the selected model files.")
         }
-        let staging = try store.managedDirectory("staging").appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        // Cancellation or failure leaves completed content-addressed blobs reusable,
-        // but never publishes a partially installed model.
-        defer { try? FileManager.default.removeItem(at: staging) }
         for (path, component) in request.components {
             try LibraryStore.link(URL(fileURLWithPath: component.path), at: path, in: staging)
         }
