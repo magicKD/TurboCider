@@ -223,42 +223,68 @@ enum PublicImageJobTests {
                   "Cancelled queued job inherited the active worker resolution or output")
         print("PASS: enqueue and cancel while a fake worker runs preserve each job's result and durable exit metadata")
 
-        let blocked = NativeJobStore(directory: root.appendingPathComponent("unwritable-queue"), workerExecutable: gatedWorker)
-        let activeRequest = request(blocked)
-        let active = Task { try await blocked.generate(modelURL: root, request: activeRequest,
-            streamingRequest: NativeRequestV2(legacy: activeRequest, targetBytes: 10 << 30)) }
-        let (_, blockedGate) = try await waitForGatedWorker(blocked)
-        var blockedRequest = activeRequest
-        blockedRequest.output = blocked.directory.appendingPathComponent("outputs/unwritten.png").path
-        var blockedResult: Result<NativeJob, Error>?
-        let waiting = Task {
-            do { blockedResult = .success(try await blocked.generateInQueue(modelURL: root, request: blockedRequest)) }
-            catch { blockedResult = .failure(error) }
+        for activeStartedInQueue in [true, false] {
+            let folder = root.appendingPathComponent("unwritable-queue-\(activeStartedInQueue)")
+            let blocked = NativeJobStore(directory: folder, workerExecutable: gatedWorker)
+            let activeRequest = request(blocked)
+            let activeIntent = NativeRequestV2(legacy: activeRequest, targetBytes: 10 << 30)
+            let active = Task {
+                if activeStartedInQueue {
+                    return try await blocked.generateInQueue(modelURL: root, request: activeRequest, streamingRequest: activeIntent)
+                }
+                return try await blocked.generate(modelURL: root, request: activeRequest, streamingRequest: activeIntent)
+            }
+            let (_, blockedGate) = try await waitForGatedWorker(blocked)
+            var blockedRequest = activeRequest
+            blockedRequest.output = folder.appendingPathComponent("outputs/unwritten.png").path
+            var blockedResult: Result<NativeJob, Error>?
+            let waiting = Task {
+                do { blockedResult = .success(try await blocked.generateInQueue(modelURL: root, request: blockedRequest)) }
+                catch { blockedResult = .failure(error) }
+            }
+            var survivingRequest = activeRequest
+            survivingRequest.output = folder.appendingPathComponent("outputs/still-waiting.png").path
+            let survivingIntent = NativeRequestV2(legacy: survivingRequest, targetBytes: 10 << 30)
+            let surviving = Task { try await blocked.generateInQueue(modelURL: root, request: survivingRequest, streamingRequest: survivingIntent) }
+            for _ in 0..<200 where blocked.jobs.count < 3 { try await Task.sleep(for: .milliseconds(25)) }
+            guard let queued = blocked.jobs.first(where: { $0.request.output == blockedRequest.output && $0.state == "queued" }),
+                  let unaffected = blocked.jobs.first(where: { $0.request.output == survivingRequest.output && $0.state == "queued" }) else {
+                throw NativeFailure(message: "Test requests did not enter the queue")
+            }
+            let history = folder.appendingPathComponent("jobs.json")
+            let backup = folder.appendingPathComponent("jobs.backup")
+            try fm.moveItem(at: history, to: backup)
+            try fm.createDirectory(at: history, withIntermediateDirectories: false)
+            waiting.cancel()
+            for _ in 0..<80 where blockedResult == nil { try await Task.sleep(for: .milliseconds(25)) }
+            let failedBeforeWorkerExit: Bool
+            if case .failure(let error) = blockedResult {
+                failedBeforeWorkerExit = error.localizedDescription == blocked.storageError && !(error is CancellationError)
+            } else { failedBeforeWorkerExit = false }
+            try fm.removeItem(at: history)
+            try fm.moveItem(at: backup, to: history)
+            try Data().write(to: blockedGate)
+            _ = try await active.value
+            let pausedUntilRetry = blocked.storageError != nil && blocked.jobs.first(where: { $0.id == unaffected.id })?.state == "queued"
+            try blocked.cancelGeneration(queued.id)
+            await waiting.value
+            let reopened = blocked.storageError == nil
+            if !reopened {
+                // Settle the unaffected caller even when the regression fails.
+                try blocked.cancelGeneration(unaffected.id)
+                _ = try? await surviving.value
+            }
+            try check(failedBeforeWorkerExit && pausedUntilRetry && reopened && !fm.fileExists(atPath: blockedRequest.output),
+                      "Queued cancellation did not recover (active started in queue: \(activeStartedInQueue), reported before exit: \(failedBeforeWorkerExit), paused until retry: \(pausedUntilRetry), reopened: \(reopened))")
+            let (_, survivingGate) = try await waitForGatedWorker(blocked)
+            try Data().write(to: survivingGate)
+            let survived = try await surviving.value
+            let persisted = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: history))
+            try check(survived.id == unaffected.id && survived.state == "succeeded" &&
+                      persisted.first(where: { $0.id == queued.id })?.state == "cancelled",
+                      "Retry did not durably cancel only the failed request and complete the unaffected caller")
         }
-        for _ in 0..<200 where !blocked.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
-        guard let queued = blocked.jobs.first(where: { $0.state == "queued" }) else {
-            throw NativeFailure(message: "Test request did not enter the queue")
-        }
-        let history = blocked.directory.appendingPathComponent("jobs.json")
-        let backup = blocked.directory.appendingPathComponent("jobs.backup")
-        try fm.moveItem(at: history, to: backup)
-        try fm.createDirectory(at: history, withIntermediateDirectories: false)
-        waiting.cancel()
-        for _ in 0..<80 where blockedResult == nil { try await Task.sleep(for: .milliseconds(25)) }
-        let failedBeforeWorkerExit: Bool
-        if case .failure(let error) = blockedResult {
-            failedBeforeWorkerExit = error.localizedDescription == blocked.storageError && !(error is CancellationError)
-        } else { failedBeforeWorkerExit = false }
-        try fm.removeItem(at: history)
-        try fm.moveItem(at: backup, to: history)
-        try Data().write(to: blockedGate)
-        _ = try await active.value
-        // Ensure a failing regression does not leave its checked continuation open.
-        try blocked.cancelGeneration(queued.id)
-        await waiting.value
-        try check(failedBeforeWorkerExit && !fm.fileExists(atPath: blockedRequest.output),
-                  "Queued caller hung when cancellation could not save while foreground work was active")
-        print("PASS: queued cancellation reports a persistence failure while foreground work continues")
+        print("PASS: queued cancellation reports a failed save promptly, and a successful retry resumes unaffected callers")
 
         for activeStartedInQueue in [true, false] {
             let folder = root.appendingPathComponent("active-cancel-recovery-\(activeStartedInQueue)")

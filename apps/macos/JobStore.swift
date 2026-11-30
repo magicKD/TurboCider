@@ -250,7 +250,10 @@ final class NativeJobStore: ObservableObject {
         didSet { if historyStorageError != oldValue { startGenerationQueue() } }
     }
     @Published private var cancellationSaveFailure: (jobID: UUID, message: String)?
-    var storageError: String? { historyStorageError ?? cancellationSaveFailure?.message }
+    @Published private var queuedCancellationSaveFailures: [UUID: String] = [:]
+    var storageError: String? {
+        historyStorageError ?? cancellationSaveFailure?.message ?? queuedCancellationSaveFailures.values.first
+    }
     private(set) var retainedResultsError: String?
     @Published private(set) var sessionState = "未加载"
     @Published private(set) var requiresProcessRestart = false
@@ -988,9 +991,17 @@ final class NativeJobStore: ObservableObject {
 
     func cancelGeneration(_ id: UUID) throws {
         if activeID == id || upscalingGenerationID == id { cancel(); return }
-        try finishQueuedGeneration(id, error: nil)
+        do {
+            try finishQueuedGeneration(id, error: nil)
+        } catch {
+            // Keep this job queued until its cancellation can be saved.
+            queuedCancellationSaveFailures[id] = error.localizedDescription
+            generationWaiters.removeValue(forKey: id)?.resume(throwing: error)
+            throw error
+        }
         afterGenerationUpscales.removeValue(forKey: id)
         generationWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        if queuedCancellationSaveFailures.removeValue(forKey: id) != nil { startGenerationQueue() }
     }
 
     private func finishQueuedGeneration(_ id: UUID, error: Error?) throws {
@@ -1022,8 +1033,8 @@ final class NativeJobStore: ObservableObject {
             try await withCheckedThrowingContinuation { generationWaiters[job.id] = $0 }
         } onCancel: {
             Task { @MainActor [weak self] in
-                do { try self?.cancelGeneration(job.id) }
-                catch { self?.historyStorageError = error.localizedDescription }
+                // The cancellation path reports failures to its waiting caller.
+                try? self?.cancelGeneration(job.id)
             }
         }
     }
