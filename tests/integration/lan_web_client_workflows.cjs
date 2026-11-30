@@ -834,6 +834,42 @@ test('a delayed error from an earlier connection leaves the reconnected workspac
   await prompt(page).fill('已恢复连接的草稿');
 });
 
+test('a failed gallery load after reconnect cannot expose the previous workspace media', async t => {
+  const previous = { ...own, id: 'previous-workspace-image', name: '之前工作区的图片' };
+  const current = { ...own, id: 'current-workspace-image', name: '当前工作区的图片' };
+  let workspaceID = 'gallery-session-a', unavailable = true;
+  const page = await workspace(t, 'library', {
+    uploads: [previous],
+    readSession: () => ({ state: 'ready', workspace: workspaceID, canManage: workspaceID === 'gallery-session-a' })
+  });
+  const oldCard = button(page, '查看 ' + previous.name);
+  const oldScope = button(page, '查看 Mac 结果');
+  await oldCard.waitFor();
+  assert.equal(await oldScope.isVisible(), true);
+  await page.route('**/api/studio/jobs?summary=1', route => workspaceID === 'gallery-session-a'
+    ? route.fulfill({ status: 401, json: { error: '连接失效' } })
+    : route.fulfill({ json: { busy: false, queued: 0 } }));
+  await page.route('**/api/studio/library', route => unavailable
+    ? route.fulfill({ status: 503, json: { error: '当前素材库暂不可读取' } })
+    : route.fulfill({ json: { uploads: [current], outputs: [] } }));
+
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const reconnect = button(page, '重试连接');
+  await reconnect.waitFor();
+  workspaceID = 'gallery-session-b';
+  await reconnect.click();
+  await page.getByText('当前素材库暂不可读取', { exact: true }).waitFor();
+  assert.deepEqual({ oldCard: await oldCard.isVisible(), oldScope: await oldScope.isVisible() },
+    { oldCard: false, oldScope: false });
+
+  unavailable = false;
+  await page.locator('.rail [data-nav=jobs]').click();
+  await page.locator('.rail [data-nav=library]').click();
+  await button(page, '查看 ' + current.name).waitFor();
+  assert.equal(await oldCard.count(), 0);
+  assert.equal(await oldScope.count(), 0);
+});
+
 test('library upload stops before sending later files to a reconnected workspace', async t => {
   let workspaceID = 'library-upload-a', release;
   const pending = new Promise(resolve => { release = resolve; });

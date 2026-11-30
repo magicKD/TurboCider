@@ -2197,6 +2197,8 @@
     jobTabsKey = jobOptionsKey = jobEmptyKey = null; updateSettings = null;
     libraryFilters = { own: 'all', host: 'all' };
     libraryScopeVersion++;
+    library = { uploads: [], outputs: [] };
+    for (const id of ['library-options', 'library-filters', 'library-list', 'library-more']) $(id).replaceChildren();
     pickerVersion++; nextInstallationCheck = 0;
     queuePoll = null; panelPolls.clear();
     clearInterval(timer); timer = setInterval(poll, 2100);
