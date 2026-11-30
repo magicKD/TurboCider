@@ -100,6 +100,20 @@
 
 第四轮原始记录在 `build/desktop-first-run-fourth.LU8zMeuq/`、`build/qa-confirmed-worker.AqC7iA/`、`build/qa-interrupted-download.61eZ0p6N/`、`build/qa-web-stale-apps.sHRbXWiB/`、`build/qa-ltx-output-race.MKU7uX/` 和 `build/qa-pinned-vae-repair.DLOAe3CM/`。
 
+## 第五轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 草稿写入失败后退出 App | 在旧版解压 App 中保存路径被占用，界面显示保存失败，按 ⌘Q 仍直接退出。测试提示词未写入磁盘。 | 退出前重试保存，仍有未保存改动时确认是否返回 App 或放弃编辑。新版解压 App 分别从创作和创作模板触发提示，点「返回应用」后输入保留。恢复测试路径后正常退出，核对两个草稿都已写入。Swift 回归另覆盖启动时遇到旧损坏文件的情况。 |
+| 已配置的模型库位置失效 | 合法设置曾指向可用库，路径后来被普通文件占用。CLI 的位置查询、内置目录和三类本地检查均失败，App 还保留旧目录登记。 | 独立 CLI 命令不再依赖可写模型库，查询也不创建新目录。App 识别已切换根目录，清除旧的模型和 LoRA 清单并保留实际读取错误。设置和测试文件字节保持原样。 |
+| 正在运行的任务取消时遇到短暂写入故障 | 使用现有假工作进程让取消标记暂时保存失败，随后磁盘恢复且任务已取消落盘，App 仍拒绝接单。 | 该取消标记错误与其它任务历史故障单独管理。终态确认写入后恢复接单。回归覆盖由队列启动和前台直接启动的任务，之前已排队的调用在两种情况下都继续完成。 |
+| 网页设置请求失败或挂起 | 设置接口返回 503 会令健康的队列报连接中断。设置请求一直不返回时，下一次队列轮询也会被堵住。 | 队列和附属面板独立轮询。设置报错或挂起时队列持续反映最新任务计数。 |
+| 网页旧轮询错误晚到 | 较新的手动刷新已显示排队任务数，延迟返回的旧失败仍把队列改成中断。 | 当前会话的队列状态只接受更新的结果。真正中断仍显示错误，下一条成功回复会恢复状态。52 项 Chromium 测试和 Swift LAN 集成通过。 |
+
+本轮仓库测试 74 项及相关原生集成通过。最终 ZIP 从核对过哈希的源码快照构建，普通解压后通过严格验签和五项无模型自检。包内 `turbocider-library location` 能报告不存在的路径，实际未创建目录。本轮未下载或运行真实模型。临时签名包的 Gatekeeper 检查仍为 rejected，签名身份数为 0。
+
+第五轮原始记录在 `build/desktop-first-run-fifth.7SnH4Upa/`、`build/qa-active-cancel-recovery.hlNFUR/`、`build/qa-offline-library.Pe4yhgS2/` 和 `build/qa-web-queue-status.WspYTR5y/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
