@@ -21,8 +21,9 @@
 
   function preference(key, value) {
     try {
-      if (value !== undefined) localStorage.setItem(key, JSON.stringify(value));
-      else return JSON.parse(localStorage.getItem(key));
+      if (value === undefined) return JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
     } catch (error) { /* A browser in private mode may disable local storage. */ }
     return null;
   }

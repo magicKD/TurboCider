@@ -147,6 +147,78 @@ test('reusing media in a new draft preserves and restores the current draft afte
   assert.equal(await page.locator('#create .ref-name').allTextContents().then(items => items.join()), '我的图片');
 });
 
+test('a browser quota failure keeps the current draft and allows saving it after storage recovers', async t => {
+  const page = await workspace(t, 'create', {
+    readDevice: () => ({ status: 401, json: { error: '连接失效' } })
+  });
+  await prompt(page).fill('已经保存的提示词');
+  const quotaExceeded = await page.evaluate(() => {
+    let low = 0, high = 6 * 1024 * 1024, hitQuota = false;
+    while (high - low > 1) {
+      const length = Math.floor((low + high) / 2);
+      try {
+        localStorage.setItem('qa-quota-filler', 'x'.repeat(length));
+        low = length;
+      } catch (error) {
+        if (error.name !== 'QuotaExceededError') throw error;
+        hitQuota = true;
+        high = length;
+      }
+    }
+    return hitQuota;
+  });
+  assert.equal(quotaExceeded, true);
+  const latest = '保存失败时保留这份新编辑'.repeat(35);
+  await prompt(page).fill(latest);
+  const retry = button(page, '重试保存草稿');
+  assert.deepEqual({ draftRetained: await prompt(page).inputValue() === latest, saved: await page.evaluate(() =>
+    TC.preference('turbocider.drafts.client-workflows/create')?.active?.prompt), retry: await retry.isVisible() },
+  { draftRetained: true, saved: '已经保存的提示词', retry: true });
+  const unloadAllowed = () => page.evaluate(() => dispatchEvent(new Event('beforeunload', { cancelable: true })));
+  assert.equal(await unloadAllowed(), false);
+  await page.locator('.rail [data-nav=jobs]').click();
+  await page.locator('.rail [data-nav=create]').click();
+  assert.equal(await prompt(page).inputValue(), latest);
+  assert.equal(await retry.isVisible(), true);
+  await page.evaluate(() => TC.api('/api/studio/device').catch(() => {}));
+  await button(page, '重试连接').click();
+  await retry.waitFor();
+  assert.equal(await prompt(page).inputValue(), latest);
+  await page.evaluate(() => localStorage.removeItem('qa-quota-filler'));
+  await retry.click();
+  await retry.waitFor({ state: 'hidden' });
+  assert.equal(await unloadAllowed(), true);
+  await page.reload();
+  assert.equal(await prompt(page).inputValue(), latest);
+});
+
+test('retrying a draft save preserves the draft archived while storage was unavailable', async t => {
+  const page = await workspace(t, 'create');
+  const original = '保留在归档中的提示词';
+  await prompt(page).fill(original);
+  await page.evaluate(() => {
+    window.originalSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('turbocider.drafts.')) throw new DOMException('fixture write blocked', 'QuotaExceededError');
+      return window.originalSetItem.call(this, key, value);
+    };
+  });
+  await page.locator('.rail [data-nav=jobs]').click();
+  await button(page, '复用设置').click();
+  await button(page, '保留当前草稿并继续').click();
+  await button(page, '重试保存草稿').waitFor();
+  assert.equal(await prompt(page).inputValue(), '历史任务提示词');
+  await button(page, '保留的草稿').click();
+  await button(page, original).waitFor();
+  await button(page.getByRole('dialog'), '关闭').click();
+  await page.evaluate(() => { Storage.prototype.setItem = window.originalSetItem; });
+  await button(page, '重试保存草稿').click();
+  await page.reload();
+  await button(page, '保留的草稿').click();
+  await button(page, original).click();
+  assert.equal(await prompt(page).inputValue(), original);
+});
+
 test('job settings reuse leaves the draft intact on cancel and can explicitly replace it', async t => {
   const page = await workspace(t, 'create');
   let reuseRequests = 0;

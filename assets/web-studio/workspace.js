@@ -33,6 +33,7 @@
   let drafts = {}, page = 'create', templateID, activeDraft, form, canvasTask, previewKey, hideRecentPreview = false;
   let refreshComposerSubmission;
   const savedDraftVersions = new Map();
+  const unsavedDrafts = new Map();
   const draftReuses = new Map();
   let jobFilter = 'all', jobScope = 'own', libraryScope = 'own';
   let jobTabsKey, jobOptionsKey, jobEmptyKey;
@@ -160,6 +161,7 @@
   }
   function key() { return page === 'template' ? 'template/' + templateID : page; }
   function draftStorageKey(workspace) { return 'turbocider.drafts.' + workspace; }
+  function draftSlot(workspace, target) { return draftStorageKey(workspace) + '/' + target; }
   function readStoredDrafts(workspace) {
     const base = draftStorageKey(workspace), prefix = base + '/';
     const stored = preference(base) || {};
@@ -175,26 +177,45 @@
     } catch { /* The current tab can still keep a draft in memory. */ }
     return stored;
   }
+  function protectUnsavedDrafts(event) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+  function refreshDraftSaveNotice(target) {
+    if (!composerPages.includes(page) || target !== key()) return;
+    const notice = $(page).querySelector('.draft-save-notice');
+    if (notice?.dataset.draft === target) {
+      notice.hidden = !unsavedDrafts.has(draftSlot(getSession()?.workspace, target));
+    }
+  }
   function saveDraft(target = key(), archive, restoring = false) {
     const workspace = getSession()?.workspace;
     const active = drafts[target];
     if (!workspace || !active) return;
-    const base = draftStorageKey(workspace), slot = base + '/' + target;
-    const saved = preference(slot), legacy = saved ? null : preference(base);
+    const slot = draftSlot(workspace, target), pending = unsavedDrafts.get(slot);
+    const saved = preference(slot), legacy = saved ? null : preference(draftStorageKey(workspace));
     const previous = saved?.active ?? legacy?.[target];
     const activeVersion = JSON.stringify(active), previousVersion = JSON.stringify(previous);
-    const archived = saved?.preserved ?? legacy?.preserved?.[target] ?? drafts.preserved?.[target] ?? [];
+    const storedArchives = saved?.preserved ?? legacy?.preserved?.[target];
+    const archived = pending?.preserved ?? storedArchives ?? drafts.preserved?.[target] ?? [];
     const preserved = restoring ? archived.filter(draft => JSON.stringify(draft) !== activeVersion) : [...archived];
     // If two tabs edit the same draft, keep the other tab's newer version.
     const concurrent = previousVersion !== savedDraftVersions.get(target) ? previous : null;
-    for (const draft of [concurrent, archive]) {
+    for (const draft of [...(pending ? storedArchives ?? [] : []), concurrent, archive]) {
       if (!draft) continue;
       const version = JSON.stringify(draft);
       if (version !== activeVersion && !preserved.some(item => JSON.stringify(item) === version)) preserved.unshift(draft);
     }
     (drafts.preserved ??= {})[target] = preserved;
-    preference(slot, { active, preserved });
-    savedDraftVersions.set(target, activeVersion);
+    if (preference(slot, { active, preserved })) {
+      savedDraftVersions.set(target, activeVersion);
+      unsavedDrafts.delete(slot);
+    } else {
+      unsavedDrafts.set(slot, { active, preserved, savedVersion: savedDraftVersions.get(target) });
+    }
+    if (unsavedDrafts.size) window.addEventListener('beforeunload', protectUnsavedDrafts);
+    else window.removeEventListener('beforeunload', protectUnsavedDrafts);
+    refreshDraftSaveNotice(target);
   }
   function openDraft(target, draft, preserveCurrent, navigate = true, restoring = false) {
     const archive = preserveCurrent ? drafts[target] : null;
@@ -255,8 +276,10 @@
     keep.focus();
   }
   function showPreservedDrafts(target) {
-    const stored = readStoredDrafts(getSession()?.workspace);
-    const preserved = stored.preserved?.[target] ?? drafts.preserved[target];
+    const workspace = getSession()?.workspace;
+    const stored = readStoredDrafts(workspace);
+    const pending = unsavedDrafts.get(draftSlot(workspace, target));
+    const preserved = pending?.preserved ?? stored.preserved?.[target] ?? drafts.preserved[target];
     showDialog('保留的草稿', preserved.map(draft => {
       const title = draft.prompt?.trim().slice(0, 80) || operations[draft.operation] || '草稿';
       return actions(button(title, () => {
@@ -631,6 +654,12 @@
     submit.type = 'submit';
     const resultMessage = node('p', null, 'form-message submission-feedback');
     resultMessage.setAttribute('role', 'status'); resultMessage.hidden = true;
+    const storageMessage = node('p', '浏览器未能保存草稿。关闭或重新加载页面可能丢失当前改动。', 'form-message');
+    storageMessage.setAttribute('role', 'status');
+    const storageNotice = actions(storageMessage, button('重试保存草稿', () => saveDraft(draftKey)));
+    storageNotice.classList.add('draft-save-notice');
+    storageNotice.dataset.draft = draftKey;
+    storageNotice.hidden = true;
     const requirement = node('p', null, 'form-message'); requirement.setAttribute('role', 'status');
     const output = node('p', null, 'inline-note');
     const currentForm = form;
@@ -657,7 +686,7 @@
       return issue || processingMedia ? null : instructions.prompt;
     };
     run.append(submit, link('查看队列', '#jobs', 'button'));
-    form.append(guidance, output, run, resultMessage);
+    form.append(storageNotice, guidance, output, run, resultMessage);
     form.addEventListener('input', event => {
       updateForm();
       if (['width', 'height', 'matchAspect'].includes(event.target.name)) syncShapes();
@@ -673,6 +702,7 @@
     });
     grid.append(form);
     setChildren(target, [header, page === 'create' && renderCreationChoices(draft), grid]);
+    refreshDraftSaveNotice(draftKey);
     syncShapes();
     syncDurationPresets();
     refreshSubmission();
@@ -2050,6 +2080,15 @@
     savedDraftVersions.clear();
     for (const [target, draft] of Object.entries(drafts)) {
       if (target !== 'preserved') savedDraftVersions.set(target, JSON.stringify(draft));
+    }
+    const prefix = draftStorageKey(detail.workspace) + '/';
+    for (const [slot, pending] of unsavedDrafts) {
+      if (!slot.startsWith(prefix)) continue;
+      const target = slot.slice(prefix.length);
+      pending.active = structuredClone(pending.active);
+      drafts[target] = pending.active;
+      (drafts.preserved ??= {})[target] = pending.preserved;
+      savedDraftVersions.set(target, pending.savedVersion);
     }
     jobs = []; devices = null; catalog = null; canvasTask = null; hideRecentPreview = false; busyToken = null;
     jobScope = libraryScope = 'own'; jobFilter = 'all'; scopeVersion++;
