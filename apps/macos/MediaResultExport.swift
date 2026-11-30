@@ -21,3 +21,34 @@ enum MediaResultExport {
         }
     }
 }
+
+@MainActor final class MediaResultExports {
+    private var pending: [UUID: Task<Bool, Never>] = [:]
+    private var termination: Task<Bool, Never>?
+    var isFinishing: Bool { termination != nil }
+
+    func start(_ export: @escaping @MainActor () async -> Bool) {
+        guard !isFinishing else { return }
+        let id = UUID()
+        pending[id] = Task {
+            defer { pending.removeValue(forKey: id) }
+            return await export()
+        }
+    }
+
+    func finishForTermination() -> Task<Bool, Never>? {
+        if let termination { return termination }
+        let exports = Array(pending.values)
+        guard !exports.isEmpty else { return nil }
+        let completion = Task {
+            defer { termination = nil }
+            var succeeded = true
+            for export in exports {
+                if !(await export.value) { succeeded = false }
+            }
+            return succeeded
+        }
+        termination = completion
+        return completion
+    }
+}

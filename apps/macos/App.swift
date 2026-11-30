@@ -38,7 +38,7 @@ struct TurboCiderNativeApp: App {
     var body: some Scene {
         WindowGroup("TurboCider") {
             StudioView(store: store, studio: studio, playground: playground, api: api, miniApps: miniApps, web: web, library: library,
-                       submitting: $submitting).frame(minWidth: 980, minHeight: 700)
+                       resultExports: delegate.resultExports, submitting: $submitting).frame(minWidth: 980, minHeight: 700)
                 .onAppear {
                     delegate.store = store; delegate.studio = studio; delegate.playground = playground
                     delegate.api = api; delegate.web = web; delegate.library = library; delegate.submitting = submitting
@@ -78,30 +78,37 @@ struct TurboCiderNativeApp: App {
     weak var api: LocalAPIController?
     weak var web: LANWebServer?
     weak var library: ModelLibraryController?
+    let resultExports = MediaResultExports()
     var submitting = false
     func applicationWillTerminate(_ notification: Notification) { web?.stop(); api?.terminateNow() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if resultExports.isFinishing { return .terminateLater }
         studio?.save()
         playground?.save()
         let hasUnsavedEdits = studio?.hasUnsavedEdits == true || playground?.hasUnsavedEdits == true
         let workInProgress = submitting || store?.busy == true || store?.hasQueuedGeneration == true ||
             api?.running == true || (web?.mode ?? .off) != .off || library?.downloadActive == true ||
             studio?.imageInputsBusy == true || playground?.importing == true || playground?.importTask != nil
-        guard hasUnsavedEdits || workInProgress else { return .terminateNow }
-        let alert = NSAlert()
-        if hasUnsavedEdits {
-            alert.messageText = "草稿无法保存"
-            alert.informativeText = "退出会丢失尚未写入的编辑。可返回应用，处理保存错误后重试。"
-            if workInProgress { alert.informativeText += "退出也会中断进行中的任务。" }
-            alert.addButton(withTitle: "返回应用")
-            alert.addButton(withTitle: "放弃未保存的编辑并退出")
-        } else {
-            alert.messageText = "任务仍在进行中"
-            alert.informativeText = "退出会中断本机任务。草稿与历史记录会保留。"
-            alert.addButton(withTitle: "继续运行")
-            alert.addButton(withTitle: "退出并中断")
+        if hasUnsavedEdits || workInProgress {
+            let alert = NSAlert()
+            if hasUnsavedEdits {
+                alert.messageText = "草稿无法保存"
+                alert.informativeText = "退出会丢失尚未写入的编辑。可返回应用，处理保存错误后重试。"
+                if workInProgress { alert.informativeText += "退出也会中断进行中的任务。" }
+                alert.addButton(withTitle: "返回应用")
+                alert.addButton(withTitle: "放弃未保存的编辑并退出")
+            } else {
+                alert.messageText = "任务仍在进行中"
+                alert.informativeText = "退出会中断本机任务。草稿与历史记录会保留。"
+                alert.addButton(withTitle: "继续运行")
+                alert.addButton(withTitle: "退出并中断")
+            }
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
         }
-        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        guard let completion = resultExports.finishForTermination() else { return .terminateNow }
+        studio?.message = "正在另存作品，保存完成后退出。"
+        Task { sender.reply(toApplicationShouldTerminate: await completion.value) }
+        return .terminateLater
     }
 }
 private enum StudioPage: String, CaseIterable, Identifiable {
@@ -165,6 +172,7 @@ struct StudioView: View {
     @ObservedObject var miniApps: MiniAppRuntime
     @ObservedObject var web: LANWebServer
     @ObservedObject var library: ModelLibraryController
+    let resultExports: MediaResultExports
     @StateObject private var tensorCache = TensorCacheController()
     @State private var page: StudioPage? = .studio
     @State private var selected: UUID?
@@ -2214,14 +2222,20 @@ struct StudioView: View {
         }
     }
     private func exportResult(_ path: String) {
+        guard !resultExports.isFinishing else { return }
         let source = URL(fileURLWithPath: path)
         let panel = NSSavePanel()
         panel.allowedContentTypes = source.pathExtension.lowercased() == "png" ? [.png] : [.mpeg4Movie]
         panel.nameFieldStringValue = source.lastPathComponent
         if panel.runModal() == .OK, let destination = panel.url {
-            Task {
-                do { try await Task.detached { try MediaResultExport.copy(from: source, to: destination) }.value }
-                catch { studio.message = error.localizedDescription }
+            resultExports.start {
+                do {
+                    try await Task.detached { try MediaResultExport.copy(from: source, to: destination) }.value
+                    return true
+                } catch {
+                    studio.message = error.localizedDescription
+                    return false
+                }
             }
         }
     }

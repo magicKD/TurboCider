@@ -94,6 +94,7 @@ import AVKit
                 window.close()
                 print("PASS video preview: bounded/cached thumbnails, file replacement, corrupt-file recovery, cancellation, mount, playback, stable updates, release and reload; no inference runtime")
                 try export(source: URL(fileURLWithPath: path), in: root)
+                await finishPendingExports()
                 if CommandLine.arguments.count >= 3 {
                     try await compare(source: path, output: CommandLine.arguments[2])
                 }
@@ -137,6 +138,37 @@ import AVKit
             precondition(!contents.contains { $0.hasPrefix(".tc-export-") }, "Failed export left a staging directory")
         }
         print("PASS media export: private content copy, confirmed overwrite, failure preservation and staging cleanup")
+    }
+
+    @MainActor private static func finishPendingExports() async {
+        let exports = MediaResultExports()
+        precondition(exports.finishForTermination() == nil, "An idle exporter deferred termination")
+        var first: CheckedContinuation<Bool, Never>?
+        var second: CheckedContinuation<Bool, Never>?
+        exports.start { await withCheckedContinuation { first = $0 } }
+        exports.start { await withCheckedContinuation { second = $0 } }
+        guard let completion = exports.finishForTermination() else {
+            fatalError("Termination ignored exports queued in the same event turn")
+        }
+        precondition(exports.isFinishing, "The exporter did not mark deferred termination")
+        var thirdStarted = false
+        exports.start { thirdStarted = true; return true }
+        var outcome: Bool?
+        let observer = Task { outcome = await completion.value }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (first == nil || second == nil) && ContinuousClock.now < deadline { await Task.yield() }
+        guard let first, let second else { fatalError("Queued exports did not start") }
+        first.resume(returning: true)
+        await Task.yield()
+        precondition(outcome == nil && !thirdStarted, "Quit did not wait for all pending exports")
+        second.resume(returning: false)
+        await observer.value
+        precondition(outcome == false && !exports.isFinishing && exports.finishForTermination() == nil,
+                     "A failed export quit the app or kept it from accepting a retry")
+        exports.start { true }
+        let retry = await exports.finishForTermination()?.value
+        precondition(retry == true && !exports.isFinishing, "A successful retry did not allow termination")
+        print("PASS export termination: tracks concurrent saves, rejects new work while quitting, keeps the app open after failure and allows retry")
     }
 
     @MainActor private static func compare(source: String, output: String) async throws {
