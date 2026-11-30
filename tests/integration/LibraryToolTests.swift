@@ -122,6 +122,7 @@ import os
         try await verifyDamagedSettings(executable: executable, settings: settings, libraryRoot: newRoot, model: folder)
         try await verifyDamagedSettingsInApp(executable: executable, settings: settings, libraryRoot: newRoot, adapter: adapter)
         try await verifyStartupMigration(executable: executable, root: root, adapter: adapter)
+        try await verifyLegacyBindingMigration(executable: executable, root: root, adapter: adapter)
 
         let stub = root.appendingPathComponent("slow-helper")
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
@@ -328,6 +329,65 @@ import os
             throw NativeFailure(message: "Startup migration could not recover after restoring the legacy LoRA file")
         }
         print("PASS: startup publishes healthy registrations, reports a failed legacy LoRA and retries after repair")
+    }
+
+    @MainActor private static func verifyLegacyBindingMigration(executable: URL, root: URL, adapter: URL) async throws {
+        let store = try LibraryStore(root: root.appendingPathComponent("legacy-binding-library"))
+        let raw = try await LibraryTool.run(["register", "seedvr2-3b", root.appendingPathComponent("offline-model").path,
+                                             "--validate-installations", "--root", store.root.path], executable: executable)
+        let installation = try LibraryTool.decode(LibraryInstallation.self, from: raw)
+        let local = root.appendingPathComponent("legacy-z-image-source")
+        let files = ["models/diffusion_models/z_image_turbo_bf16.safetensors", "models/vae/ae.safetensors",
+                     "text_encoder/model.safetensors", "tokenizer/tokenizer.json"]
+        let contents = Data("fixture".utf8)
+        for name in files {
+            let file = local.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try contents.write(to: file)
+        }
+        let legacy = try ZImageInstallation.install(model: local, sharedText: nil, directory: root.appendingPathComponent("former-output")).resolvingSymlinksInPath()
+        let provenanceFile = legacy.appendingPathComponent("installation.json")
+        let provenance = try Data(contentsOf: provenanceFile)
+        let tokenizer = local.appendingPathComponent("tokenizer/tokenizer.json")
+        try FileManager.default.removeItem(at: tokenizer)
+        let studioDirectory = root.appendingPathComponent("legacy-binding-studio")
+        let studio = StudioState(directory: studioDirectory, models: StudioModel.catalog())
+        studio.draft.modelID = "z-image-turbo"
+        studio.draft.modelPaths[studio.draft.modelID] = legacy.path
+        studio.draft.loras = [StudioLoRA(path: adapter.path)]
+        studio.save()
+        let previous = getenv("TURBOCIDER_MODEL_LIBRARY").map { String(cString: $0) }
+        setenv("TURBOCIDER_MODEL_LIBRARY", store.root.path, 1)
+        defer { if let previous { setenv("TURBOCIDER_MODEL_LIBRARY", previous, 1) } else { unsetenv("TURBOCIDER_MODEL_LIBRARY") } }
+
+        let restored = StudioState(directory: studioDirectory, models: StudioModel.catalog())
+        let controller = ModelLibraryController()
+        controller.refresh(studio: restored, migrate: true)
+        try await waitForRefresh(controller)
+        let index = try store.read()
+        let bindings = store.root.appendingPathComponent("bindings")
+        guard controller.installations.map(\.id) == [installation.id], index.installations.map(\.id) == [installation.id],
+              index.loras?.map(\.path) == [adapter.resolvingSymlinksInPath().path],
+              restored.draft.modelPaths["z-image-turbo"] == legacy.path,
+              restored.draft.modelPaths[installation.modelID] == installation.path,
+              controller.message?.contains("Z-Image") == true, controller.message?.contains("tokenizer/tokenizer.json") == true,
+              !FileManager.default.fileExists(atPath: bindings.path), try Data(contentsOf: provenanceFile) == provenance else {
+            throw NativeFailure(message: "Broken legacy Z-Image binding stopped startup discovery, was registered, or was lost. " +
+                                "Visible installations: \(controller.installations.count), adapters: \(index.loras?.count ?? 0), \(controller.message ?? "no error")")
+        }
+
+        try contents.write(to: tokenizer)
+        let reopened = StudioState(directory: studioDirectory, models: StudioModel.catalog())
+        let retried = ModelLibraryController()
+        retried.refresh(studio: reopened, migrate: true)
+        try await waitForRefresh(retried)
+        guard let migrated = reopened.draft.modelPaths["z-image-turbo"], migrated.hasPrefix(bindings.path + "/"),
+              retried.installations.contains(where: { $0.modelID == "z-image-turbo" && $0.path == migrated }), retried.message == nil,
+              ZImageInstallation.hasSharedText(URL(fileURLWithPath: migrated)),
+              try Data(contentsOf: provenanceFile) == provenance, try Data(contentsOf: tokenizer) == contents else {
+            throw NativeFailure(message: "A repaired legacy Z-Image binding did not migrate or changed the source files")
+        }
+        print("PASS: broken legacy Z-Image binding preserves discovery, other registrations and its draft path, then migrates after repair")
     }
 
     @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {

@@ -369,20 +369,31 @@ enum LibraryTool {
                 // links from their resolved sources in the persistent library.
                 let previousPath = studio.draft.modelPaths["z-image-turbo"]
                 let libraryRoot = root
-                let installedPath = try await Self.fileIO { () throws -> String? in
-                    guard let path = previousPath, !path.isEmpty,
-                          !path.hasPrefix(libraryRoot + "/"),
-                          FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("installation.json").path),
-                          ZImageInstallation.splitDirectory(URL(fileURLWithPath: path)) != nil else { return nil }
-                    try Task.checkCancellation()
-                    return try ZImageInstallation.install(model: URL(fileURLWithPath: path), sharedText: nil,
-                        directory: URL(fileURLWithPath: libraryRoot).appendingPathComponent("bindings")).path
+                var deferredBindingPath: String?
+                do {
+                    let installedPath = try await Self.fileIO { () throws -> String? in
+                        guard let path = previousPath, !path.isEmpty,
+                              !path.hasPrefix(libraryRoot + "/"),
+                              FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("installation.json").path),
+                              ZImageInstallation.splitDirectory(URL(fileURLWithPath: path)) != nil else { return nil }
+                        try Task.checkCancellation()
+                        return try ZImageInstallation.install(model: URL(fileURLWithPath: path), sharedText: nil,
+                            directory: URL(fileURLWithPath: libraryRoot).appendingPathComponent("bindings")).path
+                    }
+                    if let installedPath, studio.draft.modelPaths["z-image-turbo"] == previousPath {
+                        studio.draft.modelPaths["z-image-turbo"] = installedPath
+                        studio.save()
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    deferredBindingPath = previousPath
+                    migrationWarnings.append("旧 Z-Image 绑定未能迁移：\(error.localizedDescription)")
                 }
-                if let installedPath, studio.draft.modelPaths["z-image-turbo"] == previousPath {
-                    studio.draft.modelPaths["z-image-turbo"] = installedPath
-                    studio.save()
+                var modelPaths = studio.libraryModelPaths
+                if let deferredBindingPath, modelPaths["z-image-turbo"] == deferredBindingPath {
+                    modelPaths.removeValue(forKey: "z-image-turbo")
                 }
-                let data = try JSONEncoder().encode(["modelPaths": studio.libraryModelPaths])
+                let data = try JSONEncoder().encode(["modelPaths": modelPaths])
                 let response = try await LibraryTool.run(["import", "{request}", "--root", root], payload: data)
                 if let raw = try JSONSerialization.jsonObject(with: response) as? [String: Any],
                    let result = raw["result"] as? [String: Any], let errors = result["errors"] as? [String: String], !errors.isEmpty {
