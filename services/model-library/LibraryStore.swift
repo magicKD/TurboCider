@@ -417,11 +417,20 @@ struct LibraryStore: Sendable {
         }
         let destination = try managedDirectory("blobs").appendingPathComponent(hash)
         if FileManager.default.fileExists(atPath: destination.path) {
-            guard destination.resolvingSymlinksInPath().path == destination.path,
-                  try Self.sha256(destination) == hash else {
+            var existing = stat()
+            guard lstat(destination.path, &existing) == 0, (existing.st_mode & S_IFMT) == S_IFREG,
+                  destination.resolvingSymlinksInPath().path == destination.path else {
                 throw LibraryFailure(message: "Existing content-store blob is corrupt.")
             }
-            try FileManager.default.removeItem(at: temporary)
+            if try Self.sha256(destination) == hash {
+                try FileManager.default.removeItem(at: temporary)
+            } else {
+                // Replace only the cache entry. Published snapshots hard-link the old inode.
+                try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: temporary.path)
+                guard Darwin.rename(temporary.path, destination.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
         } else {
             try FileManager.default.moveItem(at: temporary, to: destination)
             try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: destination.path)

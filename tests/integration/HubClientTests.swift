@@ -222,6 +222,36 @@ private final class ProgressProbe: @unchecked Sendable {
         catch let error as URLError where error.code == .cancelled {}
         try check(try store.read().installations.count == 2, "Cancelled download published an installation")
         try check(try FileManager.default.contentsOfDirectory(atPath: store.root.appendingPathComponent("staging").path).isEmpty, "Partial staging files survived cancellation")
+        let repairStore = try LibraryStore(root: root.appendingPathComponent("repair-library"))
+        let repairDownloader = LibraryDownloader(store: repairStore, client: client)
+        let repairRequest = LibraryDownloadRequest(modelID: "fixture", repository: "test/repair",
+            provider: .huggingface, include: ["weights.bin"])
+        let previous = try await repairDownloader.install(repairRequest)
+        let previousWeight = URL(fileURLWithPath: previous.path).appendingPathComponent("weights.bin")
+        let expectedWeight = try Data(contentsOf: previousWeight)
+        let digest = try LibraryStore.sha256(previousWeight)
+        let blob = repairStore.root.appendingPathComponent("blobs/\(digest)")
+        var corruptWeight = expectedWeight
+        corruptWeight[corruptWeight.startIndex] ^= 1
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: blob.path)
+        let writableBlob = try FileHandle(forWritingTo: blob)
+        try writableBlob.write(contentsOf: corruptWeight)
+        try writableBlob.close()
+        try check(try Data(contentsOf: previousWeight) == corruptWeight, "The cache corruption fixture did not reach the shared inode")
+        let needsRepair = try await repairDownloader.plan(repairRequest)
+        try check(needsRepair.downloadBytes == expectedWeight.count && needsRepair.cachedBytes == 0,
+                  "Download plan reused a corrupt weight of the expected size")
+        let repaired = try await repairDownloader.install(repairRequest)
+        let repairedWeight = URL(fileURLWithPath: repaired.path).appendingPathComponent("weights.bin")
+        try check(try Data(contentsOf: repairedWeight) == expectedWeight && Data(contentsOf: blob) == expectedWeight,
+                  "A retry did not publish verified bytes and restore the cache")
+        try check(try Data(contentsOf: previousWeight) == corruptWeight && repairStore.read().installations.count == 2,
+                  "Cache repair modified an existing hard-linked installation")
+        let reusable = try await repairDownloader.plan(repairRequest)
+        try check(reusable.downloadBytes == 0 && reusable.cachedBytes == expectedWeight.count,
+                  "A verified replacement cannot be reused by the next install")
+        _ = try await repairDownloader.install(repairRequest)
+        print("PASS: retry repaired a same-size corrupt cache entry with verified bytes and preserved the original snapshot")
         let combined = LibraryDownloadRequest(modelID: "fixture", repository: "test/tiny", provider: .huggingface,
             include: ["weights.bin", "extra/tokenizer.json"], supplements: [.init(repository: "test/supplement", include: ["extra/tokenizer.json"])])
         let combinedPlan = try await downloader.plan(combined)

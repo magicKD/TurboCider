@@ -125,6 +125,7 @@ def main(binary=ROOT / 'build/native/turbocider-hub-tests'):
             subprocess.run([str(binary),
                             f'http://127.0.0.1:{server.server_port}', temporary], check=True)
         assert COUNTS.get(f'/test/tiny/resolve/{REVISION}/weights.bin', 0) == 0, COUNTS
+        assert COUNTS.get(f'/test/repair/resolve/{REVISION}/weights.bin', 0) == 2, COUNTS
         assert sum(COUNTS.get(f'/test/flux/resolve/{REVISION}/{component}/model.safetensors', 0)
                    for component in ('transformer', 'text_encoder', 'vae')) == 1, COUNTS
         assert not any(repo in path for path in COUNTS for repo in ('Qwen-Image-2.1', 'RelayVSR')), COUNTS
