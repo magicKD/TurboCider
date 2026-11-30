@@ -250,10 +250,11 @@ final class NativeJobStore: ObservableObject {
     @Published private var historyStorageError: String? {
         didSet { if historyStorageError != oldValue { startGenerationQueue() } }
     }
+    @Published private var publishedImageSaveError: String?
     @Published private var cancellationSaveFailure: (jobID: UUID, message: String)?
     @Published private var queuedCancellationSaveFailures: [UUID: String] = [:]
     var storageError: String? {
-        historyStorageError ?? cancellationSaveFailure?.message ?? queuedCancellationSaveFailures.values.first
+        historyStorageError ?? publishedImageSaveError ?? cancellationSaveFailure?.message ?? queuedCancellationSaveFailures.values.first
     }
     private(set) var retainedResultsError: String?
     @Published private(set) var sessionState = "未加载"
@@ -365,13 +366,7 @@ final class NativeJobStore: ObservableObject {
                         }
                     }
                     if jobs[i].state == "finalizing" {
-                        do {
-                            guard let result = jobs[i].resultJSON else { throw NativeFailure(message: "Missing image finalization receipt") }
-                            try ImageOutputTransaction.recover(request: jobs[i].request, result: Data(result.utf8))
-                            jobs[i].state = "succeeded"; jobs[i].phase = "complete"; jobs[i].error = nil
-                        } catch {
-                            jobs[i].state = "failed"; jobs[i].error = error.localizedDescription
-                        }
+                        recoverFinalizingImage(at: i)
                     } else {
                         finishRecoveredJob(at: i, interruptedMessage: "上次运行已中断，可复用参数重新生成。")
                     }
@@ -405,6 +400,7 @@ final class NativeJobStore: ObservableObject {
     func refreshWorkerCleanup() async {
         guard workerCleanupPending, !workerRecoveryReadFailed else { return }
         guard await NativeProcessRunner.shared.pollCleanup(), workerCleanupPending else { return }
+        let finalizing = jobs.enumerated().filter { $0.element.state == "finalizing" }
         var stagingError: String?
         do {
             for i in jobs.indices where jobs[i].state == "cleanup_pending" {
@@ -420,7 +416,11 @@ final class NativeJobStore: ObservableObject {
                     stagingError = stagingError ?? message
                 }
             }
+            for (index, _) in finalizing {
+                recoverFinalizingImage(at: index)
+            }
             try persist()
+            publishedImageSaveError = nil
             historyStorageError = stagingError
             workerCleanupPending = jobs.contains { $0.state == "cleanup_pending" }
             busy = workerCleanupPending
@@ -429,7 +429,28 @@ final class NativeJobStore: ObservableObject {
             if !workerCleanupPending, jobs.contains(where: { $0.runtimeWorker != nil }) {
                 await trimRuntimeProgramsAfterExit()
             }
-        } catch { historyStorageError = error.localizedDescription }
+        } catch {
+            for (index, job) in finalizing { jobs[index] = job }
+            if publishedImageSaveError != nil { publishedImageSaveError = error.localizedDescription }
+            else { historyStorageError = error.localizedDescription }
+        }
+    }
+
+    private func recoverFinalizingImage(at index: Int) {
+        do {
+            guard let result = jobs[index].resultJSON else { throw NativeFailure(message: "Missing image finalization receipt") }
+            try ImageOutputTransaction.recover(request: jobs[index].request, result: Data(result.utf8))
+            jobs[index].state = "succeeded"; jobs[index].phase = "complete"; jobs[index].error = nil
+        } catch {
+            jobs[index].state = "failed"; jobs[index].error = error.localizedDescription
+        }
+    }
+
+    private func deferPublishedImageSave(at index: Int, error: Error) {
+        // The finalizing receipt was saved before publishing the verified image.
+        jobs[index].state = "finalizing"
+        publishedImageSaveError = error.localizedDescription
+        workerCleanupPending = true
     }
 
     private func finishRecoveredJob(at index: Int, interruptedMessage: String) {
@@ -934,7 +955,7 @@ final class NativeJobStore: ObservableObject {
         _ = try ImageUpscaler.dimensions(source, scale: 2)
         activeID = jobID
         busy = true; cancelRequested = false
-        defer { activeID = nil; upscaleTask = nil; busy = false }
+        defer { activeID = nil; upscaleTask = nil; busy = workerCleanupPending }
         if let engine { _ = try await engine.unload(); self.engine = nil; loadedPath = nil; loadedModelID = nil }
         if cancelRequested { throw CancellationError() }
         let modelInfo = try await prepareUpscaleModel(modelURL, compute: compute, warmup: false)
@@ -992,13 +1013,17 @@ final class NativeJobStore: ObservableObject {
             return jobs[i]
         } catch {
             if let i = jobs.firstIndex(where: { $0.id == id }) {
-                jobs[i].state = transaction.published ? "finalizing" : error is CancellationError ? "cancelled" : "failed"
                 jobs[i].error = error.localizedDescription
                 jobs[i].elapsed = Self.seconds(start.duration(to: .now))
-                if !transaction.published { transaction.discardRecovery() }
-                do { try persist() } catch { historyStorageError = error.localizedDescription }
+                if transaction.published {
+                    deferPublishedImageSave(at: i, error: error)
+                } else {
+                    jobs[i].state = error is CancellationError ? "cancelled" : "failed"
+                    transaction.discardRecovery()
+                    do { try persist() } catch { historyStorageError = error.localizedDescription }
+                }
             }
-            sessionState = "超分未完成 · 原图已保留"
+            sessionState = transaction.published ? "图片已发布 · 历史记录待恢复" : "超分未完成 · 原图已保留"
             throw error
         }
     }
@@ -1482,10 +1507,7 @@ final class NativeJobStore: ObservableObject {
                 jobs[i].elapsed = Self.seconds(start.duration(to: .now))
                 jobs[i].error = failure.localizedDescription
                 if imageTransaction?.published == true {
-                    // The finalizing receipt is already durable. Do not turn a
-                    // published image into a failed/cancelled job if final save fails.
-                    jobs[i].state = "finalizing"
-                    historyStorageError = failure.localizedDescription
+                    deferPublishedImageSave(at: i, error: failure)
                 } else if workerCleanupPending {
                     imageTransaction?.retainForWorkerCleanup()
                     jobs[i].state = "cleanup_pending"

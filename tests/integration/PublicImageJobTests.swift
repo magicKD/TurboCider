@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ImageIO
+import Combine
 
 /// Fake worker tests cover App transactions/recovery, not native qualification.
 enum PublicImageJobTests {
@@ -222,6 +223,67 @@ enum PublicImageJobTests {
         try check(cancelledRecord?.state == "cancelled" && cancelledRecord?.publicStreamingResolutionJSON == nil && !fm.fileExists(atPath: pendingRequest.output),
                   "Cancelled queued job inherited the active worker resolution or output")
         print("PASS: enqueue and cancel while a fake worker runs preserve each job's result and durable exit metadata")
+
+        let finalizing = NativeJobStore(directory: root.appendingPathComponent("published-result-save-retry"), workerExecutable: gatedWorker)
+        let publishedRequest = request(finalizing)
+        let publishingTask = Task { try await finalizing.generateInQueue(modelURL: root, request: publishedRequest,
+            streamingRequest: NativeRequestV2(legacy: publishedRequest, targetBytes: 10 << 30)) }
+        let (publishingJob, publishGate) = try await waitForGatedWorker(finalizing)
+        var laterRequest = publishedRequest
+        laterRequest.output = finalizing.directory.appendingPathComponent("outputs/next.png").path
+        let waitingRequest = laterRequest
+        let waitingTask = Task { try await finalizing.generateInQueue(modelURL: root, request: waitingRequest,
+            streamingRequest: NativeRequestV2(legacy: waitingRequest, targetBytes: 10 << 30)) }
+        for _ in 0..<200 where !finalizing.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
+        guard let waitingID = finalizing.jobs.first(where: { $0.state == "queued" })?.id else {
+            throw NativeFailure(message: "Waiting caller did not enter the publication recovery fixture")
+        }
+        let publishedHistory = finalizing.directory.appendingPathComponent("jobs.json")
+        let publishedFile = URL(fileURLWithPath: publishedRequest.output)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: publishedHistory.path) }
+        var lockedAfterPublish = false
+        var lockError: Error?
+        let observer = finalizing.$jobs.sink { jobs in
+            guard !lockedAfterPublish, lockError == nil, jobs.first(where: { $0.id == publishingJob.id })?.state == "succeeded" else { return }
+            do {
+                try check(fm.fileExists(atPath: publishedFile.path), "History succeeded before the fixture published its image")
+                try fm.setAttributes([.immutable: true], ofItemAtPath: publishedHistory.path)
+                lockedAfterPublish = true
+            } catch { lockError = error }
+        }
+        try Data().write(to: publishGate)
+        var publicationSaveError: Error?
+        do { _ = try await publishingTask.value } catch { publicationSaveError = error }
+        observer.cancel()
+        if let lockError { throw lockError }
+        let publishedBytes = try Data(contentsOf: publishedFile)
+        let savedFinalization = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: publishedHistory))
+        try check(lockedAfterPublish && publicationSaveError != nil && publishedBytes == png &&
+                  savedFinalization.first(where: { $0.id == publishingJob.id })?.state == "finalizing",
+                  "The fixture did not preserve a verified, published image and its finalizing receipt")
+        await finalizing.refreshWorkerCleanup()
+        let fencedWhileLocked = finalizing.storageError != nil &&
+            finalizing.jobs.first(where: { $0.id == publishingJob.id })?.state == "finalizing" &&
+            finalizing.jobs.first(where: { $0.id == waitingID })?.state == "queued"
+        try fm.setAttributes([.immutable: false], ofItemAtPath: publishedHistory.path)
+        await finalizing.refreshWorkerCleanup()
+        let recoveredFinalization = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: publishedHistory))
+        let reopenedPublication = finalizing.storageError == nil &&
+            recoveredFinalization.first(where: { $0.id == publishingJob.id })?.state == "succeeded"
+        if !reopenedPublication {
+            try? finalizing.cancelGeneration(waitingID)
+            _ = try? await waitingTask.value
+        }
+        try check(fencedWhileLocked && reopenedPublication,
+                  "Published result could not finish its history save and reopen the queue without an App restart")
+        let recoveredOutput = try Data(contentsOf: publishedFile)
+        let (nextPublished, nextPublishGate) = try await waitForGatedWorker(finalizing)
+        try check(nextPublished.id == waitingID && recoveredOutput == publishedBytes,
+                  "Retry changed the published pixels or restarted the wrong queued job")
+        try Data().write(to: nextPublishGate)
+        let nextPublishedResult = try await waitingTask.value
+        try check(nextPublishedResult.state == "succeeded", "An unaffected caller did not survive the result save retry")
+        print("PASS: a published image can finish its history save in the same App session and resume other queued callers")
 
         let presentation = NativeJobStore(directory: root.appendingPathComponent("desktop-queue-presentation"), workerExecutable: gatedWorker)
         let desktopRequest = request(presentation)
