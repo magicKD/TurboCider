@@ -275,6 +275,19 @@
 
 原始记录在 `build/desktop-first-run-sixteenth.RJEAYCwZ/`、`build/qa-web-catalog-isolation.pC3UsHhM/`、`build/qa-model-checksum-cancel.0GPSPQDu/` 和 `build/qa-worker-stage-cleanup-retry.sCKtpO/`。
 
+## 第十七轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 图片超分切到视频再切回 | 旧解压 App 从空库进入 Real-ESRGAN，输入真实 PNG 的路径。返回图片模式后，路径和预览都被清空。 | 最终解压 App 连续切换两轮，返回时保留图片路径和预览，视频模式仍等待独立的视频输入。手动清空后再切换保持空状态。 |
+| 网页已删除任务记录，随后刷新失败 | Chromium 收到 Mac 确认删除，再让队列获取返回 503。被删任务仍在列表内，删除按钮依然可用。 | 接到删除确认即更新列表，迟到响应不能恢复旧记录。失败的删除请求可重试，其它记录和该任务已生成的作品仍可查看。68 项 Chromium 工作流通过。 |
+| 多个旧任务的暂存文件需要清理 | 两个实际暂存 PNG 被锁定，只解锁第二个时，第一个文件的错误让第二个任务的恢复也无法保存。 | 可清理的任务独立结算并持久化。仍有暂存文件被锁定时暂停接单。全部解锁后恢复接单，下一项模拟任务完成。 |
+| 模型组件目录出现同名但类型错误的条目 | 真实模型助手把普通文件识别为 FLUX 的组件目录，或让占用权重文件名的目录挡住 Z-Image 和 Qwen 的可用文件。 | 按组件要求区分文件与目录，仍接受有效符号链接。真实 CLI 探针通过，原生组件回归每轮 77 项断言，连续通过三轮。 |
+
+空模型库的桌面实例验证了缺模型时超分按钮禁用、任务页显示 0 项运行和排队、磁盘无新任务和产物，测试 PNG 摘要一致。本轮未下载或运行模型。74 项仓库测试、68 项 Chromium 工作流、WebKit 内嵌应用和无模型工作进程回归通过。最终 ZIP 普通解压后通过严格验签、五项无模型自检和包内组件探针。临时签名包仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-seventeenth.XiKtKfur/`、`build/qa-web-record-delete.4wUUXywK/`、`build/qa-multiple-stage-cleanup.mtAuGf/` 和 `build/qa-component-file-types.Ox4jt1CU/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
