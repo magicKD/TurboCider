@@ -126,8 +126,20 @@ struct MiniAppTests {
         try require(!MiniAppPackage.validPath("../asset.png") && !MiniAppPackage.validPath("a/%2E%2E") &&
                     !MiniAppPackage.validPath("a//b") && MiniAppPackage.validPath("assets/one.png"), "Package path guard")
         try runtime.install(example)
+        let packageDirectory = directory.appendingPathComponent("mini-apps/packages")
+        let note = Data("unrelated directory entry".utf8)
+        let invalidArchive = Data("invalid archive".utf8)
+        for index in 0..<33 {
+            try note.write(to: packageDirectory.appendingPathComponent("00-note-\(index).txt"))
+            try invalidArchive.write(to: packageDirectory.appendingPathComponent("01-corrupt-\(index).tcapp"))
+        }
         let repeated = MiniAppRuntime(store: store, studio: studio, builtIn: root)
-        try require(repeated.package(example.id)?.digest == example.digest, "Installed bundle must survive restart")
+        try require(repeated.package(example.id)?.digest == example.digest,
+                    "Unrelated files and damaged archives hid a valid installed app after restart")
+        try require(repeated.packages.count == 2 && repeated.message?.contains("未能载入") == true &&
+                    (try Data(contentsOf: packageDirectory.appendingPathComponent("00-note-0.txt"))) == note &&
+                    (try Data(contentsOf: packageDirectory.appendingPathComponent("01-corrupt-0.tcapp"))) == invalidArchive,
+                    "App inventory removed outside files or suppressed a damaged archive")
         let modelPath = ProcessInfo.processInfo.environment["TURBOCIDER_MINI_APP_TEST_MODEL"]
         if let modelPath { studio.draft.modelPaths[Qwen21Installation.modelID] = modelPath }
         else {

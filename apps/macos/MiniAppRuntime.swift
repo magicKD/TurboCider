@@ -193,6 +193,7 @@ final class MiniAppRuntime: ObservableObject {
     private var panelActive = false
     private var workbenchPreference = WorkbenchPreference()
     private var modelPreference: URL { root.appendingPathComponent("people-workbench-model.json") }
+    private static let maxCommunityPackages = 32
 
     init(store: NativeJobStore, studio: StudioState, builtIn: URL?, materials: PeopleStudioMaterials? = nil) {
         self.store = store
@@ -205,13 +206,16 @@ final class MiniAppRuntime: ObservableObject {
             catch { message = "无法载入人物工作室。\(error.localizedDescription)" }
         }
         if let files = try? FileManager.default.contentsOfDirectory(at: appsFolder, includingPropertiesForKeys: nil) {
-            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).prefix(32) where file.pathExtension == "tcapp" {
+            var loaded = 0
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where file.pathExtension == "tcapp" {
+                guard loaded < Self.maxCommunityPackages else { break }
                 do {
                     let package = try MiniAppPackage(source: file)
                     guard file.deletingPathExtension().lastPathComponent == package.id else {
                         throw Failure("invalidPackage", "已安装应用 ID 与文件名不一致。")
                     }
                     packages.append(package)
+                    loaded += 1
                 } catch { message = "有社区应用未能载入。\(error.localizedDescription)" }
             }
         }
@@ -227,7 +231,7 @@ final class MiniAppRuntime: ObservableObject {
 
     func install(_ package: MiniAppPackage) throws {
         guard !package.builtIn, let archive = package.archiveData,
-              self.package(package.id) != nil || packages.filter({ !$0.builtIn }).count < 32 else {
+              self.package(package.id) != nil || packages.filter({ !$0.builtIn }).count < Self.maxCommunityPackages else {
             throw Failure("installLimit", "已达到社区应用安装数量上限。")
         }
         try FileManager.default.createDirectory(at: appsFolder, withIntermediateDirectories: true)
