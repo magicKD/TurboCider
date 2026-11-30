@@ -29,7 +29,7 @@
     ltxBackend: [['auto', '自动'], ['c_metal', 'C / Metal'], ['cpp_mlx', 'C++ / MLX']],
     ltxSpeed: [['quality', '画质优先'], ['sol', 'Sol 近似'], ['fast_approx', '快速近似']]
   };
-  let catalog, apps = [], jobs = [], library = { uploads: [], outputs: [] }, devices;
+  let catalog, jobs = [], library = { uploads: [], outputs: [] }, devices;
   let drafts = {}, page = 'create', templateID, activeDraft, form, canvasTask, previewKey, hideRecentPreview = false;
   let refreshComposerSubmission;
   const savedDraftVersions = new Map();
@@ -37,6 +37,7 @@
   let jobTabsKey, jobOptionsKey, jobEmptyKey;
   const jobRows = new Map();
   let jobRequest = 0, queueReply = 0, jobReply = 0;
+  let appsRequest = 0;
   let libraryFilters = { own: 'all', host: 'all' }, libraryScopeVersion = 0, libraryRequest = 0;
   let pickerVersion = 0;
   let timer, pollBusy = false, busyToken, catalogPromise, catalogWorkspace, scopeVersion = 0;
@@ -1629,10 +1630,15 @@
   }
 
   async function renderApps() {
-    const current = getSession()?.workspace;
-    const available = await api('/api/apps');
-    if (page !== 'apps' || getSession()?.workspace !== current) return;
-    apps = available;
+    const workspace = getSession()?.workspace, request = ++appsRequest;
+    const isCurrent = () => page === 'apps' && getSession()?.workspace === workspace && request === appsRequest;
+    let apps;
+    try { apps = await api('/api/apps'); }
+    catch (error) {
+      if (isCurrent()) throw error;
+      return;
+    }
+    if (!isCurrent()) return;
     const admin = getSession()?.canManage === true;
     setChildren($('app-admin'), [admin ? buildFileInput('安装 .tcapp', '.tcapp', async ([file]) => {
       await upload(file, 'app', base + 'host/upload'); await renderApps(); toast('应用已安装。');
@@ -1992,6 +1998,7 @@
     }
     jobs = []; devices = null; catalog = null; canvasTask = null; hideRecentPreview = false; busyToken = null;
     jobScope = libraryScope = 'own'; jobFilter = 'all'; scopeVersion++;
+    appsRequest++;
     jobRows.clear(); $('job-list').replaceChildren();
     jobTabsKey = jobOptionsKey = jobEmptyKey = null; updateSettings = null;
     libraryFilters = { own: 'all', host: 'all' };

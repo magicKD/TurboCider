@@ -23,7 +23,7 @@ after(async () => { await browser?.close(); });
 
 async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResults, uploads = [own],
   additionalCatalog = catalog, readCatalog, readLibrary, readJobs, reuse, prepare, hostCommand,
-  readSession, readDevice, uploadMedia, requestModel, removeUpload, submit, submitResult, context } = {}) {
+  readSession, readDevice, readApps, uploadMedia, requestModel, removeUpload, submit, submitResult, context } = {}) {
   const page = context ? await context.newPage() : await browser.newPage({ viewport: { width: 1280, height: 900 } });
   t.after(() => page.close());
   page.setDefaultTimeout(3500);
@@ -32,6 +32,7 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
     switch (url.pathname) {
       case '/api/session':
         return route.fulfill({ json: readSession?.() ?? { state: 'ready', workspace: 'client-workflows', canManage: true } });
+      case '/api/apps': return route.fulfill({ json: await readApps?.() ?? [] });
       case '/api/studio/catalog': return route.fulfill({ json: readCatalog?.() ?? additionalCatalog });
       case '/api/studio/jobs':
         return route.fulfill({ json: readJobs?.(url) ?? { items: [job], busy: false, queued: 0 } });
@@ -315,6 +316,37 @@ test('task progress updates keep mounted history rows and keyboard focus', async
   const observed = await page.evaluate(() => ({ mounted: window.rowsBeforeProgress.filter(row => row.isConnected).length,
     focus: document.activeElement.matches('#job-list button') ? document.activeElement.textContent : document.activeElement.tagName }));
   assert.deepEqual(observed, { mounted: 121, focus: '复用设置' });
+});
+
+test('a delayed app list cannot bring back a community app removed on the Mac', async t => {
+  const app = { id: 'fixture-app', name: '社区测试应用', url: '/apps/fixture-app/', description: '', permissions: [] };
+  let reads = 0, installed = true, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'apps', {
+    async readApps() {
+      const snapshot = installed ? [app] : [];
+      if (++reads === 2) await pending;
+      return snapshot;
+    },
+    hostCommand(payload) {
+      assert.deepEqual(payload, { action: 'uninstallApp', id: app.id });
+      installed = false;
+    }
+  });
+  const card = page.getByRole('heading', { name: app.name });
+  await card.waitFor();
+  await page.locator('.rail [data-nav=jobs]').click();
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/apps'));
+  await page.locator('.rail [data-nav=apps]').click();
+  const stale = await requested;
+  try {
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, '移除').click();
+    await card.waitFor({ state: 'detached' });
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await card.count(), 0);
 });
 
 test('Web LTX timing shows fixed step and rate with presets and accepts valid custom frames', async t => {
