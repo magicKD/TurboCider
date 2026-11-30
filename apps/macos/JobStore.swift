@@ -502,7 +502,12 @@ final class NativeJobStore: ObservableObject {
     func undoDeleteJob() throws {
         guard !deletedJobs.isEmpty else { return }
         let previous = jobs
-        jobs.append(contentsOf: deletedJobs); jobs.sort { $0.createdAt > $1.createdAt }
+        let queued = previous.filter { $0.state == "queued" }
+        var restored = (previous + deletedJobs).sorted { $0.createdAt > $1.createdAt }
+        let queuedSlots = restored.indices.filter { restored[$0].state == "queued" }
+        // The queue follows admission order, even when the wall clock changes.
+        for (index, job) in zip(queuedSlots, queued) { restored[index] = job }
+        jobs = restored
         do { try persist(); deletedJobs = [] }
         catch { jobs = previous; throw error }
     }

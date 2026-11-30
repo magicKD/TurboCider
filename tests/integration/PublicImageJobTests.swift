@@ -169,9 +169,10 @@ enum PublicImageJobTests {
         catch let error as NativeFailure { try check(!error.message.hasPrefix("Accepted"), error.message) }
         print("PASS: live worker telemetry before exit, fragmented framing and identity/order/size checks; malformed/truncated events block publication")
         let gatedWorker = try worker("gated")
-        func waitForGatedWorker(_ store: NativeJobStore) async throws -> (NativeJob, URL) {
+        func waitForGatedWorker(_ store: NativeJobStore, excluding previousJobID: UUID? = nil) async throws -> (NativeJob, URL) {
             for _ in 0..<200 {
-                if let job = store.activeJob, let worker = job.publicWorker, fm.fileExists(atPath: worker.stagedOutput) {
+                if let job = store.activeJob, job.id != previousJobID,
+                   let worker = job.publicWorker, fm.fileExists(atPath: worker.stagedOutput) {
                     let gate = worker.directory(jobID: job.id, store: store.directory).appendingPathComponent("fixture-release")
                     return (job, gate)
                 }
@@ -288,15 +289,24 @@ enum PublicImageJobTests {
         try check(nextPublishedResult.state == "succeeded", "An unaffected caller did not survive the result save retry")
         print("PASS: a published image can finish its history save in the same App session and resume other queued callers")
 
-        let presentation = NativeJobStore(directory: root.appendingPathComponent("desktop-queue-presentation"), workerExecutable: gatedWorker)
+        let presentationDirectory = root.appendingPathComponent("desktop-queue-presentation")
+        try fm.createDirectory(at: presentationDirectory, withIntermediateDirectories: true)
+        let presentationHistory = presentationDirectory.appendingPathComponent("jobs.json")
+        let oldRequest = NativeRequest(prompt: "old fixture", output: presentationDirectory.appendingPathComponent("old.png").path)
+        let oldJob = NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: 0), request: oldRequest,
+            state: "failed", phase: "failed", completed: 0, total: 1, elapsed: 0)
+        try JSONEncoder().encode([oldJob]).write(to: presentationHistory)
+        let presentation = NativeJobStore(directory: presentationDirectory, workerExecutable: gatedWorker)
         let desktopRequest = request(presentation)
         let desktopTask = Task { try await presentation.generateInQueue(modelURL: root, request: desktopRequest,
             streamingRequest: NativeRequestV2(legacy: desktopRequest, targetBytes: 10 << 30)) }
         let (desktop, _) = try await waitForGatedWorker(presentation)
         var appRequest = desktopRequest
         appRequest.output = presentation.directory.appendingPathComponent("outputs/queued-app.png").path
+        let appIntent = NativeRequestV2(legacy: appRequest, targetBytes: 10 << 30)
         let app = NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: 200), request: appRequest,
             state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0, modelPath: root.path,
+            publicStreamingIntentJSON: String(decoding: try JSONEncoder().encode(appIntent), as: UTF8.self),
             miniAppOrigin: MiniAppJobOrigin(appID: "org.turbocider.queue-fixture", appVersion: "1", appName: "Queue fixture",
                 workflow: "fixture", requestID: UUID(), label: nil, references: []))
         let device = UUID()
@@ -307,11 +317,16 @@ enum PublicImageJobTests {
             state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0, modelPath: root.path,
             publicStreamingIntentJSON: String(decoding: try JSONEncoder().encode(webIntent), as: UTF8.self),
             webOrigin: WebJobOrigin(deviceID: device, requestID: UUID(), digest: "fixture", mediaIDs: [], template: nil, afterJob: nil))
+        var cancelledRequest = desktopRequest
+        cancelledRequest.output = presentation.directory.appendingPathComponent("outputs/queued-cancelled.png").path
+        let queuedToCancel = NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: 300), request: cancelledRequest,
+            state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0, modelPath: root.path)
         do {
             try presentation.enqueueMiniAppJobs([app])
-            try presentation.enqueueGenerationJobs([web])
+            try presentation.enqueueGenerationJobs([web, queuedToCancel])
             let initial = HistoryTaskQueue(jobs: presentation.jobs)
-            try check(initial.active.map(\.id) == [desktop.id] && initial.waiting.map(\.id) == [app.id, web.id] && initial.history.isEmpty,
+            try check(initial.active.map(\.id) == [desktop.id] && initial.waiting.map(\.id) == [app.id, web.id, queuedToCancel.id] &&
+                      initial.history.map(\.id) == [oldJob.id],
                       "Unified queue hid an origin or displayed tasks out of actual FIFO order")
             var browserApp = app
             browserApp.miniAppOrigin?.deviceID = device
@@ -323,40 +338,54 @@ enum PublicImageJobTests {
                       initial.waiting.allSatisfy { HistoryTaskQueue.canCancel($0, activeJobID: activeID) } &&
                       !HistoryTaskQueue.canCancel(desktop, activeJobID: web.id), "Cancellation controls did not follow task identity and state")
 
-            try presentation.cancelGeneration(app.id)
+            try presentation.cancelGeneration(queuedToCancel.id)
             let afterQueuedCancel = HistoryTaskQueue(jobs: presentation.jobs)
             try check(afterQueuedCancel.active.first?.id == desktop.id && afterQueuedCancel.active.first?.state == "running" &&
-                      afterQueuedCancel.waiting.map(\.id) == [web.id] && afterQueuedCancel.history.first?.id == app.id &&
+                      afterQueuedCancel.waiting.map(\.id) == [app.id, web.id] && afterQueuedCancel.history.first?.id == queuedToCancel.id &&
                       afterQueuedCancel.history.first?.state == "cancelled", "Targeted cancellation disturbed another origin or did not renumber the queue")
             try check(afterQueuedCancel.history.allSatisfy { !HistoryTaskQueue.canCancel($0, activeJobID: activeID) },
                       "Cancelled history still offered a cancel action")
 
+            // A clock adjustment can give a later submission an earlier date.
+            try presentation.deleteJob(oldJob.id)
+            try presentation.undoDeleteJob()
+            let restoredOrder = HistoryTaskQueue(jobs: presentation.jobs)
+            let persistedOrder = HistoryTaskQueue(jobs: try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: presentationHistory)))
+            try check(restoredOrder.waiting.map(\.id) == [app.id, web.id] && persistedOrder.waiting.map(\.id) == [app.id, web.id] &&
+                      restoredOrder.history.map(\.id) == [queuedToCancel.id, oldJob.id],
+                      "Undoing unrelated history deletion changed the waiting jobs' admission order")
+
             try presentation.cancelGeneration(desktop.id)
             let duringStop = HistoryTaskQueue(jobs: presentation.jobs)
-            try check(duringStop.active.first?.state == "cancelling" && duringStop.waiting.map(\.id) == [web.id] &&
+            try check(duringStop.active.first?.state == "cancelling" && duringStop.waiting.map(\.id) == [app.id, web.id] &&
                       duringStop.active.allSatisfy { !HistoryTaskQueue.canCancel($0, activeJobID: activeID) },
                       "Stopping the running task also cancelled another row or left its action enabled")
             do { _ = try await desktopTask.value; throw NativeFailure(message: "Running task ignored its exact-row cancellation") }
             catch is CancellationError {}
-            let (next, nextGate) = try await waitForGatedWorker(presentation)
+            let (first, firstGate) = try await waitForGatedWorker(presentation)
+            try check(first.id == app.id, "Undo changed the first admitted worker launch")
+            try Data().write(to: firstGate)
+            let (next, nextGate) = try await waitForGatedWorker(presentation, excluding: first.id)
             try check(next.id == web.id, "The remaining browser task did not run next")
             try Data().write(to: nextGate)
             for _ in 0..<200 where presentation.busy { try await Task.sleep(for: .milliseconds(25)) }
             let recovered = HistoryTaskQueue(jobs: NativeJobStore(directory: presentation.directory).jobs)
             try check(recovered.active.isEmpty && recovered.waiting.isEmpty &&
                       recovered.history.first(where: { $0.id == desktop.id })?.state == "cancelled" &&
-                      recovered.history.first(where: { $0.id == app.id })?.state == "cancelled" &&
+                      recovered.history.first(where: { $0.id == queuedToCancel.id })?.state == "cancelled" &&
+                      recovered.history.first(where: { $0.id == app.id })?.state == "succeeded" &&
                       recovered.history.first(where: { $0.id == web.id })?.state == "succeeded" &&
-                      !fm.fileExists(atPath: appRequest.output) && !fm.fileExists(atPath: desktopRequest.output),
+                      !fm.fileExists(atPath: cancelledRequest.output) && !fm.fileExists(atPath: desktopRequest.output),
                       "Unified queue did not durably settle the targeted rows and preserve browser work")
         } catch {
             try? presentation.cancelGeneration(app.id)
             try? presentation.cancelGeneration(web.id)
+            try? presentation.cancelGeneration(queuedToCancel.id)
             try? presentation.cancelGeneration(desktop.id)
             _ = try? await desktopTask.value
             throw error
         }
-        print("PASS: unified queue shows Mac, embedded app and browser jobs in FIFO order and cancels only the selected rows")
+        print("PASS: unified queue preserves Mac, embedded app and browser FIFO through history undo and exact-row cancellation")
 
         for activeStartedInQueue in [true, false] {
             let folder = root.appendingPathComponent("unwritable-queue-\(activeStartedInQueue)")
