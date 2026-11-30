@@ -208,6 +208,22 @@ import UniformTypeIdentifiers
         try check(apiOnLAN.status == 404, "Programmatic API exposed on Web listener")
         let (phone, phoneID) = try await pair(web, at: url, name: "Phone")
         let (tablet, tabletID) = try await pair(web, at: url, name: "Tablet")
+        let staleCacheDirectory = root.appendingPathComponent("moved-diagnostics")
+        let diagnosticsRegistry = root.appendingPathComponent("diagnostic-directories.json")
+        try Data([23]).write(to: staleCacheDirectory)
+        try JSONEncoder().encode(DiagnosticTensorRegistry(directories: [staleCacheDirectory.path])).write(to: diagnosticsRegistry)
+        setenv("TURBOCIDER_DUMP_CACHE_SETTINGS", diagnosticsRegistry.path, 1)
+        setenv("TURBOCIDER_CACHE_SETTINGS", root.appendingPathComponent("cache-settings.json").path, 1)
+        setenv("TURBOCIDER_LTX_CONDITIONING_CACHE_DIR", root.appendingPathComponent("ltx-conditioning").path, 1)
+        setenv("TURBOCIDER_NATIVE_STATE", root.path, 1)
+        web.setManagement(true, for: tabletID)
+        let cacheRefresh = try await fetch(url, "/api/studio/host", json: ["action": "cacheRefresh"], cookie: tablet)
+        let cacheStatus = try await fetch(url, "/api/studio/device", cookie: tablet)
+        let cacheReport = try cacheStatus.object()
+        try check(cacheRefresh.status == 200 && cacheStatus.status == 200 && cacheReport["cacheEntries"] as? Int == 0 &&
+                  cacheReport["cacheUnavailableRoots"] as? Int == 1 && !cacheStatus.text().contains(staleCacheDirectory.lastPathComponent),
+                  "Web cache statistics lost the unavailable root count or revealed its local path")
+        web.setManagement(false, for: tabletID)
         let appPath = "/apps/\(app.id)/"
         let entry = try await fetch(url, appPath, cookie: phone)
         let isolated = entry.response.value(forHTTPHeaderField: "Cross-Origin-Resource-Policy")

@@ -327,7 +327,11 @@ import UniformTypeIdentifiers
         result["cpu"] = monitor.cpuPercent
         result["gpu"] = monitor.gpuPercent
         result["resident"] = monitor.residentBytes
-        if let report = cache.report { result["cacheBytes"] = report.bytes; result["cacheEntries"] = report.entries.count }
+        if let report = cache.report {
+            result["cacheBytes"] = report.bytes
+            result["cacheEntries"] = report.entries.count
+            result["cacheUnavailableRoots"] = report.unavailableRoots?.count ?? 0
+        }
         if let event = library.event, library.busy {
             result["transfer"] = ["phase": event.phase, "completed": event.completedBytes, "total": event.totalBytes]
         }

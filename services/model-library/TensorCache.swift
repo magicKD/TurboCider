@@ -32,6 +32,7 @@ struct TensorCacheReport: Codable, Sendable {
     var roots: [String]
     var entries: [TensorCacheEntry]
     var skipped: Int
+    var unavailableRoots: [String]? = nil
     var removedBytes: Int64 = 0
     var removedEntries: Int = 0
     var bytes: Int64 { entries.reduce(0) { $0 + $1.bytes } }
@@ -81,13 +82,29 @@ struct TensorCache {
     func inventory() throws -> TensorCacheReport {
         let fm = FileManager.default
         var report = TensorCacheReport(roots: (roots + diagnosticDirectories).map(\.path), entries: [], skipped: 0)
+        func skipRoot(_ root: URL) {
+            guard report.unavailableRoots?.contains(root.path) != true else { return }
+            report.skipped += 1
+            report.unavailableRoots = (report.unavailableRoots ?? []) + [root.path]
+        }
+        func children(of directory: URL, configuredRoot: URL) throws -> [URL] {
+            do { return try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch let error as CocoaError {
+                if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+                   underlying.domain == NSPOSIXErrorDomain, underlying.code == Int(ENOTDIR) {
+                    skipRoot(configuredRoot)
+                    return []
+                }
+                if error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { return [] }
+                throw error
+            }
+        }
         var seen: Set<String> = []
         for root in roots {
-            guard fm.fileExists(atPath: root.path) else { continue }
             // Canonicalize the configured root once; never follow per-entry links.
             let canonical = root.resolvingSymlinksInPath()
             guard seen.insert(canonical.path).inserted else { continue }
-            for folder in try fm.contentsOfDirectory(at: canonical, includingPropertiesForKeys: nil) {
+            for folder in try children(of: canonical, configuredRoot: root) {
                 try Task.checkCancellation()
                 do { if let value = try entry(folder) { report.entries.append(value) } else { report.skipped += 1 } }
                 catch is CancellationError { throw CancellationError() }
@@ -95,11 +112,10 @@ struct TensorCache {
             }
         }
         for root in diagnosticDirectories {
-            guard fm.fileExists(atPath: root.path) else { continue }
             // Registration records canonical directories. A replacement symlink
             // must not silently enroll files from a different output directory.
-            guard root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else { report.skipped += 1; continue }
-            for file in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            guard root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else { skipRoot(root); continue }
+            for file in try children(of: root, configuredRoot: root) {
                 try Task.checkCancellation()
                 do {
                     if let value = try DiagnosticTensorCache.entry(file), !report.entries.contains(where: { $0.path == value.path }) { report.entries.append(value) }
@@ -128,7 +144,8 @@ struct TensorCache {
             try FileManager.default.removeItem(at: folder)
             report.removedEntries += 1; report.removedBytes += current.bytes
         }
-        let fresh = try inventory(); report.entries = fresh.entries; report.skipped = fresh.skipped
+        let fresh = try inventory()
+        report.entries = fresh.entries; report.skipped = fresh.skipped; report.unavailableRoots = fresh.unavailableRoots
         return report
     }
 }

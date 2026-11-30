@@ -1860,14 +1860,15 @@
       logout.id = 'logout'; identity.append(actions(logout));
     }
     panel.append(summary, services, identity);
-    let days, cacheSize, cacheMessage, editVersion = 0, savedVersion = 0;
+    let days, cacheSize, cacheWarning, cacheMessage, editVersion = 0, savedVersion = 0;
     if (admin) {
       const cache = node('section', null, 'card device-card');
       days = select('_days', [0, 7, 14, 30, 60, 90].map(value => [value, value ? value + ' 天' : '关闭自动清理']), 0);
       days.addEventListener('change', () => { editVersion++; });
       days.setAttribute('aria-label', '张量缓存保留期限');
       cacheSize = node('p', null, 'inline-note'); cacheMessage = node('p', null, 'inline-note');
-      cache.append(node('h2', '张量缓存'), cacheSize,
+      cacheWarning = node('p', null, 'inline-note');
+      cache.append(node('h2', '张量缓存'), cacheSize, cacheWarning,
         actions(days, button('读取统计', action(() => modelCommand('cacheRefresh'))),
           button('保存保留期限', action(async () => {
             const chosen = Number(days.value), version = editVersion;
@@ -1899,6 +1900,9 @@
         const saved = status.cacheDays ?? 0;
         if (editVersion === savedVersion) days.value = saved;
         cacheSize.textContent = (status.cacheEntries ?? '—') + ' 项 · ' + formatBytes(status.cacheBytes);
+        const unavailable = status.cacheUnavailableRoots ?? 0;
+        cacheWarning.hidden = unavailable === 0;
+        cacheWarning.textContent = unavailable ? '已跳过 ' + unavailable + ' 个失效的缓存路径。' : '';
         cacheMessage.textContent = status.cacheMessage || '';
       }
     };

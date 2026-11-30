@@ -14,7 +14,13 @@ struct TensorCacheView: View {
             Text("文本缓存与输出张量").font(.headline)
             if let report = cache.report {
                 Text("\(report.entries.count) 项 · \(ByteCountFormatter.string(fromByteCount: report.bytes, countStyle: .file))").monospacedDigit()
-                if report.skipped > 0 { Text("另有 \(report.skipped) 项不属于已识别格式，保留原位。").font(.caption).foregroundStyle(.secondary) }
+                let unavailableRoots = report.unavailableRoots ?? []
+                let skippedEntries = report.skipped - unavailableRoots.count
+                if skippedEntries > 0 { Text("另有 \(skippedEntries) 项不属于已识别格式，保留原位。").font(.caption).foregroundStyle(.secondary) }
+                if !unavailableRoots.isEmpty {
+                    Text("已跳过失效的缓存路径").font(.caption).foregroundStyle(.secondary)
+                    ForEach(unavailableRoots, id: \.self) { Text($0).font(.caption).textSelection(.enabled) }
+                }
             }
             Picker("自动保留时间", selection: Binding(get: { cache.retentionDays }, set: { days in Task { await cache.retain(days) } })) {
                 Text("不自动清理").tag(0)

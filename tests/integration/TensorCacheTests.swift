@@ -80,6 +80,49 @@ import Darwin
         }
         let forgotten = try DiagnosticTensorRegistry.update(dumps, remove: true)
         try check(forgotten.directories.isEmpty && fm.fileExists(atPath: freshDump.path), "Forgetting deleted files")
+
+        // The cache remains usable when a formerly configured directory is replaced by a file.
+        _ = try DiagnosticTensorRegistry.update(dumps, remove: false)
+        let relocatedDumps = root.appendingPathComponent("relocated-dumps")
+        try fm.moveItem(at: dumps, to: relocatedDumps)
+        let relocated = try DiagnosticTensorRegistry.update(relocatedDumps, remove: false)
+        let replacedCache = root.appendingPathComponent("old-conditioning-cache")
+        let marker = Data([24, 15])
+        try marker.write(to: dumps)
+        try marker.write(to: replacedCache)
+        let eligible = try fixture("f", date: old)
+        let readable = TensorCache(roots: [cacheRoot], diagnosticDirectories: [relocatedDumps])
+        let expected = try readable.inventory()
+        let freshCachePath = root.appendingPathComponent("not-yet-created")
+        let mixed = TensorCache(roots: [replacedCache, cacheRoot, freshCachePath],
+                                diagnosticDirectories: relocated.directories.map { URL(fileURLWithPath: $0) })
+        let mixedInventory = try mixed.inventory()
+        try check(Set(mixedInventory.entries.map(\.path)) == Set(expected.entries.map(\.path)) &&
+                  mixedInventory.skipped == expected.skipped + 2 &&
+                  mixedInventory.unavailableRoots == [replacedCache.path, dumps.path],
+                  "Replaced roots hid healthy entries or were not reported as skipped")
+        let mixedCleaned = try mixed.prune(olderThanDays: 30, now: now, leaseURL: freeLock)
+        try check(mixedCleaned.removedEntries == 1 && !fm.fileExists(atPath: eligible.path) &&
+                  mixedCleaned.unavailableRoots == mixedInventory.unavailableRoots,
+                  "Replaced roots prevented cleanup in the healthy cache")
+        for file in [dumps, replacedCache] {
+            try check(try Data(contentsOf: file) == marker, "Cache cleanup changed a file occupying an old directory")
+        }
+        try check(fm.fileExists(atPath: relocatedDumps.appendingPathComponent(freshDump.lastPathComponent).path),
+                  "Cleanup removed the fresh tensor from the relocated directory")
+        if geteuid() != 0 {
+            let unreadable = root.appendingPathComponent("unreadable-cache")
+            try fm.createDirectory(at: unreadable, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: unreadable.path) }
+            do {
+                _ = try TensorCache(roots: [unreadable]).inventory()
+                throw LibraryFailure(message: "An unreadable cache was silently reported as missing")
+            } catch let error as CocoaError {
+                try check(error.code == .fileReadNoPermission, "Cache inventory lost the permission error")
+            }
+        }
+        print("PASS: files occupying stale cache roots are reported and retain their bytes while healthy roots remain usable")
         print("PASS: tensor retention, manual cleanup, active-runtime exclusion, unknown/media/model preservation, symlink safety, explicit diagnostic registration, nonrecursive age cleanup and forget-without-deletion")
     }
 }

@@ -716,6 +716,20 @@ test('saving cache retention does not overwrite a newer choice equal to the old 
   assert.equal(await days.inputValue(), '30');
 });
 
+test('settings report skipped cache paths alongside healthy inventory and clear the warning after recovery', async t => {
+  let unavailable = 2;
+  const page = await workspace(t, 'settings', {
+    readDevice: () => ({ json: { cacheEntries: 3, cacheBytes: 2048, cacheUnavailableRoots: unavailable } })
+  });
+  const warning = page.getByText('已跳过 2 个失效的缓存路径。', { exact: true });
+  await warning.waitFor();
+  assert.equal(await page.getByText(/^3 项 · /).isVisible(), true);
+  unavailable = 0;
+  await button(page, '刷新状态').click();
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByText(/^3 项 · /).isVisible(), true);
+});
+
 test('a paired guest requests a starter model and continues the same editing draft after installation', async t => {
   let requested, installed = false;
   const base = catalog.models[0];
