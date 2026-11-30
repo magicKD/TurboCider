@@ -30,6 +30,7 @@ import ImageIO
 struct StudioBehaviorTests {
     @MainActor static func main() async throws {
         try verifyMemoryPresentation()
+        try verifyWorkspaceJobStatus()
         if ProcessInfo.processInfo.environment["TURBOCIDER_TEST_MEMORY_PRESENTATION_ONLY"] == "1" { return }
         if ProcessInfo.processInfo.environment["TURBOCIDER_TEST_ACCELERATION_ONLY"] == "1" {
             try await verifyAccelerationRouting()
@@ -892,6 +893,39 @@ struct StudioBehaviorTests {
     }
 
     /// Request/preflight coverage without model loading or AppKit image-provider services.
+    private static func verifyWorkspaceJobStatus() throws {
+        let imageModel = "flux2-klein-4b"
+        let videoModel = "ltx-2.5-distilled"
+        func failedJob(_ model: String, _ operation: String?) -> NativeJob {
+            var request = NativeRequest(prompt: "workspace history fixture", output: "/fixture/output.png")
+            request.model = model; request.operation = operation
+            return NativeJob(id: UUID(), createdAt: Date(), request: request, state: "failed",
+                             phase: "loading", completed: 0, total: 1, elapsed: 1, error: "fixture failure")
+        }
+        var web = failedJob(imageModel, "image.generate")
+        web.webOrigin = WebJobOrigin(deviceID: UUID(), requestID: UUID(), digest: "fixture",
+                                     mediaIDs: [], template: nil, afterJob: nil)
+        var miniApp = failedJob(imageModel, "image.generate")
+        miniApp.miniAppOrigin = MiniAppJobOrigin(appID: "fixture", appVersion: "1", appName: "Fixture",
+                                                workflow: "fixture", requestID: UUID(), label: nil, references: [])
+        var api = failedJob(imageModel, "image.generate")
+        api.automationRequestJSON = "{}"
+        var template = failedJob(imageModel, "image.generate")
+        template.workflowID = "playground.identity"
+        let video = failedJob(videoModel, "video.generate")
+        let edit = failedJob(imageModel, "image.edit")
+        let image = failedJob(imageModel, nil)
+        let jobs = [web, miniApp, api, template, video, edit, image]
+        guard HistoryTaskQueue.latestWorkspaceJob(in: jobs, model: imageModel, operation: "image.generate")?.id == image.id,
+              HistoryTaskQueue.latestWorkspaceJob(in: jobs, model: imageModel, operation: "image.edit")?.id == edit.id,
+              HistoryTaskQueue.latestWorkspaceJob(in: jobs, model: videoModel, operation: "video.generate")?.id == video.id,
+              HistoryTaskQueue.latestWorkspaceJob(in: jobs, model: "qwen-image-2.1", operation: "image.generate") == nil,
+              HistoryTaskQueue(jobs: jobs).history.map(\.id) == jobs.map(\.id) else {
+            throw NativeFailure(message: "The active draft showed a task failure from a different workspace or origin")
+        }
+        print("PASS: creation feedback follows its Mac draft while the queue retains failures from every source")
+    }
+
     @MainActor private static func verifyAccelerationRouting() async throws {
         func check(_ value: Bool, _ message: String) throws {
             guard value else { throw NativeFailure(message: message) }

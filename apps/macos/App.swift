@@ -284,15 +284,13 @@ struct StudioView: View {
             else { page = destination }
         })
     }
-    private var latestCreationJob: NativeJob? {
-        store.jobs.first { $0.request.operation?.hasSuffix(".upscale") != true }
+    private var latestWorkspaceJob: NativeJob? {
+        HistoryTaskQueue.latestWorkspaceJob(in: store.jobs, model: studio.draft.modelID, operation: studio.draft.operation)
     }
     private var statusJob: NativeJob? {
-        if page == .upscale {
-            return store.jobs.first { $0.request.model == studio.draft.modelID && $0.request.operation == studio.draft.operation }
-        }
-        let latestCreation = latestCreationJob
-        return latestCreation?.id == ignoredStatusID ? nil : latestCreation
+        guard page == .studio || page == .upscale else { return nil }
+        let job = latestWorkspaceJob
+        return job?.id == ignoredStatusID ? nil : job
     }
     private var hasDetailedRunStatus: Bool {
         if store.activeJob != nil || store.busy || store.workerCleanupPending || submitting || store.resolvingAcceleration ||
@@ -463,7 +461,7 @@ struct StudioView: View {
         }
         .onChange(of: studio.workspaceResetID) { _, _ in
             focusInput(); annotationAsset = nil; preparationAsset = nil; showingCanvasSizing = false
-            showingRecentResults = false; ignoredStatusID = latestCreationJob?.id
+            showingRecentResults = false; ignoredStatusID = latestWorkspaceJob?.id
             if let source = pendingUpscaleReuseSource {
                 preferredUpscaleModels["image"] = UpscaleModelChoice(rawValue: studio.draft.upscaleVariant.modelID)
                 imageUpscaling = true; upscaleSourcePath = source; pendingUpscaleReuseSource = nil; page = .upscale

@@ -53,6 +53,13 @@ struct HistoryTaskQueue {
     static func canCancel(_ job: NativeJob, activeJobID: UUID?) -> Bool {
         job.state == "queued" || (job.id == activeJobID && ["preparing", "running"].contains(job.state))
     }
+
+    static func latestWorkspaceJob(in jobs: [NativeJob], model: String, operation: String) -> NativeJob? {
+        jobs.first {
+            HistoryTaskSource(job: $0) == .desktop && $0.workflowID == nil &&
+                $0.request.model == model && ($0.request.operation ?? "image.generate") == operation
+        }
+    }
 }
 
 enum HistoryMediaFilter: String, CaseIterable {
