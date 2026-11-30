@@ -464,6 +464,7 @@ import Darwin
     static func run(directory: URL) async throws {
         try await refreshSkipsUnavailableInstallations(directory: directory)
         try await pinnedVAERepairUsesLatest(directory: directory)
+        try await compositionSurvivesIndexFailure(directory: directory)
         let root = directory.appendingPathComponent("fixture-library")
         let a = URL(fileURLWithPath: "/fixture/a.safetensors"), b = URL(fileURLWithPath: "/fixture/b.safetensors")
         // A failed inspection must still drain additions, without concurrent writes.
@@ -565,6 +566,76 @@ import Darwin
         try await switchingRootInvalidatesInspectionState(directory: directory)
         try await importingPathsChecksInstallations(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func compositionSurvivesIndexFailure(directory: URL) async throws {
+        let fm = FileManager.default
+        let base = directory.appendingPathComponent("composition-source")
+        let modelID = "qwen-image-2.1"
+        func writeHeader(_ relative: String, _ shapes: [String: [UInt64]]) throws {
+            var header: [String: Any] = [:]
+            var offset: UInt64 = 0
+            for (key, shape) in shapes.sorted(by: { $0.key < $1.key }) {
+                let size = shape.reduce(2, *)
+                header[key] = ["dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + size]]
+                offset += size
+            }
+            let metadata = try JSONSerialization.data(withJSONObject: header)
+            var length = UInt64(metadata.count).littleEndian
+            var data = withUnsafeBytes(of: &length) { Data($0) }
+            data.append(metadata)
+            let file = base.appendingPathComponent(relative)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(data.count) + offset)
+        }
+        try writeHeader("diffusion_models/qwen_image_2.1_bf16.safetensors", [
+            "img_in.weight": [4096, 64], "txt_in.in_layer.weight": [4096, 4096],
+            "transformer_blocks.31.attn.norm_k.weight": [128], "proj_out.weight": [64, 4096],
+        ])
+        try writeHeader("text_encoders/qwen3vl_8b_bf16.safetensors", [
+            "model.embed_tokens.weight": [151936, 4096], "model.layers.35.self_attn.q_proj.weight": [4096, 4096],
+            "model.visual.patch_embed.proj.weight": [1152, 3, 2, 16, 16],
+        ])
+        try writeHeader("vae/qwen_image_2.1_vae_bf16.safetensors", [
+            "conv2.weight": [64, 64, 1, 1, 1], "decoder.conv1.weight": [1152, 64, 1, 3, 3],
+        ])
+        let tokenizer = base.appendingPathComponent("processor/tokenizer.json")
+        try fm.createDirectory(at: tokenizer.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"model":{"type":"BPE"}}"#.utf8).write(to: tokenizer)
+
+        for cancel in [false, true] {
+            let root = directory.appendingPathComponent(cancel ? "cancelled-composition" : "composition-refresh-error")
+            let helper = Helper()
+            helper.holdCommand = "list"
+            helper.failListOnce = true
+            defer { helper.release() }
+            let controller = ModelLibraryController(root: root, metadataRunner: helper.run)
+            let studio = StudioState(directory: root.appendingPathComponent("studio"), models: [])
+            studio.draft.modelID = modelID
+            studio.draft.modelPaths[modelID] = base.path
+            var completed = false
+            controller.composeComponents(.init(modelID: modelID, basePath: base.path), studio: studio) { completed = true }
+            try await wait("hold refresh after helper composed an installation", timeout: .seconds(10)) { helper.isHeld || !controller.busy }
+            try check(helper.isHeld, "Composition helper did not commit the fixture: \(controller.message ?? "unknown error")")
+            let saved = try LibraryStore(root: root).read().installations
+            try check(saved.count == 1 && saved[0].provider == "local-components", "Fixture composition was not durably registered")
+            let nextPath = directory.appendingPathComponent("newer-draft-model").path
+            if cancel {
+                studio.draft.modelPaths[modelID] = nextPath
+                controller.cancel()
+            }
+            helper.release()
+            try await wait("reconcile a committed composition after refresh failed or was cancelled") { !controller.busy }
+            try check(controller.installations.map(\.id) == saved.map(\.id) && completed,
+                      "A committed component composition disappeared when the index refresh failed or was cancelled")
+            try check(studio.draft.modelPaths[modelID] == (cancel ? nextPath : base.path) &&
+                      controller.message?.contains(cancel ? "已取消" : "fixture index read failed") == true,
+                      "Composition reconciliation changed the wrong draft or lost the refresh outcome")
+        }
+        print("PASS: committed component composition remains visible after a failed or cancelled index refresh")
     }
 
     private static func switchingRootInvalidatesInspectionState(directory: URL) async throws {

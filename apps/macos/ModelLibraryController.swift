@@ -130,8 +130,25 @@ enum LibraryTool {
         perform { [self] in
             let response = try await LibraryTool.run(["compose", "{request}", "--root", root], payload: JSONEncoder().encode(request))
             let item = try LibraryTool.decode(LibraryInstallation.self, from: response)
-            try Task.checkCancellation()
-            try await readIndex()
+            defer { completion() }
+            do {
+                try Task.checkCancellation()
+                try await readIndex()
+                try Task.checkCancellation()
+            } catch {
+                // The helper has already registered this installation. Keep its
+                // confirmed result visible until the rest of the index can refresh.
+                if !installations.contains(where: { $0.id == item.id }) {
+                    installations.append(item)
+                    installationGeneration &+= 1
+                }
+                if Task.isCancelled || error is CancellationError {
+                    cancellationMessage = "组件组合已保存。已取消后续操作，可在本机模型中查看安装。"
+                    throw CancellationError()
+                }
+                message = "组件组合已保存，可在本机模型中选择此安装。模型库刷新失败：\(error.localizedDescription)"
+                return
+            }
             if studio.workspaceResetID == workspace, studio.draft.modelID == originalModelID,
                studio.draft.modelPaths[request.modelID] == originalPath, !studio.imageInputsBusy {
                 studio.selectInstallation(modelID: item.modelID, path: item.path)
@@ -139,7 +156,6 @@ enum LibraryTool {
             } else {
                 message = "组件组合已保存；创作上下文已变化，可在本机模型中选择此安装。"
             }
-            completion()
         }
     }
     private var operation: Task<Void, Never>?
