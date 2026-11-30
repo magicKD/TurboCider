@@ -115,6 +115,24 @@ import Darwin
                   "LoRA target variant was not enforced")
         try check(try store.importLoRA(manifest: manifestFile).id == imported.id, "Same manifest did not deduplicate")
         try check(try fileInfo(managed).st_mode & 0o222 == 0, "Managed LoRA should be read-only")
+        let recordedIndex = try Data(contentsOf: indexFile)
+        let managedFolder = managed.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: managedFolder)
+        let renamedSource = external.appendingPathComponent("renamed-versioned.safetensors")
+        var corruptedSource = adapterBytes
+        corruptedSource[corruptedSource.startIndex] ^= 1
+        try corruptedSource.write(to: renamedSource)
+        try writeManifest(path: renamedSource.lastPathComponent, sha: digest)
+        try rejects { _ = try store.importLoRA(manifest: manifestFile) }
+        try check(try !FileManager.default.fileExists(atPath: managedFolder.path) && Data(contentsOf: indexFile) == recordedIndex,
+                  "Rejected LoRA repair created files or changed the saved registration")
+        try adapterBytes.write(to: renamedSource)
+        let repaired = try store.importLoRA(manifest: manifestFile)
+        try check(try repaired == imported && Data(contentsOf: managed) == adapterBytes && Data(contentsOf: indexFile) == recordedIndex,
+                  "A re-import did not restore the existing LoRA bytes and registration")
+        try check(try fileInfo(managed).st_mode & 0o222 == 0 && Data(contentsOf: importedFile) == adapterBytes,
+                  "LoRA recovery changed file protection or the original source")
+        print("PASS: valid LoRA re-import restores a missing managed copy and preserves its registration and path")
         try writeManifest(path: importedFile.lastPathComponent, sha: digest, strength: 0.5)
         try rejects { _ = try store.importLoRA(manifest: manifestFile) }
         try writeManifest(path: "../versioned.safetensors", sha: digest, version: "2.0.0")

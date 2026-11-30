@@ -252,19 +252,26 @@ struct LibraryStore: Sendable {
         let id = "manifest.\(manifest.id)@\(manifest.version)"
         let lease = try acquireLease(); defer { withExtendedLifetime(lease) {} }
         var index = try read()
+        let existing = index.loras?.first { $0.id == id }
         let destination = try managedDirectory("loras").appendingPathComponent(digest, isDirectory: true)
-        let artifact = destination.appendingPathComponent(source.lastPathComponent)
-        let item = LibraryLoRA(id: id, modelID: manifest.targets[0].modelID, path: artifact.path, name: manifest.name,
+        let artifactName = existing.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? source.lastPathComponent
+        let artifact = destination.appendingPathComponent(artifactName)
+        let item = existing ?? LibraryLoRA(id: id, modelID: manifest.targets[0].modelID, path: artifact.path, name: manifest.name,
             manifestID: manifest.id, version: manifest.version, artifactSHA256: digest, targets: manifest.targets,
             component: manifest.component, defaultStrength: manifest.defaultStrength)
-        if let existing = index.loras?.first(where: { $0.id == id }) {
-            guard existing.artifactSHA256 == digest, existing.targets == item.targets, existing.component == item.component,
-                  existing.defaultStrength == item.defaultStrength, existing.name == item.name,
-                  try Self.sha256(source) == digest else {
-                throw LibraryFailure(message: "这个 LoRA ID 和版本已存在，请为变化后的清单使用新版本。")
+        if let existing {
+            let versionConflict = LibraryFailure(message: "这个 LoRA ID 和版本已存在，请为变化后的清单使用新版本。")
+            guard existing.artifactSHA256 == digest, existing.targets == manifest.targets, existing.component == manifest.component,
+                  existing.defaultStrength == manifest.defaultStrength, existing.name == manifest.name else { throw versionConflict }
+            if FileManager.default.fileExists(atPath: existing.path) {
+                guard try Self.sha256(source) == digest else { throw versionConflict }
+                try existing.verifyArtifact()
+                return existing
             }
-            try existing.verifyArtifact()
-            return existing
+            // Restore the registered file so saved drafts and compatibility metadata remain valid.
+            guard existing.path == artifact.path else {
+                throw LibraryFailure(message: "已登记的 LoRA 路径不属于当前模型库。")
+            }
         }
         let destinationExisted = FileManager.default.fileExists(atPath: destination.path)
         var createdDestination = false
@@ -294,11 +301,13 @@ struct LibraryStore: Sendable {
             try item.verifyArtifact()
             guard try Self.sha256(source) == digest else { throw LibraryFailure(message: "LoRA 权重与清单 SHA-256 不一致。") }
         }
-        index.loras = (index.loras ?? []) + [item]
-        do { try write(index) }
-        catch {
-            if !alreadyPresent { try? FileManager.default.removeItem(at: artifact) }
-            throw error
+        if existing == nil {
+            index.loras = (index.loras ?? []) + [item]
+            do { try write(index) }
+            catch {
+                if !alreadyPresent { try? FileManager.default.removeItem(at: artifact) }
+                throw error
+            }
         }
         published = true
         return item
