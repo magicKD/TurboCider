@@ -2142,7 +2142,9 @@
   }
 
   async function restoreRecord(r) {
+    const version = ++importVersion;
     await init();
+    if (version !== importVersion) return null;
     let inputs = r.inputs;
     const problems = [];
     if (desktop && inputs) {
@@ -2153,6 +2155,7 @@
           if (!ref.sourceCollection || !ref.mediaID) return ref;
           try {
             const image = await window.TurboCider.media.get(ref.mediaID);
+            if (version !== importVersion) return ref;
             const k = A.addLocalItem(ref.sourceCollection, { ...image, name: ref.sourceTitle || image.name });
             return { ...ref, k, ai: 0 };
           } catch { return ref; }
@@ -2163,29 +2166,27 @@
     const savedRefs = [...garments, ...(inputs?.poses || []), ...(inputs?.exprs || []), ...(inputs?.extraRefs || [])].filter(ref => ref.k);
     const personKeys = (inputs?.persons || []).filter(ref => ref.k).map(ref => ref.k);
     try { await A.needKeys([...personKeys, ...savedRefs.map(ref => ref.k)]); } catch { problems.push('部分素材库未能加载'); }
+    if (version !== importVersion) return null;
     if (savedRefs.some(ref => !A.ITEMS[ref.k])) problems.push('部分参考图需重选');
 
     const groups = groupLibraryRefs(savedRefs);
-    W.garments = garments.flatMap(g =>
+    const selectedGarments = garments.flatMap(g =>
       desktop && g.mediaID && !g.k
         ? [{ kind: 'file', tcMediaID: g.mediaID, name: g.name, url: desktop.imageURL(g.mediaID) }]
         : g.blob
-        ? [fileItem(g.blob, g.name)]
+        ? [{ kind: 'file', blob: g.blob, name: g.name }]
         : A.ITEMS[g.k] && A.studioSlot(A.ITEMS[g.k].type) === 'garment'
           ? [libItem(g)]
           : []
     );
-    W.poses = groups.pose;
-    W.exprs = groups.expr;
-    W.extraRefs = groups.extra;
-    W.persons = groups.portrait.map(libPortrait);
+    const persons = groups.portrait.map(libPortrait);
 
     const savedPeople = inputs?.persons || (r.before ? [{}] : []);
     for (const [i, p] of savedPeople.entries()) {
       if (desktop && p.mediaID) {
         try {
           const image = await window.TurboCider.media.get(p.mediaID);
-          W.persons.push({ tcMediaID: image.id, url: image.url, w: image.width, h: image.height, name: image.name });
+          persons.push({ tcMediaID: image.id, url: image.url, w: image.width, h: image.height, name: image.name });
         } catch { problems.push('部分人物照片需重选'); }
         continue;
       }
@@ -2197,9 +2198,15 @@
         const image = await createImageBitmap(blob).catch(() => null);
         if (image) { w = image.width; h = image.height; image.close(); }
       }
-      W.persons.push({ blob, k: p.k, w: w || '?', h: h || '?', url: URL.createObjectURL(blob) });
+      persons.push({ blob, k: p.k, w: w || '?', h: h || '?' });
     }
 
+    if (version !== importVersion) return null;
+    W.garments = selectedGarments.map(ref => ref.blob ? { ...ref, url: URL.createObjectURL(ref.blob) } : ref);
+    W.poses = groups.pose;
+    W.exprs = groups.expr;
+    W.extraRefs = groups.extra;
+    W.persons = persons.map(ref => ref.blob ? { ...ref, url: URL.createObjectURL(ref.blob) } : ref);
     autoMode = false;
     W.mode = r.mode || 'tryon';
     W.pl = inputs?.lang || W.pl;

@@ -1075,10 +1075,26 @@ import UniformTypeIdentifiers
             guard let selected = try installIndex().1.first(where: { $0.id == request.id }) else {
                 throw failure(404, "找不到可用的模型安装。")
             }
+            let libraryRoot = library.root
+            let workspace = studio.workspaceResetID
+            let originalModel = studio.draft.modelID
+            let originalPath = studio.libraryModelPaths[selected.model]
+            let variant = UpscaleVariant.from(modelID: selected.model)
+            let originalUpscaler = studio.draft.upscaleVariant
             let available = await ready(selected)
             try authorize()
-            guard available else { throw failure(404, "找不到可用的模型安装。") }
-            if let variant = UpscaleVariant.from(modelID: selected.model) {
+            guard available else {
+                if let issue = library.inspection(modelID: selected.model, path: selected.path)?.issues.first {
+                    throw failure(404, MiniAppRuntime.redact("无法使用此安装：\(issue.message)"))
+                }
+                throw failure(404, "找不到可用的模型安装。")
+            }
+            guard library.root == libraryRoot, studio.workspaceResetID == workspace, studio.draft.modelID == originalModel,
+                  studio.libraryModelPaths[selected.model] == originalPath,
+                  variant == nil || studio.draft.upscaleVariant == originalUpscaler, !studio.imageInputsBusy else {
+                throw failure(409, "安装已检查；创作配置已变化，请重新选择。")
+            }
+            if let variant {
                 studio.draft.upscaleModelPaths[variant.rawValue] = selected.path
                 studio.selectUpscaleVariant(variant)
                 studio.save()

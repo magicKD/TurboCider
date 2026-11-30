@@ -7,8 +7,8 @@ struct LibrarySettings: Codable, Sendable {
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TurboCider/library-settings.json")
     }
-    static func configure(_ root: URL) throws {
-        guard ProcessInfo.processInfo.environment["TURBOCIDER_MODEL_LIBRARY"] == nil else {
+    @discardableResult static func configure(_ root: URL) throws -> URL {
+        if let override = ProcessInfo.processInfo.environment["TURBOCIDER_MODEL_LIBRARY"], !override.isEmpty {
             throw LibraryFailure(message: "TURBOCIDER_MODEL_LIBRARY overrides saved settings; change that environment variable first.")
         }
         let store = try LibraryStore(root: root)
@@ -17,6 +17,7 @@ struct LibrarySettings: Codable, Sendable {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let lease = try LibraryLease(file.appendingPathExtension("lock")); defer { withExtendedLifetime(lease) {} }
         try JSONEncoder().encode(LibrarySettings(modelRoot: store.root.path)).write(to: file, options: .atomic)
+        return store.root
     }
 }
 

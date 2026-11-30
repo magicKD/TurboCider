@@ -263,6 +263,7 @@
     if (!r || !window.WB) return;
     try {
       const missing = await WB.restoreRecord(r);
+      if (missing === null) return;
       A.lbClose();
       await A.setTab('studio');
       toast(['已载入历史提示词和可用参考图', ...missing].join('；'));

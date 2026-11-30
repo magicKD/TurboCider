@@ -1379,10 +1379,18 @@ struct StudioBehaviorTests {
         try Data([0]).write(to: second)
         studio.addLoRA(second.path)
         let secondID = studio.draft.loras.last!.id
-        try check(studio.draft.loras.count == 2 && studio.draft.qwen21TurboSummary == nil && studio.draft.steps == 40,
-                  "Multiple active adapters were advertised as a supported Turbo configuration")
+        try check(studio.draft.loras.count == 2 && studio.draft.activeLoRAs.map(\.id) == [secondID] &&
+                  studio.draft.qwen21TurboSummary == "Turbo · 6 步" && studio.draft.steps == 6,
+                  "Adding a second Turbo adapter did not switch the sole active adapter")
+        let switched = try studio.draft.request(output: root.appendingPathComponent("unused-other-turbo.png"))
+        try check(switched.loras?.map(\.path) == [second.path] && switched.steps == 6,
+                  "The switched request did not isolate the selected Turbo adapter")
+        var invalid = studio.draft
+        invalid.loras[0].enabled = true
+        try check(invalid.activeLoRAs.count == 2 && invalid.qwen21TurboSummary == nil,
+                  "A legacy draft with two active adapters was advertised as a supported Turbo configuration")
         do {
-            try studio.draft.validate()
+            try invalid.validate()
             throw NativeFailure(message: "Multiple Turbo adapters unexpectedly validated")
         } catch {
             let reason = error.localizedDescription
@@ -1390,6 +1398,9 @@ struct StudioBehaviorTests {
             try check(reason.contains("适配器") && explainsIsolation,
                       "Multiple adapters lost their actionable validation reason: \(reason)")
         }
+        studio.setLoRAEnabled(id, enabled: true)
+        try check(studio.draft.activeLoRAs.map(\.id) == [id] && studio.draft.steps == 6,
+                  "Re-enabling the first Turbo adapter left a second adapter active or lost the Turbo schedule")
         studio.removeLoRA(secondID)
         try check(studio.draft.loras.count == 1 && studio.draft.loras[0].id == id && studio.draft.steps == 6,
                   "Removing an extra adapter did not restore the single-adapter Turbo configuration")

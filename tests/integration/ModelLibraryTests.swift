@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 @main struct ModelLibraryTests {
     @MainActor static func main() async throws {
@@ -7,6 +8,33 @@ import Foundation
         }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("tc-model-switch-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
+        let restoredPaths = directory.appendingPathComponent("model-path-restore")
+        try FileManager.default.createDirectory(at: restoredPaths, withIntermediateDirectories: true)
+        let savedPath = restoredPaths.appendingPathComponent("studio-draft.json")
+        let legacyPath = directory.appendingPathComponent("legacy-flux").path
+        let fluxPath = directory.appendingPathComponent("registered-flux").path
+        let previousFlux = getenv("TURBOCIDER_FLUX_MODEL").map { String(cString: $0) }
+        setenv("TURBOCIDER_FLUX_MODEL", legacyPath, 1)
+        defer {
+            if let previousFlux { setenv("TURBOCIDER_FLUX_MODEL", previousFlux, 1) }
+            else { unsetenv("TURBOCIDER_FLUX_MODEL") }
+        }
+        var savedDraft = StudioDraft()
+        savedDraft.modelID = "z-image-turbo"
+        savedDraft.modelPaths["flux2-klein-4b"] = fluxPath
+        try JSONEncoder().encode(savedDraft).write(to: savedPath)
+        try check(StudioState(directory: restoredPaths, models: []).draft.modelPaths["flux2-klein-4b"] == fluxPath,
+                  "Relaunch with an unconfigured active model replaced the saved FLUX installation")
+        savedDraft.modelPaths["flux2-klein-4b"] = ""
+        try JSONEncoder().encode(savedDraft).write(to: savedPath)
+        try check(StudioState(directory: restoredPaths, models: []).draft.modelPaths["flux2-klein-4b"] == "",
+                  "Relaunch restored a removed FLUX installation from legacy settings")
+        savedDraft.modelPaths["flux2-klein-4b"] = nil
+        savedDraft.modelPaths["z-image-turbo"] = directory.appendingPathComponent("registered-z-image").path
+        try JSONEncoder().encode(savedDraft).write(to: savedPath)
+        try check(StudioState(directory: restoredPaths, models: []).draft.modelPaths["flux2-klein-4b"] == legacyPath,
+                  "Legacy FLUX installation was not migrated when another model was configured")
+        print("PASS: persisted model path, explicit removal and legacy migration across relaunch")
         try await ModelLibraryRegistrationRegression.run(directory: directory)
         let scanRoot = directory.appendingPathComponent("scan-fixture")
         for (index, folder) in ["lora", "loras", "split_files/lora", "models/loras"].enumerated() {
@@ -198,6 +226,7 @@ import Foundation
         var indexes: [String: LibraryIndex] = [:]
         var holdCommand: String?
         var failInspection = false
+        var incompletePaths = Set<String>()
         var failPaths = Set<String>()
         var failListOnce = false
         var maximumConcurrentCalls = 0
@@ -224,7 +253,11 @@ import Foundation
                 return try response(LibraryComponentInventory(modelID: arguments[1], path: arguments[2], supported: true, detail: "fixture", components: []))
             case "inspect":
                 if failInspection { throw NativeFailure(message: "fixture inspection failed") }
-                return try response(InstallationInspection(modelID: arguments[1], path: arguments[2]))
+                var report = InstallationInspection(modelID: arguments[1], path: URL(fileURLWithPath: arguments[2]).standardizedFileURL.path)
+                if incompletePaths.contains(arguments[2]) {
+                    report.issues = [.init(code: "missing_component", path: "fake.safetensors", message: "fixture model file missing")]
+                }
+                return try response(report)
             case "configure":
                 return try response(["root": arguments[1]])
             case "register-lora":
@@ -359,8 +392,54 @@ import Foundation
         try await wait("manual component retry") { !componentController.busy }
         try check(componentController.components(modelID: "qwen-image-2.1", path: "/fixture/qwen")?.supported == true && componentController.componentError(modelID: "qwen-image-2.1", path: "/fixture/qwen") == nil,
                   "Manual component retry did not clear cancellation state")
+        try await managedInstallationSelection(directory: directory)
         try await aneSelection(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func managedInstallationSelection(directory: URL) async throws {
+        let modelID = "qwen-image-2.1"
+        let root = directory.appendingPathComponent("managed-selection-library")
+        let path = root.appendingPathComponent("fixture-installation").path
+        let installation = LibraryInstallation(id: "fixture", modelID: modelID, name: "Fixture", path: path,
+            managed: true, repository: "fixture/model", components: [:], createdAt: Date())
+        let helper = Helper()
+        defer { helper.release() }
+        helper.indexes[root.path] = LibraryIndex(installations: [installation])
+        helper.incompletePaths.insert(path)
+        let studio = StudioState(directory: directory.appendingPathComponent("managed-selection-draft"), models: [])
+        let controller = ModelLibraryController(root: root, metadataRunner: helper.run)
+        controller.configure(root: root, studio: studio)
+        try await wait("load managed registrations") { !controller.busy }
+        try check(controller.inspection(modelID: modelID, path: path) == nil, "Reopened library fixture already has an inspection")
+        var selected = false
+        controller.useInstallation(modelID: modelID, path: path, studio: studio) { selected = true }
+        try await wait("inspect managed installation") { !controller.busy }
+        try check(!selected && controller.message?.contains("fixture model file missing") == true,
+                  "A partial download was selectable without a cached inspection after reopening the library")
+
+        helper.incompletePaths.remove(path)
+        helper.holdCommand = "inspect"
+        controller.useInstallation(modelID: modelID, path: path, studio: studio) { selected = true }
+        try await wait("hold managed reinspection") { helper.isHeld }
+        controller.cancel(); helper.release()
+        try await wait("cancel managed reinspection") { !controller.busy }
+        try check(!selected, "Cancelled installation inspection changed the active selection")
+
+        helper.holdCommand = "inspect"
+        controller.useInstallation(modelID: modelID, path: path, studio: studio) { selected = true }
+        try await wait("hold installation reinspection for model switch") { helper.isHeld }
+        studio.draft.modelID = "z-image-turbo"
+        helper.release()
+        try await wait("discard stale installation selection") { !controller.busy }
+        try check(!selected && controller.message?.contains("已变化") == true,
+                  "Late inspection selected a model after the user changed the creation context")
+
+        controller.useInstallation(modelID: modelID, path: path, studio: studio) { selected = true }
+        try await wait("select repaired managed installation") { !controller.busy }
+        try check(selected && controller.inspection(modelID: modelID, path: path)?.status == "files_present",
+                  "Manual retry after repairing files did not select the installation")
+        print("PASS: managed installation activation reinspects partial and repaired files, handles cancellation and preserves a newer model selection")
     }
 
     private static func aneSelection(directory: URL) async throws {

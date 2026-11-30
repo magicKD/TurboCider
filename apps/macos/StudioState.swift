@@ -1400,8 +1400,9 @@ actor StudioAssetImporter {
     func importFile(_ url: URL) throws -> StudioAsset {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw NativeFailure(message: "无法读取图片：\(url.lastPathComponent)") }
-        return try stage(source: source, name: url.lastPathComponent, sourceURL: url, data: nil)
+        let sourceURL = url.resolvingSymlinksInPath()
+        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw NativeFailure(message: "无法读取图片：\(url.lastPathComponent)") }
+        return try stage(source: source, name: url.lastPathComponent, sourceURL: sourceURL, data: nil)
     }
     func importData(_ data: Data) throws -> StudioAsset {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw NativeFailure(message: "剪贴板不包含可解码的图片。") }
@@ -1411,9 +1412,10 @@ actor StudioAssetImporter {
         guard url.isFileURL else { throw NativeFailure(message: "请选择或拖入本地视频文件。") }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let sourceURL = url.resolvingSymlinksInPath()
         let restrictions: [String: Any]? = selfContained
             ? [AVURLAssetReferenceRestrictionsKey: NSNumber(value: AVAssetReferenceRestrictions.forbidAll.rawValue)] : nil
-        let asset = AVURLAsset(url: url, options: restrictions)
+        let asset = AVURLAsset(url: sourceURL, options: restrictions)
         if selfContained {
             for track in try await asset.load(.tracks) {
                 guard try await track.load(.isSelfContained) else {
@@ -1458,11 +1460,11 @@ actor StudioAssetImporter {
         let fps = rate > 0 && rate <= 120 ? Int(rate.rounded()) : nil
         let frameCount = frameEstimate >= 1 && frameEstimate < Double(Int32.max) ? Int(frameEstimate.rounded()) : nil
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let ext = url.pathExtension.isEmpty ? "mp4" : url.pathExtension
+        let ext = sourceURL.pathExtension.isEmpty ? "mp4" : sourceURL.pathExtension
         let target = directory.appendingPathComponent("\(UUID().uuidString).\(ext)")
         do {
             try Task.checkCancellation()
-            try FileManager.default.copyItem(at: url, to: target)
+            try FileManager.default.copyItem(at: sourceURL, to: target)
             try Task.checkCancellation()
         } catch {
             try? FileManager.default.removeItem(at: target)
@@ -1689,6 +1691,7 @@ final class StudioState: ObservableObject {
     private let preservedHistoryFile: URL
     private var preservedHistoryReadError: Error?
     private var creationDraft: StudioDraft?
+    private var unreadableDrafts: Set<URL> = []
     private var qwenEditOptimizations: [String: QwenEditOptimization] = [:]
     private var qwenEditOptimizationsDirty = false
     private var changingInstallation = false
@@ -1733,16 +1736,17 @@ final class StudioState: ObservableObject {
         creationFile = directory.appendingPathComponent("creation-draft.json")
         qwenEditOptimizationsFile = directory.appendingPathComponent("qwen-edit-optimizations.json")
         preservedHistoryFile = directory.appendingPathComponent("preserved-history-drafts.json")
-        creationDraft = (try? Data(contentsOf: creationFile)).flatMap { try? JSONDecoder().decode(StudioDraft.self, from: $0) }
         importer = StudioAssetImporter(directory: directory.appendingPathComponent("inputs"))
         if FileManager.default.fileExists(atPath: preservedHistoryFile.path) {
             do { preservedHistoryDrafts = try JSONDecoder().decode([PreservedHistoryDraft].self, from: Data(contentsOf: preservedHistoryFile)) }
             catch { preservedHistoryReadError = error; message = "无法读取保留的草稿。\(error.localizedDescription)" }
         }
+        creationDraft = readDraft(at: creationFile)
         creationDraft?.normalizeLTXTiming()
-        if FileManager.default.fileExists(atPath: file.path) {
-            do { draft = try JSONDecoder().decode(StudioDraft.self, from: Data(contentsOf: file)) }
-            catch { message = "无法恢复草稿：\(error.localizedDescription)" }
+        if let active = readDraft(at: file) {
+            draft = active
+        } else if let creationDraft, isCreationDraft(creationDraft) {
+            draft = creationDraft
         }
         if let data = try? Data(contentsOf: qwenEditOptimizationsFile),
            let records = try? JSONDecoder().decode([String: QwenEditOptimization].self, from: data) {
@@ -1772,10 +1776,10 @@ final class StudioState: ObservableObject {
             configuration.policy = "gpu"; configuration.automaticVersion = 1; draft.acceleration = configuration
         }
         if draft.ltxStreamingDefaultVersion < 1 { draft.applyLTXStreamingDefault() }
-        if draft.modelPath.isEmpty {
+        if draft.modelPaths["flux2-klein-4b"] == nil {
             draft.modelPaths["flux2-klein-4b"] = ProcessInfo.processInfo.environment["TURBOCIDER_FLUX_MODEL"]
                 ?? UserDefaults.standard.string(forKey: "modelPath.flux2-klein-4b")
-                ?? UserDefaults.standard.string(forKey: "TurboCiderNativeModelPath") ?? ""
+                ?? UserDefaults.standard.string(forKey: "TurboCiderNativeModelPath")
         }
         if draft.normalizeZImageResidency() {
             message = "此设备未启用当前权重的流式加载，已恢复常驻。"
@@ -1983,13 +1987,38 @@ final class StudioState: ObservableObject {
         value.qwen21WeightCacheBudget = (preset ?? .custom).rawValue
         if preset == nil { value.qwen21WeightCacheCustomMiB = miB }
     }
+    private func readDraft(at url: URL) -> StudioDraft? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        do {
+            return try JSONDecoder().decode(StudioDraft.self, from: Data(contentsOf: url))
+        } catch {
+            unreadableDrafts.insert(url)
+            saved = false
+            message = "无法读取草稿 \(url.lastPathComponent)：\(error.localizedDescription)"
+            return nil
+        }
+    }
+    private func writeDraft(_ value: StudioDraft, to url: URL) throws {
+        let data = try JSONEncoder().encode(value)
+        if unreadableDrafts.contains(url) {
+            if FileManager.default.fileExists(atPath: url.path) {
+                let backup = url.deletingLastPathComponent().appendingPathComponent(
+                    "\(url.deletingPathExtension().lastPathComponent)-recovery-\(UUID().uuidString).json")
+                try Data(contentsOf: url, options: .mappedIfSafe).write(to: backup, options: .atomic)
+                message = "已保留无法读取的草稿副本 \(backup.lastPathComponent)。"
+            }
+            unreadableDrafts.remove(url)
+        }
+        try data.write(to: url, options: .atomic)
+    }
     func save() {
         saveTask?.cancel()
         if isCreationDraft(draft) { creationDraft = draft }
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let creationDraft { try JSONEncoder().encode(creationDraft).write(to: creationFile, options: .atomic) }
-            try JSONEncoder().encode(draft).write(to: file, options: .atomic); saved = true
+            if let creationDraft { try writeDraft(creationDraft, to: creationFile) }
+            try writeDraft(draft, to: file)
+            saved = true
         } catch {
             saved = false; message = "草稿保存失败：\(error.localizedDescription)"
             return

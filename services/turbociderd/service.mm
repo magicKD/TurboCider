@@ -430,7 +430,12 @@ class Service {
                         @"phase":@"external_worker",@"completed":@0,
                         @"total":@1};
                 persist(job);
-            }catch(const std::exception& e){job.value[@"state"]=@"failed";job.value[@"error"]=@(e.what());continue;}
+            } catch (const std::exception& e) {
+                job.value[@"state"] = @"failed";
+                job.value[@"error"] = @(e.what());
+                active_.clear();
+                continue;
+            }
             if(external_worker){tc_engine_free(engine_);engine_=nullptr;loaded_.clear();}
             else if(!engine_ || loaded_!=identity){
                 // A failed replacement must not leave the previous identity
@@ -572,8 +577,22 @@ public:
         auto id=field(request,@"id");auto found=jobs_.find(id);check(found!=jobs_.end(),"unknown job");auto& job=found->second;
         if(action=="cancel") {
             if([@[@"queued",@"running",@"cancelling"] containsObject:job.value[@"state"]]){
-                job.cancellation=true;job.value[@"state"]=active_==id?@"cancelling":@"cancelled";if(active_==id){if(active_child_>0)::kill(active_child_,SIGTERM);else tc_engine_cancel(engine_);}persist(job);
-                if(active_!=id)std::erase(pending_,id);
+                if (active_ == id) {
+                    job.cancellation = true;
+                    job.value[@"state"] = @"cancelling";
+                    if (active_child_ > 0) ::kill(active_child_, SIGTERM);
+                    else tc_engine_cancel(engine_);
+                    persist(job);
+                } else {
+                    NSString *previous = job.value[@"state"];
+                    job.value[@"state"] = @"cancelled";
+                    try { persist(job); }
+                    catch (...) {
+                        job.value[@"state"] = previous;
+                        throw;
+                    }
+                    std::erase(pending_, id);
+                }
             }
         }else check(action=="status","unknown action");
         return decode(encode(job.value));

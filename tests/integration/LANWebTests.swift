@@ -475,6 +475,22 @@ import UniformTypeIdentifiers
         let forbidden = try await fetch(url, "/api/studio/host", json: ["action": "refresh"], cookie: guest)
         try check(forbidden.status == 403, "A direct session controlled host management")
         web.setManagement(true, for: tabletID)
+        let partial = try {
+            let library = try LibraryStore()
+            let lease = try library.acquireLease()
+            defer { withExtendedLifetime(lease) {} }
+            let staging = try library.managedDirectory("staging").appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            return try library.publish(staging: staging, modelID: Qwen21Installation.modelID, name: "Partial test download",
+                provider: "fixture", repository: "fixture/partial", revision: "fixture", components: [:])
+        }()
+        let partialSelection = try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": partial.id], cookie: tablet)
+        try check(partialSelection.status == 404 && partialSelection.text().contains("无法使用此安装"),
+                  "Host activated a partial download or hid its file check: \(partialSelection.status) \(partialSelection.text())")
+        let updatedCatalog = try await fetch(url, "/api/studio/catalog", cookie: tablet).object()
+        let qwen = (updatedCatalog["models"] as? [[String: Any]])?.first { $0["id"] as? String == Qwen21Installation.modelID }
+        let activeInstallation = (qwen?["installations"] as? [[String: Any]])?.first { $0["configured"] as? Bool == true }
+        try check(activeInstallation?["id"] as? String == installation.id, "Rejected download replaced the active model installation")
         let hostJobs = try await fetch(url, "/api/studio/jobs?scope=host", cookie: tablet).object()
         try check((hostJobs["items"] as? [[String: Any]])?.first?["id"] as? String == apiJob, "Manager did not see Mac API history")
         for id in incompleteHistory {
@@ -515,6 +531,16 @@ import UniformTypeIdentifiers
         let finished = try await fetch(url, "/api/studio/remove-upload", json: ["id": videoID], cookie: guest)
         let gone = try await fetch(url, videoURL, cookie: guest)
         try check(finished.status == 200 && gone.status == 404, "Removing an unused upload did not withdraw access")
+
+        let linkedClip = root.appendingPathComponent("Finder clip.mp4")
+        try FileManager.default.createSymbolicLink(at: linkedClip, withDestinationURL: clip)
+        let desktopImporter = StudioAssetImporter(directory: root.appendingPathComponent("desktop-video-inputs"))
+        let desktopVideo = try await desktopImporter.importVideoFile(linkedClip, preserveTiming: true)
+        try FileManager.default.removeItem(at: clip)
+        let stagedVideo = URL(fileURLWithPath: desktopVideo.path)
+        try check(desktopVideo.name == linkedClip.lastPathComponent && desktopVideo.width == 64 && desktopVideo.height == 64 &&
+                  (try? Data(contentsOf: stagedVideo)) == bytes,
+                  "The linked desktop video depended on the original file after import")
 
         web.setDirectAccess(false)
         let old = try await fetch(url, mediaURL, cookie: guest)

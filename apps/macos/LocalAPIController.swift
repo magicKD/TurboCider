@@ -91,6 +91,7 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
     private var process: Process?
     private var logHandle: FileHandle?
     private var lifecycleID = UUID()
+    private var statusRequestID = UUID()
     private var jobsRequestID = UUID()
     private weak var ownedStore: NativeJobStore?
     private let rpcTransport: RPCTransport?
@@ -241,9 +242,10 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
     func refresh() async {
         let generation = lifecycleID
         guard current(generation) else { return }
+        let requestID = UUID(); statusRequestID = requestID
         do {
             let raw = try await rpc(["action": "service_status"])
-            guard current(generation) else { return }
+            guard current(generation), statusRequestID == requestID else { return }
             let result = raw["result"] as? [String: Any]
             let expectedPID = process?.processIdentifier ?? getpid()
             guard result?["pid"] as? Int == Int(expectedPID) else {
@@ -254,7 +256,7 @@ private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
             sessionModel = result?["session_model"] as? String ?? ""
             externalWorkerActive = result?["external_worker_active"] as? Bool ?? false
         } catch {
-            guard current(generation) else { return }
+            guard current(generation), statusRequestID == requestID else { return }
             self.error = error.localizedDescription
             jobsStale = true
         }

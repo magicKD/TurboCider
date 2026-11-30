@@ -30,6 +30,12 @@ enum PublicImageJobTests {
             Path(out['path']).write_bytes(pixels)
             if mode=='hang':
                 while True:time.sleep(1)
+            if mode=='gated':
+                release=Path(sys.argv[2]).with_name('fixture-release')
+                for _ in range(400):
+                    if release.is_file():break
+                    time.sleep(0.025)
+                else:sys.exit('Fixture was not released')
             selector=request['execution']['streaming'];budget=selector['target_request_memory_bytes']
             exact=dict(selector,selection='preset',preset_id='fixture',preset_revision=1,catalog_revision='catalog',expected_resolution_digest='resolution')
             selection=dict(preset_id='fixture',preset_revision=1,record_digest='record',release_channel='public',target_request_memory_bytes=budget,calibrated_request_bytes=1024,memory_scope='request',layout_digest='layout',component_policy_revision='policy',execution_container='cli_worker')
@@ -136,6 +142,76 @@ enum PublicImageJobTests {
         do { try parser().consume(oversized); throw NativeFailure(message: "Accepted oversized event") }
         catch let error as NativeFailure { try check(!error.message.hasPrefix("Accepted"), error.message) }
         print("PASS: live worker telemetry before exit, fragmented framing and identity/order/size checks; malformed/truncated events block publication")
+        let gatedWorker = try worker("gated")
+        func waitForGatedWorker(_ store: NativeJobStore) async throws -> (NativeJob, URL) {
+            for _ in 0..<200 {
+                if let job = store.activeJob, let worker = job.publicWorker, fm.fileExists(atPath: worker.stagedOutput) {
+                    let gate = worker.directory(jobID: job.id, store: store.directory).appendingPathComponent("fixture-release")
+                    return (job, gate)
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw NativeFailure(message: "Fake worker never became ready")
+        }
+        let shared = NativeJobStore(directory: root.appendingPathComponent("shared-queue"), workerExecutable: gatedWorker)
+        let sharedRequest = request(shared)
+        let runningTask = Task { try await shared.generateInQueue(modelURL: root, request: sharedRequest,
+            streamingRequest: NativeRequestV2(legacy: sharedRequest, targetBytes: 10 << 30)) }
+        let (running, gate) = try await waitForGatedWorker(shared)
+        var pendingRequest = sharedRequest
+        pendingRequest.output = shared.directory.appendingPathComponent("outputs/cancelled.png").path
+        let pendingJob = NativeJob(id: UUID(), createdAt: Date(), request: pendingRequest, state: "queued", phase: "queued",
+            completed: 0, total: 1, elapsed: 0, modelPath: root.path)
+        try shared.enqueueGenerationJobs([pendingJob])
+        try shared.cancelGeneration(pendingJob.id)
+        try Data().write(to: gate)
+        let completed = try await runningTask.value
+        let restarted = NativeJobStore(directory: shared.directory)
+        let completedRecord = restarted.jobs.first { $0.id == completed.id }
+        let cancelledRecord = restarted.jobs.first { $0.id == pendingJob.id }
+        try check(completed.id == running.id && completedRecord?.state == "succeeded", "Concurrent queue edit changed the active job")
+        try check(completedRecord?.publicWorker?.exitConfirmed == true && completedRecord?.publicStreamingResolutionJSON != nil,
+                  "Active worker lost its durable exit or resolution after concurrent enqueue")
+        try check(cancelledRecord?.state == "cancelled" && cancelledRecord?.publicStreamingResolutionJSON == nil && !fm.fileExists(atPath: pendingRequest.output),
+                  "Cancelled queued job inherited the active worker resolution or output")
+        print("PASS: enqueue and cancel while a fake worker runs preserve each job's result and durable exit metadata")
+
+        let blocked = NativeJobStore(directory: root.appendingPathComponent("unwritable-queue"), workerExecutable: gatedWorker)
+        let activeRequest = request(blocked)
+        let active = Task { try await blocked.generate(modelURL: root, request: activeRequest,
+            streamingRequest: NativeRequestV2(legacy: activeRequest, targetBytes: 10 << 30)) }
+        let (_, blockedGate) = try await waitForGatedWorker(blocked)
+        var blockedRequest = activeRequest
+        blockedRequest.output = blocked.directory.appendingPathComponent("outputs/unwritten.png").path
+        var blockedResult: Result<NativeJob, Error>?
+        let waiting = Task {
+            do { blockedResult = .success(try await blocked.generateInQueue(modelURL: root, request: blockedRequest)) }
+            catch { blockedResult = .failure(error) }
+        }
+        for _ in 0..<200 where !blocked.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
+        guard let queued = blocked.jobs.first(where: { $0.state == "queued" }) else {
+            throw NativeFailure(message: "Test request did not enter the queue")
+        }
+        let history = blocked.directory.appendingPathComponent("jobs.json")
+        let backup = blocked.directory.appendingPathComponent("jobs.backup")
+        try fm.moveItem(at: history, to: backup)
+        try fm.createDirectory(at: history, withIntermediateDirectories: false)
+        waiting.cancel()
+        for _ in 0..<80 where blockedResult == nil { try await Task.sleep(for: .milliseconds(25)) }
+        let failedBeforeWorkerExit: Bool
+        if case .failure(let error) = blockedResult {
+            failedBeforeWorkerExit = error.localizedDescription == blocked.storageError && !(error is CancellationError)
+        } else { failedBeforeWorkerExit = false }
+        try fm.removeItem(at: history)
+        try fm.moveItem(at: backup, to: history)
+        try Data().write(to: blockedGate)
+        _ = try await active.value
+        // Ensure a failing regression does not leave its checked continuation open.
+        try blocked.cancelGeneration(queued.id)
+        await waiting.value
+        try check(failedBeforeWorkerExit && !fm.fileExists(atPath: blockedRequest.output),
+                  "Queued caller hung when cancellation could not save while foreground work was active")
+        print("PASS: queued cancellation reports a persistence failure while foreground work continues")
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
         let original = request(live)
         let task = Task { try await live.generate(modelURL: root, request: original, streamingRequest: NativeRequestV2(legacy: original, targetBytes: 10 << 30)) }

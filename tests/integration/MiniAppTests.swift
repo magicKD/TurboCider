@@ -375,11 +375,33 @@ struct MiniAppTests {
             }
             print("PASS WebKit → native GPU → published output → history → reuse (\(staged ? "two stages" : "one pass"))")
         }
+        let latestHistory = try await officialView.callAsyncJavaScript("""
+            const needKeys = APP.needKeys;
+            let entered, release;
+            const enteredOlder = new Promise(resolve => { entered = resolve; });
+            const waitOlder = new Promise(resolve => { release = resolve; });
+            APP.needKeys = async keys => {
+              if (keys.includes('p:studio-standing')) { entered(); await waitOlder; }
+              return needKeys(keys);
+            };
+            try {
+              const older = WB.restoreRecord({ prompt: 'Older prompt', inputs: { poses: [{ k: 'p:studio-standing' }] } });
+              await enteredOlder;
+              await WB.restoreRecord({ prompt: 'Newer prompt', inputs: {} });
+              release();
+              await older;
+              return document.querySelector('#wbPrompt').value === 'Newer prompt' && WB._W.poses.length === 0;
+            } finally {
+              release();
+              APP.needKeys = needKeys;
+            }
+            """, arguments: [:], in: nil, contentWorld: .page)
+        try require(latestHistory as? Bool == true, "An older history selection replaced the newer prompt or references")
         try runtime.uninstall(example)
         try await rejected("appChanged") {
             try await runtime.call("handshake", payload: [:], app: example)
         }
-        print("PASS WebKit official/community UI, media, typed dependencies, cancellation, isolation and persisted installation")
+        print("PASS WebKit official/community UI, media, typed dependencies, cancellation, history restore ordering, isolation and persisted installation")
     }
 
     private static func testCanvasGeometry() throws {

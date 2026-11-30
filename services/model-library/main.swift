@@ -83,6 +83,11 @@ private struct Failure: Encodable { let ok = false; let error: String }
             }
             return
         }
+        if command == "configure", args.count == 2 {
+            let root = try LibrarySettings.configure(URL(fileURLWithPath: args[1], isDirectory: true))
+            emit(Success(result: ["root": root.path]))
+            return
+        }
         let store = try LibraryStore(root: rootOverride ?? LibraryStore.defaultRoot)
         switch command {
         case "download-vae" where args.count == 2 && args[1] == "prunavaed":
@@ -97,9 +102,6 @@ private struct Failure: Encodable { let ok = false; let error: String }
             emit(Success(result: try await TinyVAEDownloader(store: store, client: client).install(asset) { emit($0,to:.standardError) }))
         case "location" where args.count == 1:
             emit(Success(result: ["root": store.root.path]))
-        case "configure" where args.count == 2:
-            try LibrarySettings.configure(URL(fileURLWithPath: args[1], isDirectory: true))
-            emit(Success(result: ["root": LibraryStore.defaultRoot.path]))
         case "resolve" where args.count == 2:
             guard let item = try store.read().installations.last(where: { $0.modelID == args[1] && FileManager.default.fileExists(atPath: $0.path) }) else {
                 throw LibraryFailure(message: "No available registered installation for \(args[1]).")

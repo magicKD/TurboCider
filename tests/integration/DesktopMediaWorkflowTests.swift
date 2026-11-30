@@ -248,7 +248,47 @@ import Foundation
         let retained = URL(fileURLWithPath: studio.draft.activeAssets[0].path)
         try FileManager.default.removeItem(at: source)
         try check((try Data(contentsOf: retained)) == png, "Deleting the original result broke the video input")
-        print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership, undo, persistence, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
+
+        let linkedStudio = StudioState(directory: root.appendingPathComponent("linked-studio"), models: studio.models)
+        linkedStudio.selectModel("qwen-image-2.1")
+        let referenceFile = root.appendingPathComponent("reference.png")
+        let linkedReference = root.appendingPathComponent("Finder reference.png")
+        try png.write(to: referenceFile)
+        try FileManager.default.createSymbolicLink(at: linkedReference, withDestinationURL: referenceFile)
+        await linkedStudio.addFiles([linkedReference])
+        guard let linkAsset = linkedStudio.draft.assets.first else {
+            throw NativeFailure(message: "Could not import the linked reference: \(linkedStudio.message ?? "")")
+        }
+        linkedStudio.save()
+        try FileManager.default.removeItem(at: referenceFile)
+        let reopened = StudioState(directory: root.appendingPathComponent("linked-studio"), models: studio.models)
+        let stagedReference = URL(fileURLWithPath: linkAsset.path)
+        try check(reopened.draft.assets == [linkAsset] && linkAsset.name == linkedReference.lastPathComponent &&
+                  (try? stagedReference.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false &&
+                  (try? Data(contentsOf: stagedReference)) == png,
+                  "Importing a linked reference did not retain an independent image after reopening and removing the source")
+
+        let damagedDirectory = root.appendingPathComponent("damaged-studio")
+        let creation = StudioState(directory: damagedDirectory, models: studio.models)
+        creation.selectModel("qwen-image-2.1")
+        creation.draft.prompt = "Last saved creation prompt"
+        creation.save()
+        let activeDraft = damagedDirectory.appendingPathComponent("studio-draft.json")
+        let damagedBytes = Data("{\"prompt\":\"Draft cut off".utf8)
+        try damagedBytes.write(to: activeDraft)
+        let recovered = StudioState(directory: damagedDirectory, models: studio.models)
+        try check(recovered.draft.prompt == creation.draft.prompt, "Startup did not restore the intact creation draft")
+        try check(try Data(contentsOf: activeDraft) == damagedBytes, "Startup replaced the damaged file before recovery")
+        recovered.draft.prompt = "New prompt after recovery"
+        recovered.save()
+        recovered.save()
+        let backups = try FileManager.default.contentsOfDirectory(at: damagedDirectory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("studio-draft-recovery-") }
+        try check(backups.count == 1 && (try Data(contentsOf: backups[0])) == damagedBytes,
+                  "Saving after recovery did not retain the damaged bytes exactly once")
+        let persistedRecovery = StudioState(directory: damagedDirectory, models: studio.models)
+        try check(persistedRecovery.draft.prompt == recovered.draft.prompt, "The recovered draft could not be saved and reopened")
+        print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership including linked references, undo, persistence and damaged-draft recovery, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
     }
     @MainActor private static func checkArchive(_ studio: StudioState) throws -> PreservedHistoryDraft {
         guard let entry = studio.preservedHistoryDrafts.first else {

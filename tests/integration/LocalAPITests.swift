@@ -101,6 +101,16 @@ import Foundation
         _ = try await health(firstHTTPURL)
         await api.refresh()
         try check(api.error == nil && api.jobCount == 0 && api.activeJob.isEmpty, "App service status failed")
+        for fail in [false, true] {
+            let oldStatus = transport.pause(fail: fail, markStale: true)
+            let oldRefresh = Task { @MainActor in await api.refresh() }
+            try await wait("older status in the same service", until: { oldStatus.started })
+            await api.refresh()
+            oldStatus.release()
+            await oldRefresh.value
+            try check(api.error == nil && api.jobCount == 0 && api.activeJob.isEmpty && api.sessionModel.isEmpty,
+                      "An older status response changed the refreshed service state")
+        }
         do {
             try await store.load(modelURL: root, modelID: "z-image-turbo")
             throw NativeFailure(message: "Embedded model loaded while API owned execution")

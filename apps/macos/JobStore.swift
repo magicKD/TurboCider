@@ -246,7 +246,9 @@ final class NativeJobStore: ObservableObject {
         didSet { if !busy && oldValue { startGenerationQueue() } }
     }
     @Published private(set) var workerCleanupPending = false
-    @Published private(set) var storageError: String?
+    @Published private(set) var storageError: String? {
+        didSet { if storageError != oldValue { startGenerationQueue() } }
+    }
     @Published private(set) var sessionState = "未加载"
     @Published private(set) var requiresProcessRestart = false
     @Published var externalServiceActive = false {
@@ -1008,18 +1010,23 @@ final class NativeJobStore: ObservableObject {
     }
 
     private func startGenerationQueue() {
-        guard generationQueue == nil, canDrainGenerationQueue, hasQueuedGeneration else { return }
+        guard generationQueue == nil else { return }
+        if let failure = storageError ?? (requiresProcessRestart ? "请重启 App 恢复推理会话。" : nil) {
+            let waiters = generationWaiters
+            generationWaiters.removeAll()
+            afterGenerationUpscales.removeAll()
+            for waiter in waiters.values { waiter.resume(throwing: NativeFailure(message: failure)) }
+            return
+        }
+        guard canDrainGenerationQueue, hasQueuedGeneration else { return }
         generationQueue = Task { [weak self] in
             guard let self else { return }
-            defer { self.generationQueue = nil }
+            defer {
+                self.generationQueue = nil
+                self.startGenerationQueue()
+            }
             while self.canDrainGenerationQueue, let job = self.jobs.last(where: { $0.state == "queued" }) {
                 await self.runQueuedGeneration(job)
-            }
-            if let failure = self.storageError ?? (self.requiresProcessRestart ? "请重启 App 恢复推理会话。" : nil) {
-                let waiters = self.generationWaiters
-                self.generationWaiters.removeAll()
-                self.afterGenerationUpscales.removeAll()
-                for waiter in waiters.values { waiter.resume(throwing: NativeFailure(message: failure)) }
             }
         }
     }
@@ -1213,7 +1220,7 @@ final class NativeJobStore: ObservableObject {
                 let process: NativeProcessRunner.Result
                 do { process = try await work.value }
                 catch {
-                    jobs[index].runtimeWorker?.exitConfirmed = true
+                    if let current = jobs.firstIndex(where: { $0.id == id }) { jobs[current].runtimeWorker?.exitConfirmed = true }
                     await trimRuntimeProgramsAfterExit() // Runner failed before spawning.
                     throw error
                 }
@@ -1221,7 +1228,8 @@ final class NativeJobStore: ObservableObject {
                     workerCleanupPending = true; imageTransaction?.retainForWorkerCleanup()
                     throw PublicImageWorker.Failure.cleanupPending
                 }
-                jobs[index].runtimeWorker?.exitConfirmed = true
+                // New submissions and history edits can move this job while the worker runs.
+                if let current = jobs.firstIndex(where: { $0.id == id }) { jobs[current].runtimeWorker?.exitConfirmed = true }
                 await trimRuntimeProgramsAfterExit()
                 try persist()
                 try PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
@@ -1235,7 +1243,8 @@ final class NativeJobStore: ObservableObject {
                       let receipt = verified.receipt else {
                     throw NativeFailure(message: verified.errorMessage ?? "runtime_worker_result_invalid", code: verified.errorCode)
                 }
-                jobs[index].runtimeReceipt = receipt
+                guard let current = jobs.firstIndex(where: { $0.id == id }) else { throw NativeFailure(message: "Missing job") }
+                jobs[current].runtimeReceipt = receipt
                 actualRoute = receipt.label; publicWorkerArtifact = artifact
                 try persist()
                 result = data
@@ -1275,7 +1284,7 @@ final class NativeJobStore: ObservableObject {
                 catch {
                     // Runner throws only before a child exists; post-spawn failures
                     // are returned with an explicit cleanup observation.
-                    jobs[index].publicWorker?.exitConfirmed = true
+                    if let current = jobs.firstIndex(where: { $0.id == id }) { jobs[current].publicWorker?.exitConfirmed = true }
                     throw error
                 }
                 if process.cleanupPending {
@@ -1283,7 +1292,8 @@ final class NativeJobStore: ObservableObject {
                     imageTransaction?.retainForWorkerCleanup()
                     throw PublicImageWorker.Failure.cleanupPending
                 }
-                jobs[index].publicWorker?.exitConfirmed = true
+                guard let current = jobs.firstIndex(where: { $0.id == id }) else { throw NativeFailure(message: "Missing job") }
+                jobs[current].publicWorker?.exitConfirmed = true
                 try persist()
                 try PublicImageWorker.saveDiagnostics(process, reference: prepared.reference, jobID: id, store: directory)
                 if cancelRequested || process.cancellationRequested { throw CancellationError() }
@@ -1300,7 +1310,7 @@ final class NativeJobStore: ObservableObject {
                 publicResolution = resolution
                 frozenStreamingRequest = try resolution.binding(intent)
                 publicWorkerArtifact = artifact
-                jobs[index].publicStreamingResolutionJSON = String(decoding: try JSONEncoder().encode(resolution), as: UTF8.self)
+                jobs[current].publicStreamingResolutionJSON = String(decoding: try JSONEncoder().encode(resolution), as: UTF8.self)
                 try persist()
                 result = data
             } else if let streamingRequest, request.model == "ltx-2.5-distilled" {

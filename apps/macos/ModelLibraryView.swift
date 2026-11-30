@@ -238,7 +238,9 @@ struct ModelLibraryView: View {
                         Text(Qwen21Installation.title(at: path)).font(.callout.weight(.medium))
                         Text(path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         Button(studio.draft.modelID == model.id && studio.draft.modelPath == path ? "当前创作模型" : "用于创作") {
-                            studio.selectInstallation(modelID: model.id, path: path)
+                            library.useInstallation(modelID: model.id, path: path, studio: studio) {
+                                studio.selectInstallation(modelID: model.id, path: path)
+                            }
                         }.disabled(store.busy || store.resolvingAcceleration || library.busy || studio.imageInputsBusy ||
                             (studio.draft.modelID == model.id && studio.draft.modelPath == path))
                             .accessibilityIdentifier("useQwenTurboModel")
@@ -412,14 +414,16 @@ struct ModelLibraryView: View {
                                 Text(installation.path).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled)
                                 HStack {
                                     Button("使用此安装") {
-                                        if let choice = UpscaleModelChoice(rawValue: item.id) {
-                                            studio.applyLibraryInstallation(installation, replace: true)
-                                            useUpscaler(choice)
-                                        } else {
-                                            studio.selectInstallation(modelID: item.id, path: installation.path)
+                                        library.useInstallation(modelID: item.id, path: installation.path, studio: studio) {
+                                            if let choice = UpscaleModelChoice(rawValue: item.id) {
+                                                studio.applyLibraryInstallation(installation, replace: true)
+                                                useUpscaler(choice)
+                                            } else {
+                                                studio.selectInstallation(modelID: item.id, path: installation.path)
+                                            }
                                         }
                                     }
-                                        .disabled(store.busy || store.resolvingAcceleration || studio.imageInputsBusy || library.busy || studio.draft.modelPaths[item.id] == installation.path || library.inspection(modelID: item.id, path: installation.path)?.status == "incomplete")
+                                        .disabled(store.busy || store.resolvingAcceleration || studio.imageInputsBusy || library.busy || studio.draft.modelPaths[item.id] == installation.path || (installation.repository == nil && library.inspection(modelID: item.id, path: installation.path)?.status == "incomplete"))
                                     if ["z-image-turbo", "flux2-klein-4b", "flux2-klein-9b"].contains(item.id) {
                                         Button("校验文件") {
                                             Task {

@@ -3,6 +3,14 @@ import Combine
 import Darwin
 
 enum LibraryTool {
+    static func metadataDeadline(for command: String?) -> Duration? {
+        switch command {
+        case "download", "download-tiny", "download-vae": return nil
+        case "plan": return .seconds(180)
+        default: return .seconds(20)
+        }
+    }
+
     static func run(_ arguments: [String], payload: Data? = nil, executable: URL? = nil,
                     progress: @escaping @Sendable (LibraryDownloadEvent) -> Void = { _ in }) async throws -> Data {
         let worker = Task.detached(priority: .utility) { () throws -> Data in
@@ -26,22 +34,32 @@ enum LibraryTool {
             try Task.checkCancellation(); try process.run()
             defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
             var pending = Data(), failure = "模型库操作失败。"
+            func report(_ line: Data) {
+                if let event = try? JSONDecoder().decode(LibraryDownloadEvent.self, from: line) { progress(event) }
+                else if let value = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let message = value["error"] as? String { failure = message }
+                else if !line.isEmpty { failure = String(decoding: line.suffix(2000), as: UTF8.self) }
+            }
+            func readEvents() throws -> Bool {
+                guard let data = try reader.read(upToCount: 256 * 1024), !data.isEmpty else { return false }
+                pending.append(data)
+                var start = pending.startIndex
+                while let end = pending[start...].firstIndex(of: 0x0a) {
+                    report(Data(pending[start..<end]))
+                    start = end + 1
+                }
+                pending = Data(pending[start...].suffix(64 * 1024))
+                return true
+            }
             var cancelledAt: ContinuousClock.Instant?
             let start = ContinuousClock.now
+            let deadline = metadataDeadline(for: arguments.first)
             while true {
-                if let data = try reader.read(upToCount: 256 * 1024), !data.isEmpty { pending.append(data) }
-                while let end = pending.firstIndex(of: 0x0a) {
-                    let line = Data(pending[..<end]); pending.removeSubrange(...end)
-                    if let event = try? JSONDecoder().decode(LibraryDownloadEvent.self, from: line) { progress(event) }
-                    else if let value = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let message = value["error"] as? String { failure = message }
-                    else if !line.isEmpty { failure = String(decoding: line.suffix(2000), as: UTF8.self) }
-                }
-                if pending.count > 64 * 1024 { pending = Data(pending.suffix(64 * 1024)) }
+                _ = try readEvents()
                 if !process.isRunning { break }
                 if Task.isCancelled, cancelledAt == nil { cancelledAt = .now; process.terminate() }
                 if let cancelledAt, cancelledAt.duration(to: .now) > .seconds(5) { kill(process.processIdentifier, SIGKILL); throw CancellationError() }
                 // Optional filesystem inspection must not hang behind a file provider.
-                if arguments.first != "download" && arguments.first != "download-tiny", start.duration(to: .now) > .seconds(arguments.first == "plan" ? 180 : 20) {
+                if let deadline, start.duration(to: .now) > deadline {
                     process.terminate(); throw NativeFailure(message: "模型库操作超时，请检查目录访问权限或网络后重试。")
                 }
                 // A cancelled sleep must not skip the helper's cleanup grace period.
@@ -49,7 +67,10 @@ enum LibraryTool {
                 else { try? await Task.sleep(for: .milliseconds(100)) }
             }
             if Task.isCancelled || process.terminationStatus == 2 { throw CancellationError() }
-            if !pending.isEmpty { failure = String(decoding: pending.suffix(2000), as: UTF8.self) }
+            // A regular-file read can reach EOF just before the helper emits
+            // its final events. Drain up to the actual end after it exits.
+            while try readEvents() {}
+            if !pending.isEmpty { report(pending) }
             guard process.terminationStatus == 0 else { throw NativeFailure(message: failure) }
             return try Data(contentsOf: output)
         }
@@ -173,7 +194,8 @@ enum LibraryTool {
         defer { if inspectionRequests[key] == request { inspectionRequests.removeValue(forKey: key) } }
         let data = try await metadataRunner(["inspect", modelID, path, "--root", libraryRoot])
         try Task.checkCancellation()
-        guard inspectionRequests[key] == request, root == libraryRoot else { throw CancellationError() }
+        guard inspectionRequests[key] == request else { throw CancellationError() }
+        guard root == libraryRoot else { throw NativeFailure(message: "模型库目录已变化，请重新选择安装。") }
         let report = try LibraryTool.decode(InstallationInspection.self, from: data)
         guard report.modelID == modelID, report.path == URL(fileURLWithPath: path).standardizedFileURL.path else {
             throw NativeFailure(message: "安装检查返回了其他模型或路径，请重试。")
@@ -185,6 +207,32 @@ enum LibraryTool {
     }
     func inspect(modelID: String, path: String) {
         perform { [self] in _ = try await readInspection(modelID: modelID, path: path) }
+    }
+    func useInstallation(modelID: String, path: String, studio: StudioState, select: @escaping () -> Void) {
+        guard !busy, !studio.imageInputsBusy else { return }
+        // Downloaded registrations can represent an intentionally partial set of
+        // files. The last inspection is in memory and may predate file changes.
+        guard installations.contains(where: { $0.modelID == modelID && $0.path == path && $0.repository != nil }) else {
+            select()
+            return
+        }
+        perform { [self] in
+            try await validateInstallation(modelID: modelID, path: path, studio: studio)
+            select()
+        }
+    }
+    private func validateInstallation(modelID: String, path: String, studio: StudioState) async throws {
+        let workspace = studio.workspaceResetID
+        let originalModelID = studio.draft.modelID
+        let originalPath = studio.draft.modelPaths[modelID]
+        let report = try await readInspection(modelID: modelID, path: path)
+        if let issue = report.issues.first {
+            throw NativeFailure(message: "无法使用此安装：\(issue.message)")
+        }
+        guard studio.workspaceResetID == workspace, studio.draft.modelID == originalModelID,
+              studio.draft.modelPaths[modelID] == originalPath, !studio.imageInputsBusy else {
+            throw NativeFailure(message: "安装已检查；创作配置已变化，请重新选择。")
+        }
     }
     private func perform(_ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }

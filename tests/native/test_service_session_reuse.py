@@ -270,8 +270,7 @@ class ServiceSessionReuseTests(unittest.TestCase):
         self.assertEqual(self.records("generate"), [first_id, after_id, after_id])
         self.assert_clean_shutdown()
 
-    def test_cancelled_queue_releases_capacity_and_survives_shutdown(self):
-        model_path = self.root / "absent-model"
+    def hold_worker(self, model_path):
         held_request = self.request()
         held_request["prompt"] = "CPU lifecycle fixture hold"
         self.rpc({"action": "plan", "request": held_request})
@@ -280,11 +279,13 @@ class ServiceSessionReuseTests(unittest.TestCase):
         while time.monotonic() < deadline:
             state = self.rpc({"action": "status", "id": active})["state"]
             if state == "running" and self.journal.exists() and self.records("holding"):
-                break
+                return active
             time.sleep(.01)
-        else:
-            self.fail("CPU fixture did not hold the active worker: " + self.log_path.read_text())
+        self.fail("CPU fixture did not hold the active worker: " + self.log_path.read_text())
 
+    def test_cancelled_queue_releases_capacity_and_survives_shutdown(self):
+        model_path = self.root / "absent-model"
+        active = self.hold_worker(model_path)
         queued = []
         for _ in range(32):
             job = self.rpc({"action": "submit", "model_path": str(model_path), "request": self.request()})
@@ -319,6 +320,54 @@ class ServiceSessionReuseTests(unittest.TestCase):
             self.assertEqual(self.rpc({"action": "status", "id": job_id})["state"], "cancelled")
         self.assertEqual(self.rpc({"action": "status", "id": replacement["id"]})["state"], "interrupted")
         self.assertFalse(self.rpc({"action": "service_status"})["session_open"])
+        self.assert_clean_shutdown()
+
+    def test_failed_queued_cancel_can_retry_and_persist(self):
+        model_path = self.root / "absent-model"
+        self.hold_worker(model_path)
+        queued = self.rpc({"action": "submit", "model_path": str(model_path), "request": self.request()})["id"]
+        history = self.root / "jobs" / (queued + ".json")
+        backup = history.with_suffix(".backup")
+        history.rename(backup)
+        history.mkdir()
+        try:
+            failed = self.rpc_response({"action": "cancel", "id": queued})
+            self.assertIs(failed["ok"], False)
+            self.assertIn("cannot persist job state", failed["error"])
+            self.assertEqual(self.rpc({"action": "status", "id": queued})["state"], "queued")
+        finally:
+            history.rmdir()
+            backup.rename(history)
+        self.assertEqual(self.rpc({"action": "cancel", "id": queued})["state"], "cancelled")
+        self.assert_clean_shutdown()
+        self.start_service()
+        self.assertEqual(self.rpc({"action": "status", "id": queued})["state"], "cancelled")
+
+    def test_failed_running_save_releases_active_job(self):
+        model_path = self.root / "absent-model"
+        self.hold_worker(model_path)
+        queued = self.rpc({"action": "submit", "model_path": str(model_path), "request": self.request()})["id"]
+        history = self.root / "jobs" / (queued + ".json")
+        backup = history.with_suffix(".backup")
+        history.rename(backup)
+        history.mkdir()
+        try:
+            (self.root / "hold-release").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                job = self.rpc({"action": "status", "id": queued})
+                if job["state"] == "failed":
+                    self.assertIn("cannot persist job state", job["error"])
+                    break
+                time.sleep(.01)
+            else:
+                self.fail("Unwritable job did not report its failure")
+            self.assertEqual(self.rpc({"action": "service_status"})["active_job"], "")
+            self.assertEqual(len(self.records("generate")), 1)
+        finally:
+            history.rmdir()
+            backup.rename(history)
+        self.submit_and_wait(model_path, self.request())
         self.assert_clean_shutdown()
 
 
