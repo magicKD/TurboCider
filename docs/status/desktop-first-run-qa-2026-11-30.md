@@ -358,6 +358,14 @@
 
 原始记录在 `build/desktop-first-run-twenty-second.dB1b9SIf/`、`build/qa-web-cancel-confirmed.F49hEb7U/`、`build/qa-shared-api-post-exit-status.6AA8me/` 和 `build/qa-legacy-zimage-binding.A3bAm4qg/`。
 
+## 本地发布验收
+
+本次补齐了两个回归用例。网页重连后会发起新的模型目录请求，旧连接的响应不会覆盖结果。工作进程取消退出后，任务历史文件解锁时会补写取消状态，后续排队任务可以继续。74 项仓库测试、75 项 Chromium 工作流、16 项工作进程回归、13 项服务回归和 Swift 局域网集成通过。
+
+重新编译的发布包与当前源码的 730 项原生指纹一致。ZIP 普通解压后通过严格验签、5 项原生自检、7 项服务 RPC 测试和 8 项模型库服务测试。使用隔离用户目录在桌面验证了首次启动、模型配置引导和空队列。使用现有 RelayVSR 模型将 64×64 短视频超分到 128×128，确认输出保留 9 帧和 24 FPS，桌面可以同步播放，任务历史显示「已完成」。默认任务历史和草稿的修改时间未变化。
+
+验收包位于 `dist/TurboCider.app` 和 `dist/TurboCider-macOS-arm64-local.zip`，ZIP 附有已核验的 SHA-256。包要求 Apple 芯片和 macOS 26.2 或更新版本，使用本地临时签名。此版本的 Gatekeeper 分发检查未通过。本地验收日志位于 `build/final-acceptance.5gdZ5Y55/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
