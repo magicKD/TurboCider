@@ -1771,6 +1771,20 @@
     tile.append(art, head, detail); return tile;
   }
 
+  async function renderAppTemplates(samples, isCurrent) {
+    if (!isCurrent()) return;
+    const target = $('template-list');
+    if (!catalog) target.replaceChildren(message('正在读取创作模板…'));
+    try {
+      const modelCatalog = await loadCatalog();
+      if (isCurrent()) setChildren(target, modelCatalog.templates.map(template => templateCard(template, samples)));
+    } catch (error) {
+      if (!isCurrent()) return;
+      target.replaceChildren(emptyState('apps', '暂时无法读取创作模板', error.message,
+        button('重试加载模板', () => renderAppTemplates(samples, isCurrent))));
+    }
+  }
+
   async function renderApps() {
     const workspace = getSession()?.workspace, request = ++appsRequest;
     const isCurrent = () => page === 'apps' && getSession()?.workspace === workspace && request === appsRequest;
@@ -1799,7 +1813,7 @@
       return card;
     }));
     const official = apps.find(app => app.official);
-    setChildren($('template-list'), catalog.templates.map(template => templateCard(template, official ? official.url + 'samples/' : null)));
+    void renderAppTemplates(official ? official.url + 'samples/' : null, isCurrent);
   }
 
   function formatBytes(bytes) {
@@ -2142,8 +2156,8 @@
     if ((name === 'jobs' ? jobScope : 'own') !== previousScope) { jobs = []; scopeVersion++; }
     try {
       const composer = composerPages.includes(name);
-      if (composer || name === 'models' || name === 'apps') {
-        if (name !== 'apps' && !catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
+      if (composer || name === 'models') {
+        if (!catalog) $(name).replaceChildren(message('正在读取 Mac 的模型…'));
         const workspace = getSession()?.workspace;
         await loadCatalog();
         if (page !== name || getSession()?.workspace !== workspace) return;

@@ -670,6 +670,35 @@ test('cancelling the same web task stays locked across progress and page changes
   assert.equal(attempts, 2);
 });
 
+test('the app launcher stays available while the template catalog is offline', async t => {
+  const app = { id: 'fixture-app', name: '已安装的工作室', url: '/apps/fixture-app/', description: '', permissions: [] };
+  const template = { id: 'outpaint', name: '图片扩展', detail: '扩展边缘' };
+  let unavailable = true, appReads = 0, catalogReads = 0;
+  const page = await workspace(t, 'apps', {
+    readApps: () => { appReads++; return [app]; },
+    catalogUnavailable: () => { catalogReads++; return unavailable; },
+    additionalCatalog: { ...catalog, templates: [template] }
+  });
+  const launcher = page.getByRole('heading', { name: app.name, exact: true });
+  const error = page.getByText('模型目录暂不可读取', { exact: true });
+  await Promise.race([launcher.waitFor(), error.waitFor()]);
+  assert.deepEqual({ appReads, available: await launcher.isVisible() }, { appReads: 1, available: true });
+
+  const open = page.getByRole('link', { name: '打开应用 ↗', exact: true });
+  const retry = button(page, '重试加载模板');
+  await retry.waitFor();
+  assert.equal(await open.getAttribute('href'), app.url);
+  assert.equal(await page.locator('#template-list').getByText('模型目录暂不可读取', { exact: true }).isVisible(), true);
+  assert.equal(await page.locator('#app-admin input[type=file]').getAttribute('accept'), '.tcapp');
+
+  unavailable = false;
+  await retry.click();
+  await page.getByRole('link', { name: '打开模板 · ' + template.name, exact: true }).waitFor();
+  assert.equal(await retry.count(), 0);
+  assert.equal(await open.isVisible(), true);
+  assert.deepEqual({ appReads, catalogReads }, { appReads: 1, catalogReads: 2 });
+});
+
 test('a delayed app list cannot bring back a community app removed on the Mac', async t => {
   const app = { id: 'fixture-app', name: '社区测试应用', url: '/apps/fixture-app/', description: '', permissions: [] };
   let reads = 0, installed = true, release;
