@@ -423,6 +423,45 @@ class ServiceSessionReuseTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
         self.assertEqual(len(self.records("generate")), 1)
 
+    def test_forced_restart_recovers_completed_output_before_retry(self):
+        active, history, output = self.fail_completed_save()
+        self.process.kill()
+        self.assertEqual(self.process.wait(timeout=5), -signal.SIGKILL)
+        self.start_service()
+        recovered = self.rpc({"action": "status", "id": active})
+        self.assertEqual(recovered["state"], "succeeded", recovered)
+        self.assertEqual(recovered["result"]["output"], str(output))
+        self.assertNotIn("storage_error", recovered)
+        self.assertEqual(json.loads(history.read_text()), recovered)
+        self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+        self.assertEqual(len(self.records("generate")), 1)
+
+        self.stop_service()
+        self.start_service()
+        self.assertEqual(self.rpc({"action": "status", "id": active}), recovered)
+
+    def test_restart_preserves_terminal_receipt_while_primary_is_blocked(self):
+        active, history, output = self.fail_completed_save()
+        backup = history.with_suffix(".backup")
+        history.rename(backup)
+        history.mkdir()
+        try:
+            self.process.kill()
+            self.assertEqual(self.process.wait(timeout=5), -signal.SIGKILL)
+            self.start_service()
+            pending = self.rpc({"action": "status", "id": active})
+            self.assertEqual(pending["state"], "succeeded", pending)
+            self.assertEqual(pending["result"]["output"], str(output))
+            self.assertIn("cannot persist job state", pending["storage_error"])
+        finally:
+            history.rmdir()
+            backup.rename(history)
+        stored = self.rpc({"action": "status", "id": active})
+        self.assertNotIn("storage_error", stored)
+        self.assertEqual(json.loads(history.read_text()), stored)
+        self.assertEqual(output.read_bytes(), b"published CPU fixture\n")
+        self.assertEqual(len(self.records("generate")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

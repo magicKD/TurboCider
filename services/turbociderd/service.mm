@@ -218,6 +218,7 @@ struct Job {
     bool resident_candidate=false;
     bool route_resolved=false;
     bool terminal_save_pending=false;
+    bool terminal_receipt_saved=false;
     std::chrono::steady_clock::time_point persisted{};
 };
 class Service {
@@ -233,10 +234,22 @@ class Service {
     tc_engine *engine_=nullptr;
     pid_t active_child_=-1;
     std::string loaded_,active_;
+    static void write_job_record(NSDictionary *record, const std::string& path, const char *failure) {
+        const auto text = encode(record);
+        check([[NSData dataWithBytes:text.data() length:text.size()] writeToFile:@(path.c_str())
+              options:NSDataWritingAtomic error:nil], failure);
+    }
+    NSMutableDictionary *read_job_record(NSString *name) const {
+        NSData *data = [NSData dataWithContentsOfFile:[@(directory_.c_str()) stringByAppendingPathComponent:name]];
+        if (!data) return nil;
+        id record = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+        return [record isKindOfClass:NSDictionary.class] ? record : nil;
+    }
+    std::string terminal_receipt_path(const std::string& id) const {
+        return directory_ + "/." + id + ".terminal";
+    }
     void persist(Job& job) {
-        auto path=directory_+"/"+field(job.value,@"id")+".json";
-        auto text=encode(job.value);NSError *error=nil;
-        check([[NSData dataWithBytes:text.data() length:text.size()] writeToFile:@(path.c_str()) options:NSDataWritingAtomic error:&error],"cannot persist job state");
+        write_job_record(job.value, directory_ + "/" + field(job.value, @"id") + ".json", "cannot persist job state");
         job.persisted=std::chrono::steady_clock::now();
     }
     void persist_terminal(Job& job) {
@@ -244,9 +257,24 @@ class Service {
         try {
             persist(job);
             job.terminal_save_pending = false;
+            if (job.terminal_receipt_saved) {
+                ::unlink(terminal_receipt_path(field(job.value, @"id")).c_str());
+                job.terminal_receipt_saved = false;
+            }
         } catch (const std::exception& e) {
             job.terminal_save_pending = true;
-            job.value[@"storage_error"] = @(e.what());
+            std::string failure = e.what();
+            if (!job.terminal_receipt_saved) {
+                try {
+                    write_job_record(job.value, terminal_receipt_path(field(job.value, @"id")),
+                                     "cannot persist terminal recovery receipt");
+                    job.terminal_receipt_saved = true;
+                } catch (const std::exception& receipt_error) {
+                    failure += "\n";
+                    failure += receipt_error.what();
+                }
+            }
+            job.value[@"storage_error"] = @(failure.c_str());
         }
     }
     static void event(const char *text,void *opaque) noexcept {
@@ -501,13 +529,46 @@ public:
         check(::setenv("TURBOCIDER_LTX_CONDITIONING_CACHE_DIR",
                        ltx_conditioning_cache_.c_str(), 1) == 0,
               "cannot configure LTX conditioning cache");
-        for(NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(directory.c_str()) error:nil]) {
-            if(![name.pathExtension isEqual:@"json"])continue;
-            NSData *data=[NSData dataWithContentsOfFile:[@(directory.c_str()) stringByAppendingPathComponent:name]];
-            id value=[NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
-            if(![value isKindOfClass:NSDictionary.class])continue;
-            auto id=field(value,@"id");check([name isEqual:@((id+".json").c_str())],"job file identity mismatch");
-            Job job{value};
+        NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(directory.c_str()) error:nil];
+        for (NSString *name in names) {
+            if (![name.pathExtension isEqual:@"json"]) continue;
+            NSMutableDictionary *value = read_job_record(name);
+            if (!value) continue;
+            const auto id = field(value, @"id");
+            check([name isEqual:@((id + ".json").c_str())], "job file identity mismatch");
+            jobs_.emplace(id, Job{value});
+        }
+        // Replay terminal receipts before marking any unfinished primary records interrupted.
+        NSArray<NSString *> *terminal_states = @[@"succeeded", @"cancelled", @"failed"];
+        for (NSString *name in names) {
+            if (![name hasPrefix:@"."] || ![name.pathExtension isEqual:@"terminal"]) continue;
+            NSMutableDictionary *value = read_job_record(name);
+            NSString *identifier = value[@"id"];
+            if (![identifier isKindOfClass:NSString.class] || identifier.length == 0 ||
+                ![name isEqual:[NSString stringWithFormat:@".%@.terminal", identifier]] ||
+                ![value[@"schema_version"] isEqual:@1] || ![value[@"state"] isKindOfClass:NSString.class] ||
+                ![terminal_states containsObject:value[@"state"]] ||
+                ![value[@"created_at"] isKindOfClass:NSNumber.class] ||
+                ![value[@"request"] isKindOfClass:NSDictionary.class] ||
+                ![value[@"model_path"] isKindOfClass:NSString.class]) continue;
+            const auto id = field(value, @"id");
+            const auto primary = jobs_.find(id);
+            if (primary != jobs_.end()) {
+                const auto old = primary->second.value;
+                if (![old[@"request"] isEqual:value[@"request"]] || ![old[@"model_path"] isEqual:value[@"model_path"]] ||
+                    ![old[@"created_at"] isEqual:value[@"created_at"]]) continue;
+                if ([terminal_states containsObject:old[@"state"]]) {
+                    ::unlink(terminal_receipt_path(id).c_str());
+                    continue;
+                }
+            }
+            Job recovered{value};
+            recovered.terminal_save_pending = true;
+            recovered.terminal_receipt_saved = true;
+            jobs_.insert_or_assign(id, std::move(recovered));
+        }
+        for (auto& [id, job] : jobs_) {
+            const auto value = job.value;
             if ([value[@"service_route"] isKindOfClass:NSString.class]) {
                 job.route_resolved = true;
                 job.external_worker =
@@ -515,8 +576,11 @@ public:
                 job.resident_candidate =
                     [value[@"service_route"] isEqual:@"resident_session"];
             }
-            if([@[@"queued",@"running",@"cancelling"] containsObject:value[@"state"]]){value[@"state"]=@"interrupted";persist(job);}
-            jobs_.emplace(id,std::move(job));
+            if (job.terminal_save_pending) persist_terminal(job);
+            else if ([@[@"queued", @"running", @"cancelling"] containsObject:value[@"state"]]) {
+                value[@"state"] = @"interrupted";
+                persist(job);
+            }
         }
         worker_=std::thread([this]{run();});
     }
