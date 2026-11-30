@@ -23,10 +23,7 @@ import AVKit
                       let track = try await asset.loadTracks(withMediaType: .video).first else { throw failure }
                 let (range, segments, transform, naturalSize, formats) = try await track.load(
                     .timeRange, .segments, .preferredTransform, .naturalSize, .formatDescriptions)
-                // An initial empty edit carries no picture. Align the first
-                // visible frames even when only one export retains that edit.
-                let firstPicture = segments.first { !$0.isEmpty }?.timeMapping.target.start ?? range.start
-                let start = firstPicture.isNumeric ? CMTimeMaximum(range.start, firstPicture) : range.start
+                let start = firstVideoPictureTime(in: range, segments: segments)
                 let length = CMTimeSubtract(range.end, start)
                 let displaySize = formats.first.map {
                     CMVideoFormatDescriptionGetPresentationDimensions($0, usePixelAspectRatio: true, useCleanAperture: true)
@@ -325,6 +322,7 @@ struct VideoUpscaleComparison: View {
     let resultPath: String
     @StateObject private var playback = VideoComparisonPlayback()
     @State private var split: CGFloat = 0.5
+    @State private var reload = 0
     @GestureState private var draggingTimeline = false
     @FocusState private var timelineFocused: Bool
 
@@ -348,21 +346,22 @@ struct VideoUpscaleComparison: View {
                     controls
                 }
             } else if let failure = playback.failure {
-                if failure == .result {
-                    ContentUnavailableView("无法读取超分视频", systemImage: "film")
-                } else {
-                    VStack(spacing: 8) {
+                VStack(spacing: 8) {
+                    if failure == .result {
+                        Label("无法读取超分视频", systemImage: "film").font(.caption).foregroundStyle(.secondary)
+                    } else {
                         VideoOutputPreview(path: resultPath)
                         Label(failure == .original ? "无法读取原视频" : "视频没有可对比的时间范围",
                               systemImage: "exclamationmark.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Button("重试对比") { reload += 1 }.accessibilityIdentifier("retryVideoComparison")
                 }
             } else {
                 ProgressView().controlSize(.small)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .task {
+            .task(id: reload) {
                 split = 0.5
                 await playback.load(originalPath: originalPath, resultPath: resultPath)
             }

@@ -29,6 +29,12 @@ import AVKit
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent("tc-video-preview-\(UUID())")
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                 defer { try? FileManager.default.removeItem(at: root) }
+                let delayed = root.appendingPathComponent("leading-empty-edit.mov")
+                try await writeDelayedFixture(source: path, output: delayed)
+                let delayedClip = try await thumbnails.thumbnail(path: delayed.path, maxPixel: 120)
+                precondition(delayedClip.width > 0 && delayedClip.height > 0 &&
+                             max(delayedClip.width, delayedClip.height) <= 120,
+                             "A playable clip with an initial empty edit could not supply its first picture")
                 let replaced = root.appendingPathComponent("replaced.mp4")
                 try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: replaced)
                 let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
@@ -90,6 +96,17 @@ import AVKit
                     SafeVideoPreview.setPath(path, on: view)
                     precondition(view.player !== player, "Preview failed to reload")
                 }
+                try Data("invalid playback fixture".utf8).write(to: invalid)
+                var playbackFailures = 0
+                window.contentView = NSHostingView(rootView: SafeVideoPreview(path: invalid.path, autoplay: true) {
+                    playbackFailures += 1
+                })
+                let failureDeadline = ContinuousClock.now + .seconds(4)
+                while playbackFailures == 0 && ContinuousClock.now < failureDeadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try await Task.sleep(for: .milliseconds(50))
+                precondition(playbackFailures == 1, "The failed native player did not report its error once")
                 window.contentView = NSView()
                 window.close()
                 print("PASS video preview: bounded/cached thumbnails, file replacement, corrupt-file recovery, cancellation, mount, playback, stable updates, release and reload; no inference runtime")
@@ -102,6 +119,26 @@ import AVKit
             } catch { print("FAIL \(error)"); exit(1) }
         }
         app.run()
+    }
+
+    private static func writeDelayedFixture(source: String, output: URL) async throws {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: source))
+        let composition = AVMutableComposition()
+        guard let sourceTrack = try await asset.loadTracks(withMediaType: .video).first,
+              let targetTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+            fatalError("Cannot construct the leading edit fixture")
+        }
+        let range = try await sourceTrack.load(.timeRange)
+        try targetTrack.insertTimeRange(range, of: sourceTrack, at: CMTime(value: 4, timescale: 1))
+        try await exporter.export(to: output, as: .mov)
+        let result = AVURLAsset(url: output)
+        guard let resultTrack = try await result.loadTracks(withMediaType: .video).first else {
+            fatalError("The exported leading edit fixture has no video track")
+        }
+        let segments = try await resultTrack.load(.segments)
+        precondition(segments.first?.isEmpty == true && segments.contains { !$0.isEmpty },
+                     "The fixture did not contain an initial empty edit followed by media")
     }
 
     private static func export(source: URL, in root: URL) throws {
