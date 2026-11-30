@@ -36,9 +36,16 @@ import Foundation
         case "installations": return try object(JSONEncoder().encode(LibraryInventory.read()))
         case "workflows": return try object(NativeEngine.workflows())
         case "service_status":
-            return ["pid": Int(getpid()), "queue": "app", "active_job": store.activeJob?.id.uuidString ?? "",
+            // An old worker can still reserve the shared queue before this App starts any work.
+            let job = store.activeJob ?? store.jobs.first {
+                $0.state == "cleanup_pending" && $0.supervisedWorker?.exitConfirmed == false
+            }
+            let workerActive = job?.supervisedWorker.map {
+                !$0.exitConfirmed && ($0.started || job?.state == "cleanup_pending")
+            } ?? false
+            return ["pid": Int(getpid()), "queue": "app", "active_job": job?.id.uuidString ?? "",
                     "history_count": apiJobs.count, "session_model": store.loadedModelID ?? "",
-                    "session_open": store.loadedModelID != nil, "external_worker_active": store.activeJob?.supervisedWorker != nil,
+                    "session_open": store.loadedModelID != nil, "external_worker_active": workerActive,
                     "closing": false]
         case "jobs":
             let jobs = apiJobs

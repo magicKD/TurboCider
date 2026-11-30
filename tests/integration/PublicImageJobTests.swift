@@ -223,6 +223,76 @@ enum PublicImageJobTests {
                   "Cancelled queued job inherited the active worker resolution or output")
         print("PASS: enqueue and cancel while a fake worker runs preserve each job's result and durable exit metadata")
 
+        let presentation = NativeJobStore(directory: root.appendingPathComponent("desktop-queue-presentation"), workerExecutable: gatedWorker)
+        let desktopRequest = request(presentation)
+        let desktopTask = Task { try await presentation.generateInQueue(modelURL: root, request: desktopRequest,
+            streamingRequest: NativeRequestV2(legacy: desktopRequest, targetBytes: 10 << 30)) }
+        let (desktop, _) = try await waitForGatedWorker(presentation)
+        var appRequest = desktopRequest
+        appRequest.output = presentation.directory.appendingPathComponent("outputs/queued-app.png").path
+        let app = NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: 200), request: appRequest,
+            state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0, modelPath: root.path,
+            miniAppOrigin: MiniAppJobOrigin(appID: "org.turbocider.queue-fixture", appVersion: "1", appName: "Queue fixture",
+                workflow: "fixture", requestID: UUID(), label: nil, references: []))
+        let device = UUID()
+        var webRequest = desktopRequest
+        webRequest.output = presentation.directory.appendingPathComponent("outputs/queued-web.png").path
+        let webIntent = NativeRequestV2(legacy: webRequest, targetBytes: 10 << 30)
+        let web = NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: 100), request: webRequest,
+            state: "queued", phase: "queued", completed: 0, total: 1, elapsed: 0, modelPath: root.path,
+            publicStreamingIntentJSON: String(decoding: try JSONEncoder().encode(webIntent), as: UTF8.self),
+            webOrigin: WebJobOrigin(deviceID: device, requestID: UUID(), digest: "fixture", mediaIDs: [], template: nil, afterJob: nil))
+        do {
+            try presentation.enqueueMiniAppJobs([app])
+            try presentation.enqueueGenerationJobs([web])
+            let initial = HistoryTaskQueue(jobs: presentation.jobs)
+            try check(initial.active.map(\.id) == [desktop.id] && initial.waiting.map(\.id) == [app.id, web.id] && initial.history.isEmpty,
+                      "Unified queue hid an origin or displayed tasks out of actual FIFO order")
+            var browserApp = app
+            browserApp.miniAppOrigin?.deviceID = device
+            try check(HistoryTaskSource(job: desktop) == .desktop && HistoryTaskSource(job: app) == .miniApp &&
+                      HistoryTaskSource(job: web) == .browser && HistoryTaskSource(job: browserApp) == .browser,
+                      "Unified queue mislabeled Mac, embedded app, or browser work")
+            let activeID = presentation.activeJob?.id
+            try check(HistoryTaskQueue.canCancel(desktop, activeJobID: activeID) &&
+                      initial.waiting.allSatisfy { HistoryTaskQueue.canCancel($0, activeJobID: activeID) } &&
+                      !HistoryTaskQueue.canCancel(desktop, activeJobID: web.id), "Cancellation controls did not follow task identity and state")
+
+            try presentation.cancelGeneration(app.id)
+            let afterQueuedCancel = HistoryTaskQueue(jobs: presentation.jobs)
+            try check(afterQueuedCancel.active.first?.id == desktop.id && afterQueuedCancel.active.first?.state == "running" &&
+                      afterQueuedCancel.waiting.map(\.id) == [web.id] && afterQueuedCancel.history.first?.id == app.id &&
+                      afterQueuedCancel.history.first?.state == "cancelled", "Targeted cancellation disturbed another origin or did not renumber the queue")
+            try check(afterQueuedCancel.history.allSatisfy { !HistoryTaskQueue.canCancel($0, activeJobID: activeID) },
+                      "Cancelled history still offered a cancel action")
+
+            try presentation.cancelGeneration(desktop.id)
+            let duringStop = HistoryTaskQueue(jobs: presentation.jobs)
+            try check(duringStop.active.first?.state == "cancelling" && duringStop.waiting.map(\.id) == [web.id] &&
+                      duringStop.active.allSatisfy { !HistoryTaskQueue.canCancel($0, activeJobID: activeID) },
+                      "Stopping the running task also cancelled another row or left its action enabled")
+            do { _ = try await desktopTask.value; throw NativeFailure(message: "Running task ignored its exact-row cancellation") }
+            catch is CancellationError {}
+            let (next, nextGate) = try await waitForGatedWorker(presentation)
+            try check(next.id == web.id, "The remaining browser task did not run next")
+            try Data().write(to: nextGate)
+            for _ in 0..<200 where presentation.busy { try await Task.sleep(for: .milliseconds(25)) }
+            let recovered = HistoryTaskQueue(jobs: NativeJobStore(directory: presentation.directory).jobs)
+            try check(recovered.active.isEmpty && recovered.waiting.isEmpty &&
+                      recovered.history.first(where: { $0.id == desktop.id })?.state == "cancelled" &&
+                      recovered.history.first(where: { $0.id == app.id })?.state == "cancelled" &&
+                      recovered.history.first(where: { $0.id == web.id })?.state == "succeeded" &&
+                      !fm.fileExists(atPath: appRequest.output) && !fm.fileExists(atPath: desktopRequest.output),
+                      "Unified queue did not durably settle the targeted rows and preserve browser work")
+        } catch {
+            try? presentation.cancelGeneration(app.id)
+            try? presentation.cancelGeneration(web.id)
+            try? presentation.cancelGeneration(desktop.id)
+            _ = try? await desktopTask.value
+            throw error
+        }
+        print("PASS: unified queue shows Mac, embedded app and browser jobs in FIFO order and cancels only the selected rows")
+
         for activeStartedInQueue in [true, false] {
             let folder = root.appendingPathComponent("unwritable-queue-\(activeStartedInQueue)")
             let blocked = NativeJobStore(directory: folder, workerExecutable: gatedWorker)
@@ -334,6 +404,18 @@ enum PublicImageJobTests {
         print("PASS: a durable active cancellation clears its transient save error and resumes waiting callers")
 
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
+        let recoveryAPI = LocalAPIController(directory: root.appendingPathComponent("shared-recovery-api"), httpPort: 0)
+        defer { recoveryAPI.stop() }
+        func recoveryHealth() async throws -> [String: Any] {
+            var request = URLRequest(url: URL(string: recoveryAPI.httpURL + "/v1/health")!)
+            request.timeoutInterval = 3
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw NativeFailure(message: "Shared recovery health request did not return an HTTP status document")
+            }
+            return status
+        }
         let original = request(live)
         let task = Task { try await live.generate(modelURL: root, request: original, streamingRequest: NativeRequestV2(legacy: original, targetBytes: 10 << 30)) }
         var restored: NativeJobStore?
@@ -364,6 +446,14 @@ enum PublicImageJobTests {
                       "Restart left a dependent job admitted before its parent result was confirmed")
             await reopened.refreshWorkerCleanup()
             try check(reopened.busy, "Live worker released admission")
+            await recoveryAPI.startShared(store: reopened)
+            try check(recoveryAPI.running && recoveryAPI.shared, "Could not start the shared HTTP recovery fixture")
+            let pendingHealth = try await recoveryHealth()
+            await recoveryAPI.refresh()
+            try check(pendingHealth["active_job"] as? String == previousWorkerID.uuidString &&
+                      pendingHealth["external_worker_active"] as? Bool == true &&
+                      recoveryAPI.activeJob == previousWorkerID.uuidString && recoveryAPI.externalWorkerActive,
+                      "Shared API reported idle while a recovered worker still fenced the queue")
             do { _ = try await reopened.generate(modelURL: root, request: original); throw NativeFailure(message: "Recovery admitted a new job") }
             catch { try check(reopened.jobs.count == 2, "Blocked recovery created another job") }
         } catch { recoveryFailure = error }
@@ -386,6 +476,13 @@ enum PublicImageJobTests {
         try check(!restored.busy && !restored.workerCleanupPending && restored.storageError == nil &&
                   restored.jobs.first(where: { $0.id == previousWorkerID })?.state == "interrupted",
                   "Successful cleanup retry did not remove its storage error and reopen admission")
+        let settledHealth = try await recoveryHealth()
+        await recoveryAPI.refresh()
+        try check(settledHealth["active_job"] as? String == "" && settledHealth["external_worker_active"] as? Bool == false &&
+                  recoveryAPI.activeJob.isEmpty && !recoveryAPI.externalWorkerActive,
+                  "Shared API retained the old worker after exit and durable cleanup")
+        recoveryAPI.stop()
+        print("PASS: shared HTTP health and App status show a recovering worker until cleanup completes")
         let retry = NativeJob(id: UUID(), createdAt: Date(), request: original, state: "queued", phase: "queued",
             completed: 0, total: 1, elapsed: 0)
         try restored.enqueueGenerationJobs([retry])

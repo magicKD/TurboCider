@@ -30,12 +30,29 @@ enum HistoryTaskSource: String, CaseIterable {
 
     init(job: NativeJob) {
         if job.automationRequestJSON != nil { self = .api }
+        else if job.webOrigin != nil || job.miniAppOrigin?.deviceID != nil { self = .browser }
         else if job.miniAppOrigin != nil { self = .miniApp }
-        else if job.webOrigin != nil { self = .browser }
         else { self = .desktop }
     }
 
     func includes(_ job: NativeJob) -> Bool { self == .all || self == Self(job: job) }
+}
+
+struct HistoryTaskQueue {
+    let active: [NativeJob]
+    let waiting: [NativeJob]
+    let history: [NativeJob]
+
+    init(jobs: [NativeJob]) {
+        active = jobs.filter { !$0.isTerminal && $0.state != "queued" }
+        // JobStore inserts new batches at the front and drains from the back.
+        waiting = jobs.reversed().filter { $0.state == "queued" }
+        history = jobs.filter(\.isTerminal)
+    }
+
+    static func canCancel(_ job: NativeJob, activeJobID: UUID?) -> Bool {
+        job.state == "queued" || (job.id == activeJobID && ["preparing", "running"].contains(job.state))
+    }
 }
 
 enum HistoryMediaFilter: String, CaseIterable {

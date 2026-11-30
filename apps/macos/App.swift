@@ -1841,12 +1841,25 @@ struct StudioView: View {
     private var tasksPage: some View {
         let deletableJobIDs = store.deletableJobIDs
         let requiredJobIDs = store.requiredJobIDs
-        let visible = store.jobs.filter { taskStatus.includes($0) && taskSource.includes($0) }
+        let queue = HistoryTaskQueue(jobs: store.jobs)
+        let waitingPositions = Dictionary(uniqueKeysWithValues: queue.waiting.enumerated().map { ($0.element.id, $0.offset + 1) })
+        let active = (queue.active + queue.waiting).filter { taskStatus.includes($0) && taskSource.includes($0) }
+        let history = queue.history.filter { taskStatus.includes($0) && taskSource.includes($0) }
+        let visible = active + history
         let visibleDeletable = deletableJobIDs.intersection(visible.map(\.id))
         let selected = selectedTasks.intersection(visibleDeletable)
         return VStack(alignment: .leading, spacing: 16) {
             Text("任务与历史").font(.largeTitle.weight(.medium))
-            Text("删除任务记录后，图片或视频仍可在素材库找到。删除作品会移到废纸篓。").foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Label("当前队列", systemImage: "list.number").font(.headline)
+                Text("进行中 \(queue.active.count) 项 · 排队 \(queue.waiting.count) 项")
+                    .monospacedDigit().foregroundStyle(.secondary)
+                Spacer()
+                if api.running && !api.shared {
+                    Button("查看独立 API 任务") { page = .api }
+                        .accessibilityIdentifier("openStandaloneTaskList")
+                }
+            }.accessibilityElement(children: .contain).accessibilityIdentifier("taskQueueSummary")
             HStack {
                 Picker("状态", selection: $taskStatus) {
                     ForEach(HistoryTaskStatus.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -1874,68 +1887,102 @@ struct StudioView: View {
                 Text("进行中的任务及其依赖的记录会保留。").font(.caption).foregroundStyle(.secondary)
             }
             if !store.deletedJobs.isEmpty { Button("撤销删除 \(store.deletedJobs.count) 项任务") { do { try store.undoDeleteJob() } catch { studio.message = error.localizedDescription } }.accessibilityIdentifier("undoDeleteJob") }
-            List(visible) { job in
-                DisclosureGroup {
-                    if job.automationRequestJSON != nil {
-                        Label("本机 HTTP API", systemImage: "network").font(.caption).foregroundStyle(.secondary)
-                    } else if job.miniAppOrigin?.deviceID != nil {
-                        Label("网页工作台", systemImage: "globe").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let name = job.workflowName { Label(name, systemImage: "square.grid.2x2").font(.caption).foregroundStyle(.secondary) }
-                    Text(job.request.prompt).textSelection(.enabled)
-                    if job.request.model == "qwen-image-2.1", job.request.operation == "image.edit" {
-                        Text("模型参考编码：\(job.request.qwen21_reference_size ?? 1024)\((job.request.qwen21_reference_size ?? 1024) == 512 ? " · 近似" : " · 标准")")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let json = job.resultJSON {
-                        RunInsightsView(json: json, firstDenoiseStepSeconds:
-                            job.request.model == "qwen-image-2.1" && job.request.operation == "image.edit"
-                            ? job.firstDenoiseStepSeconds : nil)
-                    }
-                    if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-                    HStack {
-                        if job.state == "queued" {
-                            Button("取消排队") {
-                                do { try store.cancelGeneration(job.id) }
-                                catch { studio.message = error.localizedDescription }
-                            }
+            if !active.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(active) { job in
+                            taskRow(job, canDelete: false, required: false, waitingPosition: waitingPositions[job.id])
+                            if job.id != active.last?.id { Divider() }
                         }
-                        Button("复用参数") { reuseParameters(job) }.disabled(assetControlsLocked)
-                        if job.hasOutput {
-                            Button("查看结果") { showResult(job) }
-                            Button("删除\(job.outputMediaKind.title)", role: .destructive) { trashResult(job) }.disabled(store.busy)
+                    }.padding(.horizontal, 12)
+                }.frame(height: min(CGFloat(active.count) * 62, 196))
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityIdentifier("currentTaskQueue")
+            }
+            List {
+                if !history.isEmpty {
+                    Section("历史记录") {
+                        ForEach(history) { job in
+                            taskRow(job, canDelete: deletableJobIDs.contains(job.id), required: requiredJobIDs.contains(job.id))
                         }
-                        if job.outputDeleted == true { Text("\(job.outputMediaKind.title)已删除").foregroundStyle(.secondary) }
-                        Button("删除任务记录", role: .destructive) { deleteTasks([job.id]) }
-                            .disabled(!deletableJobIDs.contains(job.id)).accessibilityIdentifier("deleteJob")
-                    }.buttonStyle(.borderless).accessibilityElement(children: .contain)
-                    if let json = job.resultJSON { DisclosureGroup("执行与性能详情") { Text(json).font(.system(.caption, design: .monospaced)).textSelection(.enabled) } }
-                } label: {
-                    HStack(spacing: 10) {
-                        Toggle("选择任务：\(job.request.prompt)", isOn: Binding(
-                            get: { selectedTasks.contains(job.id) },
-                            set: { if $0 { selectedTasks.insert(job.id) } else { selectedTasks.remove(job.id) } }
-                        )).toggleStyle(.checkbox).labelsHidden()
-                            .disabled(!deletableJobIDs.contains(job.id))
-                            .accessibilityIdentifier("selectTask-\(job.id)")
-                        VStack(alignment: .leading) {
-                            Text(job.request.prompt).lineLimit(1)
-                            Text("\(HistoryTaskSource(job: job).rawValue) · \(job.workflowName ?? operationName(job.request.operation ?? "image.generate")) · \(job.request.width)×\(job.request.height) · 种子 \(job.request.seed)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if job.isTerminal && requiredJobIDs.contains(job.id) {
-                            Label("后续任务依赖", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text(stateName(job.state)).font(.caption)
                     }
-                }.padding(.vertical, 6)
+                }
             }.listStyle(.inset)
                 .overlay {
                     if visible.isEmpty { ContentUnavailableView(store.jobs.isEmpty ? "还没有任务" : "没有符合筛选的任务", systemImage: "list.bullet.rectangle") }
                 }
             runStatus
         }.padding(28).onChange(of: visibleDeletable, initial: true) { _, ids in selectedTasks.formIntersection(ids) }
+    }
+    private func taskRow(_ job: NativeJob, canDelete: Bool, required: Bool, waitingPosition: Int? = nil) -> some View {
+        let source = HistoryTaskSource(job: job)
+        let operation = operationName(job.request.operation ?? "image.generate")
+        let prompt = job.request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = prompt.isEmpty ? (job.inputAssets?.first?.name ?? operation) : prompt
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            DisclosureGroup {
+                if let name = job.workflowName { Label(name, systemImage: "square.grid.2x2").font(.caption).foregroundStyle(.secondary) }
+                Text(job.request.prompt).textSelection(.enabled)
+                if job.request.model == "qwen-image-2.1", job.request.operation == "image.edit" {
+                    Text("模型参考编码：\(job.request.qwen21_reference_size ?? 1024)\((job.request.qwen21_reference_size ?? 1024) == 512 ? " · 近似" : " · 标准")")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let json = job.resultJSON {
+                    RunInsightsView(json: json, firstDenoiseStepSeconds:
+                        job.request.model == "qwen-image-2.1" && job.request.operation == "image.edit" ? job.firstDenoiseStepSeconds : nil)
+                }
+                if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                HStack {
+                    Button("复用参数") { reuseParameters(job) }.disabled(assetControlsLocked)
+                    if job.hasOutput {
+                        Button("查看结果") { showResult(job) }
+                        Button("删除\(job.outputMediaKind.title)", role: .destructive) { trashResult(job) }.disabled(store.busy)
+                    }
+                    if job.outputDeleted == true { Text("\(job.outputMediaKind.title)已删除").foregroundStyle(.secondary) }
+                    Button("删除任务记录", role: .destructive) { deleteTasks([job.id]) }
+                        .disabled(!canDelete).accessibilityIdentifier("deleteJob")
+                }.buttonStyle(.borderless).accessibilityElement(children: .contain)
+                if let json = job.resultJSON { DisclosureGroup("执行与性能详情") { Text(json).font(.system(.caption, design: .monospaced)).textSelection(.enabled) } }
+            } label: {
+                HStack(spacing: 10) {
+                    if job.isTerminal {
+                        Toggle("选择任务：\(title)", isOn: Binding(
+                            get: { selectedTasks.contains(job.id) },
+                            set: { if $0 { selectedTasks.insert(job.id) } else { selectedTasks.remove(job.id) } }
+                        )).toggleStyle(.checkbox).labelsHidden().disabled(!canDelete)
+                            .accessibilityIdentifier("selectTask-\(job.id)")
+                    }
+                    VStack(alignment: .leading) {
+                        Text(title).lineLimit(1)
+                        Text("\(source.rawValue) · \(job.workflowName ?? operation) · \(job.request.width)×\(job.request.height) · 种子 \(job.request.seed)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if required {
+                        Label("后续任务依赖", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let waitingPosition {
+                        Text("排队第 \(waitingPosition) 位").font(.caption).monospacedDigit()
+                    } else {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(stateName(job.state)).font(.caption)
+                            if job.state == "running", job.total > 0 {
+                                Text("\(phaseName(job.phase)) \(min(job.completed, job.total))/\(job.total)")
+                                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            }
+            if HistoryTaskQueue.canCancel(job, activeJobID: store.activeJob?.id) {
+                Button(job.state == "queued" ? "取消排队" : "终止任务") {
+                    guard let current = store.jobs.first(where: { $0.id == job.id }),
+                          HistoryTaskQueue.canCancel(current, activeJobID: store.activeJob?.id) else { return }
+                    do { try store.cancelGeneration(current.id) }
+                    catch { studio.message = error.localizedDescription }
+                }.buttonStyle(.borderless).accessibilityIdentifier("cancelTask-\(job.id)")
+            }
+        }.accessibilityElement(children: .contain).padding(.vertical, 6)
     }
     private var libraryPage: some View {
         let output = outputJobs

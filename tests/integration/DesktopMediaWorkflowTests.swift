@@ -60,6 +60,29 @@ import UniformTypeIdentifiers
                   HistoryTaskStatus.stopped.includes(apiFailure) && HistoryTaskSource.api.includes(apiFailure) &&
                   !HistoryTaskStatus.succeeded.includes(pending) && !HistoryTaskSource.desktop.includes(pending),
                   "Task history filters did not distinguish active Web and failed API tasks")
+        let desktopRunning = NativeJob(id: UUID(), createdAt: Date(), request: request, state: "running",
+            phase: "denoise", completed: 2, total: 4, elapsed: 1)
+        var embedded = NativeJob(id: UUID(), createdAt: Date(), request: request, state: "queued",
+            phase: "queued", completed: 0, total: 1, elapsed: 0)
+        embedded.miniAppOrigin = MiniAppJobOrigin(appID: "org.fixture", appVersion: "1", appName: "Fixture app",
+            workflow: "default", requestID: UUID(), references: [])
+        var browserApp = NativeJob(id: UUID(), createdAt: Date(), request: request, state: "succeeded",
+            phase: "complete", completed: 1, total: 1, elapsed: 1)
+        browserApp.miniAppOrigin = embedded.miniAppOrigin
+        browserApp.miniAppOrigin?.deviceID = UUID()
+        let taskQueue = HistoryTaskQueue(jobs: [pending, browserApp, embedded, desktopRunning, apiFailure])
+        try check(taskQueue.active.map(\.id) == [desktopRunning.id] &&
+                  taskQueue.waiting.map(\.id) == [embedded.id, pending.id] &&
+                  taskQueue.history.map(\.id) == [browserApp.id, apiFailure.id],
+                  "Desktop tasks did not show the live queue in execution order above completed history")
+        try check(HistoryTaskSource.miniApp.includes(embedded) && HistoryTaskSource.browser.includes(browserApp) &&
+                  HistoryTaskSource.desktop.includes(desktopRunning),
+                  "The source filter misclassified native, desktop app, or browser app tasks")
+        try check(HistoryTaskQueue.canCancel(pending, activeJobID: desktopRunning.id) &&
+                  HistoryTaskQueue.canCancel(desktopRunning, activeJobID: desktopRunning.id) &&
+                  !HistoryTaskQueue.canCancel(desktopRunning, activeJobID: nil) &&
+                  !HistoryTaskQueue.canCancel(browserApp, activeJobID: browserApp.id),
+                  "Task controls allowed cancellation for a different or completed job")
         let visibleImages = mixed.filter { $0.hasOutput && HistoryMediaFilter.image.includes($0, matching: "IMAGE PROMPT") }
         let visibleVideos = mixed.filter { $0.hasOutput && HistoryMediaFilter.video.includes($0, matching: "") }
         var visibleSelection = HistorySelection()
