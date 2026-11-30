@@ -121,6 +121,7 @@ import os
         }
         try await verifyDamagedSettings(executable: executable, settings: settings, libraryRoot: newRoot, model: folder)
         try await verifyDamagedSettingsInApp(executable: executable, settings: settings, libraryRoot: newRoot, adapter: adapter)
+        try await verifyStartupMigration(executable: executable, root: root, adapter: adapter)
 
         let stub = root.appendingPathComponent("slow-helper")
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
@@ -284,6 +285,49 @@ import os
         guard errors.isEmpty else { throw NativeFailure(message: errors.joined(separator: "\n")) }
         print("PASS: damaged App library settings preserve local inspection, prevent fallback writes, and permit explicit recovery")
         if canUseFallback { print("PASS: Web LoRA upload, download plan, model picker and Z-Image binding honor the damaged library settings") }
+    }
+
+    @MainActor private static func verifyStartupMigration(executable: URL, root: URL, adapter: URL) async throws {
+        let store = try LibraryStore(root: root.appendingPathComponent("legacy-migration-library"))
+        let raw = try await LibraryTool.run(["register", "seedvr2-3b", root.appendingPathComponent("offline-model").path,
+                                             "--validate-installations", "--root", store.root.path], executable: executable)
+        let installation = try LibraryTool.decode(LibraryInstallation.self, from: raw)
+        let unusableAdapter = root.appendingPathComponent("legacy.safetensors")
+        try FileManager.default.createDirectory(at: unusableAdapter, withIntermediateDirectories: false)
+        let studioDirectory = root.appendingPathComponent("legacy-studio")
+        let studio = StudioState(directory: studioDirectory, models: StudioModel.catalog())
+        studio.draft.modelID = "z-image-turbo"
+        studio.draft.loras = [StudioLoRA(path: unusableAdapter.path), StudioLoRA(path: adapter.path)]
+        studio.save()
+        let restored = StudioState(directory: studioDirectory, models: StudioModel.catalog())
+        guard restored.draft.loras.map(\.path) == [unusableAdapter.path, adapter.path] else {
+            throw NativeFailure(message: "Could not restore the saved LoRA draft fixture")
+        }
+        let previous = getenv("TURBOCIDER_MODEL_LIBRARY").map { String(cString: $0) }
+        setenv("TURBOCIDER_MODEL_LIBRARY", store.root.path, 1)
+        defer { if let previous { setenv("TURBOCIDER_MODEL_LIBRARY", previous, 1) } else { unsetenv("TURBOCIDER_MODEL_LIBRARY") } }
+
+        let controller = ModelLibraryController()
+        controller.refresh(studio: restored, migrate: true)
+        try await waitForRefresh(controller)
+        let installedIDs = controller.installations.map(\.id)
+        let savedPaths = try store.read().loras?.map(\.path)
+        guard installedIDs == [installation.id], restored.draft.modelPaths[installation.modelID] == installation.path,
+              savedPaths == [adapter.resolvingSymlinksInPath().path], controller.message?.contains(unusableAdapter.lastPathComponent) == true else {
+            throw NativeFailure(message: "A single unreadable legacy LoRA stopped startup discovery or hid the adapter error. " +
+                                "Installations: \(installedIDs.count), registered adapters: \(savedPaths?.count ?? 0), \(controller.message ?? "no error")")
+        }
+
+        try FileManager.default.removeItem(at: unusableAdapter)
+        try Data(repeating: 0, count: 16).write(to: unusableAdapter)
+        let retried = ModelLibraryController()
+        retried.refresh(studio: restored, migrate: true)
+        try await waitForRefresh(retried)
+        guard Set(retried.loras.map(\.path)) == Set([unusableAdapter, adapter].map { $0.resolvingSymlinksInPath().path }),
+              retried.installations.map(\.id) == [installation.id], retried.message == nil else {
+            throw NativeFailure(message: "Startup migration could not recover after restoring the legacy LoRA file")
+        }
+        print("PASS: startup publishes healthy registrations, reports a failed legacy LoRA and retries after repair")
     }
 
     @MainActor private static func waitForRefresh(_ controller: ModelLibraryController) async throws {

@@ -355,6 +355,7 @@ enum LibraryTool {
     func refresh(studio: StudioState, migrate: Bool = false) {
         perform(requiresRegistry: false) { [self] in
             let workspace = studio.workspaceResetID
+            var migrationWarnings: [String] = []
             do {
                 let location = try LibraryTool.decode([String: String].self, from: await LibraryTool.run(["location"]))
                 guard let path = location["root"] else { throw NativeFailure(message: "无法读取模型库目录。") }
@@ -385,7 +386,7 @@ enum LibraryTool {
                 let response = try await LibraryTool.run(["import", "{request}", "--root", root], payload: data)
                 if let raw = try JSONSerialization.jsonObject(with: response) as? [String: Any],
                    let result = raw["result"] as? [String: Any], let errors = result["errors"] as? [String: String], !errors.isEmpty {
-                    message = errors.sorted { $0.key < $1.key }.map { "\($0.key)：\($0.value)" }.joined(separator: "\n")
+                    migrationWarnings += errors.sorted { $0.key < $1.key }.map { "\($0.key)：\($0.value)" }
                 }
             }
             if migrate {
@@ -410,7 +411,12 @@ enum LibraryTool {
                     return result
                 }
                 for adapter in adapters {
-                    _ = try await LibraryTool.run(["register-lora", adapter.modelID, adapter.path, "--root", root])
+                    do { _ = try await LibraryTool.run(["register-lora", adapter.modelID, adapter.path, "--root", root]) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch {
+                        let name = URL(fileURLWithPath: adapter.path).lastPathComponent
+                        migrationWarnings.append("旧 LoRA 未能登记（\(name)）：\(error.localizedDescription)")
+                    }
                 }
             }
             if migrate, let config = studio.draft.acceleration {
@@ -419,9 +425,11 @@ enum LibraryTool {
                     // Older settings may retain another model's cache; infer the
                     // architecture from the manifest rather than the active draft.
                     do { _ = try await LibraryTool.run(["register-ane", "auto", path, "--root", root]) }
-                    catch { message = "旧 ANE 分区未能登记：\(error.localizedDescription)" }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { migrationWarnings.append("旧 ANE 分区未能登记：\(error.localizedDescription)") }
                 }
             }
+            if !migrationWarnings.isEmpty { message = migrationWarnings.joined(separator: "\n") }
             try await readIndex()
             // Keep explicit draft choices. New installations fill missing entries only.
             let currentPaths = studio.libraryModelPaths
