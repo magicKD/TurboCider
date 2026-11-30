@@ -451,9 +451,14 @@ struct LibraryStore: Sendable {
 
     /// Streaming SHA-256 avoids mapping multi-gigabyte weight files into memory.
     static func sha256(_ file: URL) throws -> String {
+        try Task.checkCancellation()
         let handle = try FileHandle(forReadingFrom: file); defer { try? handle.close() }
         var hash = SHA256()
-        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty { hash.update(data: data) }
+        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: data)
+        }
+        try Task.checkCancellation()
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

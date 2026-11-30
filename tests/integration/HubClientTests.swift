@@ -202,6 +202,7 @@ private final class ProgressProbe: @unchecked Sendable {
         let client = HubClient(provider: .huggingface, testEndpoint: endpoint)
         let downloader = LibraryDownloader(store: store, client: client)
         try await downloadRequiresCurrentPreview(client: client, root: root)
+        try await retryAfterVerificationCancellation(client: client, root: root)
         let slowSnapshot = try await client.snapshot(repository: "test/slow")
         guard let slowFile = slowSnapshot.files.first else { throw LibraryFailure(message: "Slow fixture is empty") }
         let progressProbe = ProgressProbe()
@@ -375,6 +376,46 @@ private final class ProgressProbe: @unchecked Sendable {
         }
         try check(stripped, "Credentials leaked to the CDN redirect")
         print("PASS: MS traversal, HF pinned pagination, shared-component skip, cross-provider hard-link dedup, FLUX inspection/reuse, Qwen BF16/GGUF and offline pinned Turbo ConvRot catalog, explicit supplement selection, mapped component hardlinks/provenance/roundtrip/collisions, integrity errors, cancellation, redirect credentials")
+    }
+
+    private static func retryAfterVerificationCancellation(client: HubClient, root: URL) async throws {
+        let store = try LibraryStore(root: root.appendingPathComponent("verification-cancel-library"))
+        let downloader = LibraryDownloader(store: store, client: client)
+        let request = LibraryDownloadRequest(modelID: "fixture", repository: "test/verification-cancel", provider: .huggingface)
+        let plan = try await downloader.plan(request)
+        guard plan.files.count == 2, let verified = plan.files[0].sha256, let interrupted = plan.files[1].sha256 else {
+            throw LibraryFailure(message: "Incomplete verification cancellation fixture")
+        }
+        let downloading = Task {
+            try await downloader.install(request) { event in
+                if event.phase == "verifying", event.file == "2-unverified.bin" {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }
+        do {
+            _ = try await downloading.value
+            throw LibraryFailure(message: "Cancellation at verification still installed the model")
+        } catch is CancellationError {}
+        let fm = FileManager.default
+        let blobs = store.root.appendingPathComponent("blobs")
+        guard fm.fileExists(atPath: blobs.appendingPathComponent(verified).path),
+              !fm.fileExists(atPath: blobs.appendingPathComponent(interrupted).path) else {
+            throw LibraryFailure(message: "Cancellation at verification committed the interrupted blob")
+        }
+        let staging = store.root.appendingPathComponent("staging")
+        guard try store.read().installations.isEmpty, try fm.contentsOfDirectory(atPath: staging.path).isEmpty else {
+            throw LibraryFailure(message: "Verification cancellation left an installation or staging files")
+        }
+        let retry = try await downloader.plan(request)
+        guard retry.cachedBytes == plan.files[0].size, retry.downloadBytes == plan.files[1].size else {
+            throw LibraryFailure(message: "Retry did not reuse only the file completed before cancellation")
+        }
+        let installed = try await downloader.install(request)
+        guard try store.read().installations.map(\.id) == [installed.id] else {
+            throw LibraryFailure(message: "Verification cancellation did not allow a clean install retry")
+        }
+        print("PASS: cancellation during verification retains completed cache and retries the interrupted file")
     }
 
     private static func downloadRequiresCurrentPreview(client: HubClient, root: URL) async throws {

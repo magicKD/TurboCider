@@ -75,7 +75,7 @@ class Handler(BaseHTTPRequestHandler):
             if repo == 'rotating':
                 data = ROTATING_PAYLOADS[path.split('/')[-1]]
                 return self.reply([{'type': 'file', 'path': 'weights.bin', 'size': len(data), 'lfs': {'oid': sha(data)}}])
-            if repo == 'interrupted':
+            if repo in ('interrupted', 'verification-cancel'):
                 return self.reply([{'type': 'file', 'path': name, 'size': len(data), 'lfs': {'oid': sha(data)}}
                                    for name, data in INTERRUPTED_FILES.items()])
             if repo == 'flux':
@@ -115,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(FLUX_FILES[name])
         if path.startswith('/test/rotating/resolve/'):
             return self.reply(ROTATING_PAYLOADS[path.split('/')[4]])
-        if path.startswith('/test/interrupted/resolve/'):
+        if path.startswith(('/test/interrupted/resolve/', '/test/verification-cancel/resolve/')):
             return self.reply(INTERRUPTED_FILES[name])
         if name.startswith('text_encoder/'):
             raise AssertionError('Shared encoder must not be downloaded')
@@ -188,6 +188,8 @@ def main(binary=ROOT / 'build/native/turbocider-hub-tests'):
         assert COUNTS.get(f'/test/repair/resolve/{REVISION}/weights.bin', 0) == 2, COUNTS
         assert COUNTS.get(f'/test/rotating/resolve/{REVISION}/weights.bin', 0) == 0, COUNTS
         assert COUNTS.get(f'/test/rotating/resolve/{UPDATED_REVISION}/weights.bin', 0) == 1, COUNTS
+        assert COUNTS.get(f'/test/verification-cancel/resolve/{REVISION}/1-verified.bin') == 1, COUNTS
+        assert COUNTS.get(f'/test/verification-cancel/resolve/{REVISION}/2-unverified.bin') == 2, COUNTS
         assert sum(COUNTS.get(f'/test/flux/resolve/{REVISION}/{component}/model.safetensors', 0)
                    for component in ('transformer', 'text_encoder', 'vae')) == 1, COUNTS
         assert not any(repo in path for path in COUNTS for repo in ('Qwen-Image-2.1', 'RelayVSR')), COUNTS
