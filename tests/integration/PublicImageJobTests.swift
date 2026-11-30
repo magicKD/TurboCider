@@ -586,40 +586,55 @@ enum PublicImageJobTests {
         print("PASS: readable history recovers a failed startup save in the same App session and accepts a new job")
 
         let cleanupRoot = root.appendingPathComponent("locked-worker-stage-recovery")
-        let cleanupOutput = cleanupRoot.appendingPathComponent("outputs/interrupted.png")
-        let cleanupStage = cleanupOutput.deletingLastPathComponent().appendingPathComponent(".tc-image-staging-\(UUID())")
-        let lockedStage = cleanupStage.appendingPathComponent("output.png")
-        try fm.createDirectory(at: cleanupStage, withIntermediateDirectories: true)
-        try png.write(to: lockedStage)
-        let cleanupReference = PublicImageWorker.Reference(requestID: UUID(), requestDigest: String(repeating: "a", count: 64),
-            runtimeFingerprint: NativeEngine.runtimeBuildIdentity(), stagedOutput: lockedStage.path, started: true, exitConfirmed: true)
-        let cleanupJob = NativeJob(id: UUID(), createdAt: Date(), request: NativeRequest(prompt: "Worker already exited", output: cleanupOutput.path),
-            state: "running", phase: "denoise", completed: 1, total: 4, elapsed: 1, publicWorker: cleanupReference)
+        func lockedWorkerStage(_ name: String) throws -> (job: NativeJob, stage: URL, temporary: URL) {
+            let output = cleanupRoot.appendingPathComponent("outputs/\(name).png")
+            let stage = output.deletingLastPathComponent().appendingPathComponent(".tc-image-staging-\(UUID())")
+            let temporary = stage.appendingPathComponent("output.png")
+            try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+            try png.write(to: temporary)
+            let reference = PublicImageWorker.Reference(requestID: UUID(), requestDigest: String(repeating: "a", count: 64),
+                runtimeFingerprint: NativeEngine.runtimeBuildIdentity(), stagedOutput: temporary.path, started: true, exitConfirmed: true)
+            let job = NativeJob(id: UUID(), createdAt: Date(), request: NativeRequest(prompt: "Worker already exited", output: output.path),
+                state: "running", phase: "denoise", completed: 1, total: 4, elapsed: 1, publicWorker: reference)
+            return (job, stage, temporary)
+        }
+        let earlier = try lockedWorkerStage("earlier")
+        let later = try lockedWorkerStage("later")
         let cleanupHistory = cleanupRoot.appendingPathComponent("jobs.json")
-        try JSONEncoder().encode([cleanupJob]).write(to: cleanupHistory)
-        try fm.setAttributes([.immutable: true], ofItemAtPath: lockedStage.path)
-        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: lockedStage.path) }
+        try JSONEncoder().encode([earlier.job, later.job]).write(to: cleanupHistory)
+        defer {
+            for item in [earlier, later] { try? fm.setAttributes([.immutable: false], ofItemAtPath: item.temporary.path) }
+        }
+        for item in [earlier, later] { try fm.setAttributes([.immutable: true], ofItemAtPath: item.temporary.path) }
         let cleanup = NativeJobStore(directory: cleanupRoot, workerExecutable: try worker("success"))
-        try check(cleanup.jobs.first?.id == cleanupJob.id && cleanup.jobs.first?.state == "cleanup_pending" &&
-                  cleanup.jobs.first?.supervisedWorker?.exitConfirmed == true &&
+        try check(cleanup.jobs.map(\.id) == [earlier.job.id, later.job.id] &&
+                  cleanup.jobs.allSatisfy { $0.state == "cleanup_pending" && $0.supervisedWorker?.exitConfirmed == true } &&
                   cleanup.busy && cleanup.workerCleanupPending && cleanup.storageError != nil,
-                  "Reopening did not fence work while a confirmed worker's staging file could not be removed")
+                  "Reopening did not fence work while confirmed workers' staging files could not be removed")
         await cleanup.refreshWorkerCleanup()
-        let lockedStageBytes = try Data(contentsOf: lockedStage)
-        try check(lockedStageBytes == png && cleanup.busy, "Locked staging bytes changed or the queue reopened early")
-        try fm.setAttributes([.immutable: false], ofItemAtPath: lockedStage.path)
+        let lockedStageBytes = try [earlier, later].map { try Data(contentsOf: $0.temporary) }
+        try check(lockedStageBytes == [png, png] && cleanup.busy, "Locked staging bytes changed or the queue reopened early")
+        try fm.setAttributes([.immutable: false], ofItemAtPath: later.temporary.path)
+        await cleanup.refreshWorkerCleanup()
+        let partiallyCleaned = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: cleanupHistory))
+        try check(partiallyCleaned.map(\.id) == [earlier.job.id, later.job.id] &&
+                  partiallyCleaned.map(\.state) == ["cleanup_pending", "interrupted"] &&
+                  fm.fileExists(atPath: earlier.temporary.path) && !fm.fileExists(atPath: later.stage.path) &&
+                  cleanup.busy && cleanup.workerCleanupPending && cleanup.storageError != nil,
+                  "An unrelated locked stage prevented saving cleanup of a later unlocked worker")
+        try fm.setAttributes([.immutable: false], ofItemAtPath: earlier.temporary.path)
         await cleanup.refreshWorkerCleanup()
         try check(!cleanup.busy && !cleanup.workerCleanupPending && cleanup.storageError == nil,
                   "Unlocked staging could not be cleaned in the same App session after startup")
         let cleaned = NativeJobStore(directory: cleanupRoot)
-        try check(cleaned.jobs.first?.id == cleanupJob.id && cleaned.jobs.first?.state == "interrupted" &&
-                  !fm.fileExists(atPath: cleanupStage.path) && !fm.fileExists(atPath: cleanupOutput.path),
-                  "Retry did not remove staging and save the original interrupted job")
+        try check(cleaned.jobs.map(\.id) == [earlier.job.id, later.job.id] && cleaned.jobs.allSatisfy { $0.state == "interrupted" } &&
+                  [earlier, later].allSatisfy { !fm.fileExists(atPath: $0.stage.path) && !fm.fileExists(atPath: $0.job.request.output) },
+                  "Retry did not remove staging and save the original interrupted jobs")
         let nextCleanupRequest = request(cleanup)
         let nextCleanupJob = try await cleanup.generateInQueue(modelURL: root, request: nextCleanupRequest,
             streamingRequest: NativeRequestV2(legacy: nextCleanupRequest, targetBytes: 10 << 30))
         try check(nextCleanupJob.state == "succeeded", "Successful worker cleanup retry did not restore admission")
-        print("PASS: staged worker cleanup blocked by a locked temporary file can recover without an App restart")
+        print("PASS: cleanup retries save each job independently while other staging remains locked")
 
         let corrupt = root.appendingPathComponent("corrupt-history")
         try fm.createDirectory(at: corrupt, withIntermediateDirectories: true)

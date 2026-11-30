@@ -405,19 +405,27 @@ final class NativeJobStore: ObservableObject {
     func refreshWorkerCleanup() async {
         guard workerCleanupPending, !workerRecoveryReadFailed else { return }
         guard await NativeProcessRunner.shared.pollCleanup(), workerCleanupPending else { return }
+        var stagingError: String?
         do {
             for i in jobs.indices where jobs[i].state == "cleanup_pending" {
                 guard var worker = jobs[i].supervisedWorker else { continue }
                 guard worker.exitConfirmed || worker.admission(jobID: jobs[i].id, store: directory).observe() == .exited else { continue }
                 worker.exitConfirmed = true; jobs[i].supervisedWorker = worker
-                try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
-                finishRecoveredJob(at: i, interruptedMessage: "工作进程已退出，可重新生成。")
+                do {
+                    try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
+                    finishRecoveredJob(at: i, interruptedMessage: "工作进程已退出，可重新生成。")
+                } catch {
+                    let message = error.localizedDescription
+                    jobs[i].error = message
+                    stagingError = stagingError ?? message
+                }
             }
             try persist()
-            historyStorageError = nil
+            historyStorageError = stagingError
             workerCleanupPending = jobs.contains { $0.state == "cleanup_pending" }
             busy = workerCleanupPending
-            sessionState = workerCleanupPending ? "等待旧工作进程退出" : "未加载"
+            if stagingError != nil { sessionState = "暂存结果清理待重试" }
+            else { sessionState = workerCleanupPending ? "等待旧工作进程退出" : "未加载" }
             if !workerCleanupPending, jobs.contains(where: { $0.runtimeWorker != nil }) {
                 await trimRuntimeProgramsAfterExit()
             }
