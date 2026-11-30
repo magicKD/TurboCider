@@ -104,6 +104,13 @@ import Darwin
         try check(fm.fileExists(atPath: original.path), "Source installation was removed")
         try check(try prefix(url("alternate-encoder.safetensors")) == sourcePrefix, "Selected source bytes changed")
         try check(try prefix(url("qwen/diffusion_models/qwen_image_2.1_bf16.safetensors")) == originalPrefix, "Original installation bytes changed")
+        try fm.createDirectory(at: url("replacement-folder/qwen3vl_8b_bf16.safetensors"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: url("replacement-folder/compatible.safetensors"), withDestinationURL: url("alternate-encoder.safetensors"))
+        let folderReplacement = try LibraryComponents.compose(.init(modelID: original.modelID, basePath: original.path,
+            components: ["encoder": url("replacement-folder").path]), store: store)
+        try check(URL(fileURLWithPath: folderReplacement.path).appendingPathComponent("text_encoders/qwen3vl_8b_bf16.safetensors")
+                  .resolvingSymlinksInPath().path == url("alternate-encoder.safetensors").path,
+                  "Qwen replacement folder did not skip a directory with a weight filename")
 
         // Hash-named source targets must retain the selected file's logical
         // extension, like Hugging Face snapshot symlinks.
@@ -288,6 +295,12 @@ import Darwin
         let flux = try LibraryComponents.compose(.init(modelID: "flux2-klein-4b", basePath: url("flux").path), store: store)
         try check(InstallationInspection.inspect(modelID: "flux2-klein-4b", root: URL(fileURLWithPath: flux.path)).status == "files_present", "Linked FLUX directory failed inspection")
         try check(URL(fileURLWithPath: flux.path).appendingPathComponent("transformer").resolvingSymlinksInPath().standardizedFileURL.path == url("flux/transformer").standardizedFileURL.path, "FLUX did not link the entire component directory")
+        try write("flux-wrong-type/transformer", Data("ordinary file".utf8))
+        try fm.createSymbolicLink(at: url("flux-wrong-type/vae"), withDestinationURL: url("flux/vae"))
+        let fluxTypes = try LibraryComponents.inventory(modelID: "flux2-klein-4b", root: url("flux-wrong-type"))
+        try check(fluxTypes.components.first { $0.kind == "dit" }?.status == "missing" &&
+                  fluxTypes.components.first { $0.kind == "vae" }?.status == "present",
+                  "FLUX inventory did not distinguish a stray file from a linked component directory")
         try reject("FLUX4B DiT accepted as 9B") {
             _ = try LibraryComponents.compose(.init(modelID: "flux2-klein-9b", basePath: url("flux").path), store: store)
         }
@@ -307,6 +320,15 @@ import Darwin
             ["cap_embedder.0.weight": [2560], "cap_embedder.1.bias": [3840]])
         try tensorFile("z/models/vae/ae.safetensors", ["decoder.conv_in.weight": [512, 16, 3, 3], "decoder.mid.block_1.conv1.weight": [512, 512, 3, 3]])
         try tensorFile("z/models/text_encoders/qwen_3_4b.safetensors", ["model.embed_tokens.weight": [151936, 2560], "model.layers.35.input_layernorm.weight": [2560]])
+        try fm.createDirectory(at: url("z/split_files/diffusion_models/z_image_turbo_bf16.safetensors"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: url("z/text_encoder/stray.safetensors"), withIntermediateDirectories: true)
+        let zSources = try LibraryComponents.inventory(modelID: "z-image-turbo", root: url("z"))
+        try check(zSources.components.first { $0.kind == "dit" }?.path == url("z/models/diffusion_models/z_image_turbo_bf16.safetensors").path &&
+                  zSources.components.first { $0.kind == "encoder" }?.path == url("z/models/text_encoders/qwen_3_4b.safetensors").path,
+                  "Z-Image preferred wrong-type placeholders over valid legacy files")
+        let zInherited = try LibraryComponents.compose(.init(modelID: "z-image-turbo", basePath: url("z").path), store: store)
+        try check(InstallationInspection.inspect(modelID: "z-image-turbo", root: URL(fileURLWithPath: zInherited.path)).status == "files_present",
+                  "Z-Image could not compose the valid fallback components")
         let z = try LibraryComponents.compose(.init(modelID: "z-image-turbo", basePath: url("z").path,
             components: ["encoder": url("flux/text_encoder").path]), store: store)
         let zRoot = URL(fileURLWithPath: z.path)

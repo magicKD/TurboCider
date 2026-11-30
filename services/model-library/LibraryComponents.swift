@@ -73,6 +73,7 @@ enum LibraryComponents {
     private static var fm: FileManager { .default }
     private static func exists(_ url: URL) -> Bool { fm.fileExists(atPath: url.path) }
     private static func directory(_ url: URL) -> Bool { componentFileInfo(url).map { ($0.st_mode & S_IFMT) == S_IFDIR } ?? false }
+    private static func regularFile(_ url: URL) -> Bool { componentFileInfo(url).map { ($0.st_mode & S_IFMT) == S_IFREG } ?? false }
     private static func canonical(_ path: String) throws -> URL {
         guard path.hasPrefix("/"), !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw LibraryFailure(message: "组件路径必须为无控制字符的绝对本机路径。")
@@ -101,11 +102,13 @@ enum LibraryComponents {
     }
     private static func find(_ model: String, _ kind: String, in root: URL) -> URL? {
         relatives(model, kind).map { root.appendingPathComponent($0) }.first { candidate in
-            if model == "qwen-image-2.1" { return componentFileInfo(candidate).map { ($0.st_mode & S_IFMT) == S_IFREG } ?? false }
-            if model == "z-image-turbo", kind == "encoder", directory(candidate) {
-                return ((try? fm.contentsOfDirectory(atPath: candidate.path)) ?? []).contains { $0.hasSuffix(".safetensors") }
+            if model == "qwen-image-2.1" || candidate.pathExtension == "safetensors" { return regularFile(candidate) }
+            guard directory(candidate) else { return false }
+            if model == "z-image-turbo", kind == "encoder" {
+                let names = (try? fm.contentsOfDirectory(atPath: candidate.path)) ?? []
+                return names.contains { $0.hasSuffix(".safetensors") && regularFile(candidate.appendingPathComponent($0)) }
             }
-            return exists(candidate)
+            return true
         }
     }
     private static func selected(_ path: String, model: String, kind: String) throws -> URL {
@@ -115,10 +118,10 @@ enum LibraryComponents {
         if model == "qwen-image-2.1" {
             for relative in qwen[kind]! {
                 let leaf = value.appendingPathComponent(URL(fileURLWithPath: relative).lastPathComponent)
-                if exists(leaf) { return try canonical(leaf.path) }
+                if regularFile(leaf) { return try canonical(leaf.path) }
             }
             let files = try fm.contentsOfDirectory(at: value, includingPropertiesForKeys: nil)
-                .filter { ["safetensors", "gguf"].contains($0.pathExtension) }
+                .filter { ["safetensors", "gguf"].contains($0.pathExtension) && regularFile($0) }
             guard files.count == 1 else { throw LibraryFailure(message: "请选择明确的 Qwen \(titles[kind]!) 权重文件，或仅含该组件的目录。") }
             return try canonical(files[0].path)
         }
