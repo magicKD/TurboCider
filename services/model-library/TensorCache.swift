@@ -13,10 +13,13 @@ struct TensorCacheSettings: Codable, Sendable {
         guard (0...3650).contains(value.retentionDays) else { throw LibraryFailure(message: "Invalid tensor cache retention.") }
         return value
     }
+    static func acquireLease() throws -> LibraryLease {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return try LibraryLease(file.appendingPathExtension("lock"))
+    }
     func save() throws {
         guard (0...3650).contains(retentionDays) else { throw LibraryFailure(message: "Retention must be 0 (keep) or 1...3650 days.") }
-        try FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let lease = try LibraryLease(Self.file.appendingPathExtension("lock")); defer { withExtendedLifetime(lease) {} }
+        let lease = try Self.acquireLease(); defer { withExtendedLifetime(lease) {} }
         try JSONEncoder().encode(self).write(to: Self.file, options: .atomic)
     }
 }
@@ -124,6 +127,14 @@ struct TensorCache {
             }
         }
         report.entries.sort { $0.modifiedAt < $1.modifiedAt }; return report
+    }
+    func pruneRetained(now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport? {
+        // Use the current setting and exclude retention writes until this sweep finishes.
+        let settingsLease = try TensorCacheSettings.acquireLease()
+        defer { withExtendedLifetime(settingsLease) {} }
+        let days = try TensorCacheSettings.read().retentionDays
+        guard days > 0 else { return nil }
+        return try prune(olderThanDays: days, now: now, leaseURL: leaseURL)
     }
     func prune(olderThanDays days: Int, now: Date = Date(), leaseURL: URL? = nil) throws -> TensorCacheReport {
         guard (0...3650).contains(days) else { throw LibraryFailure(message: "Invalid age threshold.") }

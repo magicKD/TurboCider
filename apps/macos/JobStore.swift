@@ -777,12 +777,13 @@ final class NativeJobStore: ObservableObject {
             sessionReport = nil
         } catch { sessionState = "释放失败 · 会话保留"; throw error }
     }
-    func pruneTensorCache(days: Int) async throws -> Data {
+    func pruneTensorCache(days: Int?) async throws -> Data {
         guard !busy, !externalServiceActive, !resolvingAcceleration else { throw NativeFailure(message: "请在推理与 API 空闲时清理缓存。") }
         busy = true; cancelRequested = false
         let previous = sessionState; sessionState = "正在清理可重建张量缓存…"
         defer { busy = false; tensorCacheTask = nil; sessionState = previous }
-        let work = Task { try await LibraryTool.run(["cache", "prune", String(days)]) }
+        let arguments = days.map { ["cache", "prune", String($0)] } ?? ["cache", "prune-retained"]
+        let work = Task { try await LibraryTool.run(arguments) }
         tensorCacheTask = work
         return try await work.value
     }

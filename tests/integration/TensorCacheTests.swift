@@ -123,6 +123,36 @@ import Darwin
             }
         }
         print("PASS: files occupying stale cache roots are reported and retain their bytes while healthy roots remain usable")
+
+        let settingsFile = root.appendingPathComponent("cache-settings.json")
+        setenv("TURBOCIDER_CACHE_SETTINGS", settingsFile.path, 1)
+        defer { unsetenv("TURBOCIDER_CACHE_SETTINGS") }
+        let automaticCandidate = try fixture("1", date: old)
+        try TensorCacheSettings(retentionDays: 7).save()
+        try check(try TensorCacheSettings.read().retentionDays == 7, "Could not read the original retention")
+        try TensorCacheSettings(retentionDays: 0).save()
+        try check(try cache.pruneRetained(now: now, leaseURL: freeLock) == nil && fm.fileExists(atPath: automaticCandidate.path),
+                  "An automatic sweep removed entries after retention was turned off")
+        try TensorCacheSettings(retentionDays: 90).save()
+        let retained = try cache.pruneRetained(now: now, leaseURL: freeLock)
+        try check(retained?.removedEntries == 0 && fm.fileExists(atPath: automaticCandidate.path),
+                  "An automatic sweep used the superseded shorter retention")
+        try TensorCacheSettings(retentionDays: 30).save()
+        do {
+            let settingsWriter = try TensorCacheSettings.acquireLease()
+            defer { withExtendedLifetime(settingsWriter) {} }
+            do {
+                _ = try cache.pruneRetained(now: now, leaseURL: freeLock)
+                throw LibraryFailure(message: "Automatic cleanup ignored a settings write in progress")
+            } catch {
+                try check(error.localizedDescription.contains("busy in another") && fm.fileExists(atPath: automaticCandidate.path),
+                          "Settings contention did not prevent cleanup")
+            }
+        }
+        let swept = try cache.pruneRetained(now: now, leaseURL: freeLock)
+        try check(swept?.removedEntries == 1 && !fm.fileExists(atPath: automaticCandidate.path),
+                  "Automatic cleanup did not use the most recently committed retention")
+        print("PASS: automatic cleanup obeys the latest retention, excludes concurrent saves and honors disabled cleanup")
         print("PASS: tensor retention, manual cleanup, active-runtime exclusion, unknown/media/model preservation, symlink safety, explicit diagnostic registration, nonrecursive age cleanup and forget-without-deletion")
     }
 }

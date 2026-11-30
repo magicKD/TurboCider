@@ -78,6 +78,8 @@ private struct Failure: Encodable { let ok = false; let error: String }
             case "prune" where args.count == 3:
                 guard let days = Int(args[2]) else { throw LibraryFailure(message: "Prune requires minimum age in days (0 means all recognized entries).") }
                 emit(Success(result: try TensorCache.standard.prune(olderThanDays: days)))
+            case "prune-retained" where args.count == 2:
+                emit(Success(result: try TensorCache.standard.pruneRetained()))
             case "help": print("turbocider cache inventory | settings | retain DAYS | prune DAYS | dump-directories | register-dumps DIRECTORY | forget-dumps DIRECTORY\nManage native LTX conditioning and explicitly registered FLUX/Z-Image dump tensors. retain 0 disables automatic cleanup. prune 0 removes recognized entries. Registration is nonrecursive; forgetting retains files. No model weights or media are removed.")
             default: throw LibraryFailure(message: "Use turbocider cache help.")
             }

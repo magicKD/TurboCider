@@ -9,6 +9,7 @@ import Combine
     @Published var message: String?
     func refresh() async {
         guard !busy else { return }; busy = true; defer { busy = false }
+        message = nil
         do {
             retentionDays = try LibraryTool.decode(TensorCacheSettings.self, from: await LibraryTool.run(["cache", "settings"])).retentionDays
             diagnosticDirectories = try LibraryTool.decode(DiagnosticTensorRegistry.self, from: await LibraryTool.run(["cache", "dump-directories"])).directories
@@ -31,19 +32,21 @@ import Combine
             message = remove ? "已停止管理此目录，文件保留。" : "已登记输出张量目录，未删除文件；这些张量将使用上方保留期限。"
         } catch { message = error.localizedDescription }
     }
-    func prune(store: NativeJobStore, days: Int) async {
+    func prune(store: NativeJobStore, days: Int?) async {
         guard !busy, !store.busy, !store.externalServiceActive, !store.resolvingAcceleration else { return }
         busy = true; defer { busy = false }
         do {
-            report = try LibraryTool.decode(TensorCacheReport.self, from: await store.pruneTensorCache(days: days))
-            message = "已清理 \(report!.removedEntries) 项，释放 \(ByteCountFormatter.string(fromByteCount: report!.removedBytes, countStyle: .file))。"
+            let data = try await store.pruneTensorCache(days: days)
+            guard let result = try LibraryTool.decode(TensorCacheReport?.self, from: data) else { return }
+            report = result
+            message = "已清理 \(result.removedEntries) 项，释放 \(ByteCountFormatter.string(fromByteCount: result.removedBytes, countStyle: .file))。"
         } catch { message = error.localizedDescription }
     }
     func automaticSweep(store: NativeJobStore) async {
         guard !busy, !store.busy, !store.externalServiceActive, !store.resolvingAcceleration else { return }
         do {
             let settings = try LibraryTool.decode(TensorCacheSettings.self, from: await LibraryTool.run(["cache", "settings"]))
-            if settings.retentionDays > 0 { await prune(store: store, days: settings.retentionDays) }
+            if settings.retentionDays > 0 { await prune(store: store, days: nil) }
         } catch { message = error.localizedDescription }
     }
 }
