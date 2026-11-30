@@ -35,6 +35,7 @@
   const bundled = new Map();
   const cache = new Map();
   const qwenOverrides = new Map();
+  const pendingSubmissions = new WeakMap();
   let visibleHistory = [];
   let settingsOpen = false;
   let modelPickerUpdate = null;
@@ -103,7 +104,7 @@
     return 'people.compose';
   }
 
-  async function submit(batch, items, signal) {
+  async function prepareSubmission(batch, items, signal) {
     const count = batch.jobs.reduce((total, job) => total + (job.stages ? 2 : 1), 0);
     if (count > maxBatchTasks) throw new Error(batchLimitMessage);
     const modelError = await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
@@ -162,21 +163,31 @@
           context: JSON.stringify(recipe) });
       }
     }
+    const request = { requestID: host.createRequestID(),
+      workflow: layered ? `${workflow}.staged` : workflow, ...selection, shots,
+      ...(override ? { qwenOptimizationOverride: override } : {}) };
+    return { request, displayIndices };
+  }
+
+  async function submit(batch, items, signal) {
+    const submission = pendingSubmissions.get(batch) || await prepareSubmission(batch, items, signal);
+    const { request, displayIndices } = submission;
     signal.throwIfAborted();
     let plan;
     try {
-      plan = await host.workflow.plan({ requestID: host.createRequestID(),
-        workflow: layered ? `${workflow}.staged` : workflow, ...selection, shots,
-        ...(override ? { qwenOptimizationOverride: override } : {}) });
+      plan = await host.workflow.plan(request);
     } catch (error) {
-      if (error.code === 'modelMissing' && selection.workbenchInstallationID) void refreshModelPicker();
+      if (error.code === 'modelMissing' && request.workbenchInstallationID) void refreshModelPicker();
       throw error;
     }
     signal.throwIfAborted();
     const notes = (plan.jobs ?? []).map(job => (job.optimizationNotes ?? []).join('，'));
     showOptimizationStatus(notes.every(note => note === notes[0]) ? notes[0] :
       notes.map((note, index) => note ? `任务 ${index + 1}：${note}。` : '').join(' '));
+    // A lost reply can leave the batch queued. Replan the same request on retry to recover its jobs.
+    pendingSubmissions.set(batch, submission);
     const jobs = await host.jobs.submit(plan.id);
+    pendingSubmissions.delete(batch);
     const cancel = () => Promise.allSettled(jobs.map(job => host.jobs.cancel(job.id)));
     if (signal.aborted) await cancel();
     else signal.addEventListener('abort', cancel, { once: true });

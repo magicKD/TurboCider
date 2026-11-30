@@ -1128,6 +1128,65 @@ test('priority: People Studio checks staged task counts before resolving referen
   assert.equal(await page.evaluate(() => plannedBatches[0].shots.length), 12);
 });
 
+test('People Studio retry recovers a job when the Mac queued it but the submit response was lost', async t => {
+  const page = await peopleStudio(t, () => {
+    const planned = new Map(), queued = new Map();
+    let nextRequest = 0;
+    let loseResponse = true;
+    window.failNextGeneration = false;
+    window.plannedRequests = [];
+    window.queuedIDs = [];
+    window.TurboCider = {
+      platform: 'browser',
+      storage: { async set() {} },
+      call: async () => [],
+      createRequestID: () => `request-${++nextRequest}`,
+      workflow: { async plan(request) {
+        plannedRequests.push(request);
+        const id = `plan-${plannedRequests.length}`;
+        planned.set(id, request.requestID);
+        return { id };
+      } },
+      jobs: {
+        async submit(id) {
+          const requestID = planned.get(id);
+          if (!queued.has(requestID)) {
+            const job = { id: `job-${queued.size + 1}`, createdAt: Date.now(),
+              model: 'qwen-image-2.1-turbo', prompt: 'A portrait', ...(failNextGeneration
+                ? { state: 'failed', error: 'Fixture generation failed.' }
+                : { state: 'succeeded', output: { id: 'result', url: '/samples/demo-person.webp' } }) };
+            window.failNextGeneration = false;
+            queued.set(requestID, job);
+            queuedIDs.push(job.id);
+          }
+          if (loseResponse) {
+            loseResponse = false;
+            throw new TypeError('The Mac connection was interrupted after queueing.');
+          }
+          return [queued.get(requestID)];
+        },
+        async list() { return [...queued.values()]; }
+      }
+    };
+  });
+  await page.locator('#wbPrompt').fill('A portrait');
+  await page.locator('#wbGo').click();
+  await page.locator('#wbRetry').click();
+  await page.waitForFunction(() => WB._W.results.length === 1);
+  const [first, recovered] = await page.evaluate(() => plannedRequests);
+  assert.deepEqual(recovered, first);
+  assert.deepEqual(await page.evaluate(() => queuedIDs), ['job-1']);
+  assert.equal(await page.evaluate(() => WB._W.results[0].tcID), 'job-1');
+
+  await page.evaluate(() => { window.failNextGeneration = true; });
+  await page.locator('#wbGo').click();
+  await page.locator('#wbErr').getByText('Fixture generation failed.').waitFor();
+  await page.locator('#wbRetry').click();
+  await page.waitForFunction(() => WB._W.results[0]?.tcID === 'job-3');
+  assert.deepEqual(await page.evaluate(() => plannedRequests.map(request => request.requestID)),
+    ['request-1', 'request-1', 'request-2', 'request-3']);
+});
+
 async function personImports(t) {
   return peopleStudio(t, () => {
     window.importedNames = [];
