@@ -352,7 +352,16 @@ final class NativeJobStore: ObservableObject {
                         }
                         // Worker exit is checkpointed before the finalizing receipt.
                         if jobs[i].state != "finalizing" {
-                            try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
+                            do {
+                                try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
+                            } catch {
+                                jobs[i].state = "cleanup_pending"
+                                jobs[i].error = error.localizedDescription
+                                historyStorageError = error.localizedDescription
+                                workerCleanupPending = true; busy = true
+                                sessionState = "旧工作进程已退出 · 暂存结果清理待重试"
+                                continue
+                            }
                         }
                     }
                     if jobs[i].state == "finalizing" {
