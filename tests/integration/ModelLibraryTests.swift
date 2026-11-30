@@ -256,6 +256,7 @@ import Darwin
         var failInspection = false
         var incompletePaths = Set<String>()
         var unsupportedPaths = Set<String>()
+        var failComponentPaths = Set<String>()
         var failPaths = Set<String>()
         var failListOnce = false
         var maximumConcurrentCalls = 0
@@ -279,6 +280,7 @@ import Darwin
             try Task.checkCancellation()
             switch arguments[0] {
             case "components":
+                if failComponentPaths.contains(arguments[2]) { throw NativeFailure(message: "fixture component scan failed") }
                 return try response(LibraryComponentInventory(modelID: arguments[1], path: arguments[2], supported: true, detail: "fixture", components: []))
             case "inspect":
                 if failInspection { throw NativeFailure(message: "fixture inspection failed") }
@@ -531,8 +533,72 @@ import Darwin
         try await managedInstallationSelection(directory: directory)
         try await aneSelection(directory: directory)
         try await switchingRootAfterIndexFailure(directory: directory)
+        try await switchingRootInvalidatesInspectionState(directory: directory)
         try await importingPathsChecksInstallations(directory: directory)
         print("PASS: queued LoRA registration FIFO, duplicate/model identity, failure/index visibility, root switching and cancellation")
+    }
+
+    private static func switchingRootInvalidatesInspectionState(directory: URL) async throws {
+        let oldRoot = directory.appendingPathComponent("old-inspection-library")
+        let newRoot = directory.appendingPathComponent("new-inspection-library")
+        let available = directory.appendingPathComponent("same-component-path")
+        let pending = directory.appendingPathComponent("same-readiness-path")
+        for path in [available, pending] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        }
+        let modelID = "qwen-image-2.1"
+        let old = Helper(), new = Helper()
+        defer { old.release(); new.release() }
+        old.incompletePaths.insert(available.path)
+        old.failComponentPaths.insert(pending.path)
+        let controller = ModelLibraryController(root: oldRoot, metadataRunner: { arguments in
+            let helper = arguments.last == newRoot.path ? new : old
+            return try await helper.run(arguments)
+        })
+        let studio = StudioState(directory: directory.appendingPathComponent("inspection-switch-draft"), models: [])
+        controller.inspect(modelID: modelID, path: available.path)
+        try await wait("record old installation inspection") { !controller.busy }
+        controller.inspectComponents(modelID: modelID, path: available.path)
+        try await wait("record old component inventory") { !controller.busy }
+        controller.inspectComponents(modelID: modelID, path: pending.path)
+        try await wait("record old component error") { !controller.busy }
+        try check(controller.inspection(modelID: modelID, path: available.path)?.status == "incomplete" &&
+                  controller.components(modelID: modelID, path: available.path) != nil &&
+                  controller.componentError(modelID: modelID, path: pending.path) != nil,
+                  "Old installation inspection fixture did not publish cached state")
+        old.holdCommand = "inspect"
+        let pendingCheck = Task { await controller.canUseForCreation(modelID: modelID, path: pending.path, downloaded: true) }
+        try await wait("hold readiness check in previous library") { old.isHeld }
+
+        controller.configure(root: newRoot, studio: studio)
+        try await wait("switch libraries while readiness is pending") { !controller.busy }
+        try check(controller.inspection(modelID: modelID, path: available.path) == nil &&
+                  controller.components(modelID: modelID, path: available.path) == nil &&
+                  controller.componentError(modelID: modelID, path: pending.path) == nil,
+                  "Switching the library retained old inspection results or blocked automatic component retry")
+        controller.inspectComponents(modelID: modelID, path: pending.path)
+        try await wait("automatically retry previously failed component inspection") { !controller.busy }
+        try check(controller.components(modelID: modelID, path: pending.path) != nil,
+                  "Previously failed components did not retry in the new library")
+
+        new.holdCommand = "inspect"
+        let nextCheck = Task { await controller.canUseForCreation(modelID: modelID, path: pending.path, downloaded: true) }
+        try await wait("start independent readiness check for the same path in the new library") { new.isHeld }
+        old.release()
+        try check(await pendingCheck.value == false && controller.inspection(modelID: modelID, path: pending.path) == nil,
+                  "Late readiness from the old library published into the new library")
+        var joined = false
+        let coalesced = Task {
+            joined = true
+            return await controller.canUseForCreation(modelID: modelID, path: pending.path, downloaded: true)
+        }
+        try await wait("join the new readiness check after the previous check ends") { joined }
+        try check(new.calls.filter { $0.first == "inspect" }.count == 1, "Old readiness cleanup discarded the active new check")
+        new.release()
+        let ready = await nextCheck.value, joinedReady = await coalesced.value
+        try check(ready && joinedReady && controller.inspection(modelID: modelID, path: pending.path)?.status == "files_present",
+                  "Fresh inspection did not recover readiness in the new library")
+        print("PASS: root switch invalidates component and readiness caches, retries, and separates late previous checks")
     }
 
     private static func switchingRootAfterIndexFailure(directory: URL) async throws {

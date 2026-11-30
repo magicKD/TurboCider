@@ -97,6 +97,7 @@ enum LibraryTool {
     @Published private(set) var event: LibraryDownloadEvent?
     @Published var message: String?
     @Published private(set) var inspections: [String: InstallationInspection] = [:]
+    private var inspectionRootID = UUID()
     private var creationChecks: [String: Task<Bool, Never>] = [:]
     private var inspectionRequests: [String: UUID] = [:]
     @Published private(set) var componentInventories: [String: LibraryComponentInventory] = [:]
@@ -182,7 +183,11 @@ enum LibraryTool {
         let key = inspectionKey(modelID: modelID, path: path)
         let report = inspections[key]
         guard downloaded, UpscaleVariant.from(modelID: modelID) == nil else { return report?.status != "incomplete" }
-        if let check = creationChecks[key] { return await check.value }
+        let rootID = inspectionRootID
+        if let check = creationChecks[key] {
+            let ready = await check.value
+            return inspectionRootID == rootID && ready
+        }
         // Installed files can change outside the model library. Reuse recent reports
         // across browser polls and recheck incomplete installations sooner.
         if let report, Date().timeIntervalSince(report.checkedAt) < (report.status == "files_present" ? 60 : 10) {
@@ -191,6 +196,7 @@ enum LibraryTool {
         let check = Task { (try? await readInspection(modelID: modelID, path: path))?.status == "files_present" }
         creationChecks[key] = check
         let ready = await check.value
+        guard inspectionRootID == rootID else { return false }
         creationChecks.removeValue(forKey: key)
         return ready
     }
@@ -272,6 +278,13 @@ enum LibraryTool {
         installations = []
         loras = []
         anePartitions = []
+        inspectionRootID = UUID()
+        for check in creationChecks.values { check.cancel() }
+        creationChecks.removeAll()
+        inspectionRequests.removeAll()
+        inspections.removeAll()
+        componentInventories.removeAll()
+        componentErrors.removeAll()
         installationGeneration &+= 1
     }
     private func readIndex(root libraryRoot: String? = nil) async throws {
