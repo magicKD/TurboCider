@@ -25,12 +25,12 @@ enum PublicImageJobTests {
             if sys.stdin.buffer.read(1)!=b'\\1':sys.exit(1)
             wire=json.loads(Path(sys.argv[2]).read_text());request=wire['native_request_v2'];out=request['outputs'][0]
             mode='\(mode)'
-            if mode=='hang':signal.signal(signal.SIGTERM,signal.SIG_IGN)
+            if mode in ['hang','gated-cancel']:signal.signal(signal.SIGTERM,signal.SIG_IGN)
             pixels=base64.b64decode('\(png.base64EncodedString())') if mode!='invalid_png' else b'not a PNG'
             Path(out['path']).write_bytes(pixels)
             if mode=='hang':
                 while True:time.sleep(1)
-            if mode=='gated':
+            if mode in ['gated','gated-cancel']:
                 release=Path(sys.argv[2]).with_name('fixture-release')
                 for _ in range(400):
                     if release.is_file():break
@@ -488,6 +488,42 @@ enum PublicImageJobTests {
         try restored.enqueueGenerationJobs([retry])
         try restored.cancelGeneration(retry.id)
         try check(!fm.fileExists(atPath: original.output), "Cancelled worker published output")
+
+        let restartCancellation = NativeJobStore(directory: root.appendingPathComponent("restart-while-cancelling"),
+            workerExecutable: try worker("gated-cancel"))
+        let stopRequest = request(restartCancellation)
+        let stoppingTask = Task { try await restartCancellation.generateInQueue(modelURL: root, request: stopRequest,
+            streamingRequest: NativeRequestV2(legacy: stopRequest, targetBytes: 10 << 30)) }
+        let (stoppingJob, stopGate) = try await waitForGatedWorker(restartCancellation)
+        let stopHistory = restartCancellation.directory.appendingPathComponent("jobs.json")
+        try restartCancellation.cancelGeneration(stoppingJob.id)
+        var recordedStop = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: stopHistory))
+        try check(recordedStop.first?.id == stoppingJob.id && recordedStop.first?.state == "cancelling" &&
+                  recordedStop.first?.publicWorker?.cancellationRequested == true,
+                  "The stop request was not saved before restart")
+        // An existing history may record only the cancelling state at the first restart.
+        recordedStop[0].publicWorker?.cancellationRequested = nil
+        try JSONEncoder().encode(recordedStop).write(to: stopHistory, options: .atomic)
+        let firstReopen = NativeJobStore(directory: restartCancellation.directory)
+        let secondReopen = NativeJobStore(directory: restartCancellation.directory)
+        let pendingStop = try Data(contentsOf: stopHistory)
+        try check(firstReopen.workerCleanupPending && secondReopen.workerCleanupPending &&
+                  secondReopen.jobs.first?.state == "cleanup_pending", "Restart admitted work before the cancelled worker exited")
+        await secondReopen.refreshWorkerCleanup()
+        try check(secondReopen.busy, "Worker still winding down released the queue")
+        try Data().write(to: stopGate)
+        do { _ = try await stoppingTask.value; throw NativeFailure(message: "Stopping worker unexpectedly published") }
+        catch is CancellationError {}
+        // The original store exists only to drive the child to exit, so restore the last restart checkpoint.
+        try pendingStop.write(to: stopHistory, options: .atomic)
+        await secondReopen.refreshWorkerCleanup()
+        let finalStop = NativeJobStore(directory: restartCancellation.directory)
+        try check(!secondReopen.busy && !secondReopen.workerCleanupPending &&
+                  finalStop.jobs.first?.id == stoppingJob.id && finalStop.jobs.first?.state == "cancelled" &&
+                  finalStop.jobs.first?.phase == "cancelled" && !fm.fileExists(atPath: stopRequest.output),
+                  "A durably requested cancellation became interrupted after the worker exited and the App reopened")
+        print("PASS: repeat App restart preserves requested cancellation until the worker exits")
+
         for (mode, started, exitConfirmed) in [("never-started", false, false), ("unknown-launch", true, false),
                                                 ("confirmed-exit", true, true)] {
             let folder = root.appendingPathComponent(mode)

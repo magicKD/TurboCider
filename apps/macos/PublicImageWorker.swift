@@ -12,6 +12,7 @@ enum PublicImageWorker {
         let stagedOutput: String
         var started = false
         var exitConfirmed = false
+        var cancellationRequested: Bool? = nil
         func directory(jobID: UUID, store: URL) -> URL {
             store.appendingPathComponent("worker-jobs", isDirectory: true)
                 .appendingPathComponent(jobID.uuidString.lowercased(), isDirectory: true)

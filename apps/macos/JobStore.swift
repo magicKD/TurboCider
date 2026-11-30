@@ -334,6 +334,9 @@ final class NativeJobStore: ObservableObject {
             if FileManager.default.fileExists(atPath: file.path) {
                 jobs = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: file))
                 for i in jobs.indices where !jobs[i].isTerminal {
+                    if jobs[i].state == "cancelling" {
+                        jobs[i].supervisedWorker?.cancellationRequested = true
+                    }
                     if var worker = jobs[i].supervisedWorker {
                         if !worker.exitConfirmed {
                             let admission = worker.admission(jobID: jobs[i].id, store: directory)
@@ -361,8 +364,7 @@ final class NativeJobStore: ObservableObject {
                             jobs[i].state = "failed"; jobs[i].error = error.localizedDescription
                         }
                     } else {
-                        jobs[i].state = "interrupted"
-                        jobs[i].error = "上次运行已中断，可复用参数重新生成。"
+                        finishRecoveredJob(at: i, interruptedMessage: "上次运行已中断，可复用参数重新生成。")
                     }
                 }
                 do {
@@ -400,7 +402,7 @@ final class NativeJobStore: ObservableObject {
                 guard worker.exitConfirmed || worker.admission(jobID: jobs[i].id, store: directory).observe() == .exited else { continue }
                 worker.exitConfirmed = true; jobs[i].supervisedWorker = worker
                 try ImageOutputTransaction.discardWorkerStaging(worker.stagedOutput, destination: jobs[i].request.output)
-                jobs[i].state = "interrupted"; jobs[i].error = "工作进程已退出，可重新生成。"
+                finishRecoveredJob(at: i, interruptedMessage: "工作进程已退出，可重新生成。")
             }
             try persist()
             historyStorageError = nil
@@ -411,6 +413,17 @@ final class NativeJobStore: ObservableObject {
                 await trimRuntimeProgramsAfterExit()
             }
         } catch { historyStorageError = error.localizedDescription }
+    }
+
+    private func finishRecoveredJob(at index: Int, interruptedMessage: String) {
+        if jobs[index].supervisedWorker?.cancellationRequested == true {
+            jobs[index].state = "cancelled"
+            jobs[index].phase = "cancelled"
+            jobs[index].error = nil
+        } else {
+            jobs[index].state = "interrupted"
+            jobs[index].error = interruptedMessage
+        }
     }
 
     private func persist() throws {
@@ -689,6 +702,7 @@ final class NativeJobStore: ObservableObject {
         engine?.cancel()
         if let id = activeID, let i = jobs.firstIndex(where: { $0.id == id }) {
             jobs[i].state = "cancelling"
+            jobs[i].supervisedWorker?.cancellationRequested = true
             // Cancellation is already in progress. Its terminal write may recover the history.
             do { try persist() } catch { cancellationSaveFailure = (id, error.localizedDescription) }
         }
