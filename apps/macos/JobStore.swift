@@ -364,7 +364,14 @@ final class NativeJobStore: ObservableObject {
                         jobs[i].error = "上次运行已中断，可复用参数重新生成。"
                     }
                 }
-                try persist()
+                do {
+                    try persist()
+                } catch {
+                    // The recovered records can be saved again without rereading history.
+                    historyStorageError = error.localizedDescription
+                    workerCleanupPending = true; busy = true
+                    sessionState = "历史任务恢复尚未保存 · 存储恢复后请检查清理状态"
+                }
             }
         } catch {
             historyStorageError = error.localizedDescription

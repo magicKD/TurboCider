@@ -420,6 +420,38 @@ enum PublicImageJobTests {
             try check(!fm.fileExists(atPath: pendingRequest.output), "Recovery published an unverified worker image: \(mode)")
         }
         print("PASS: restart cleans staged pictures after confirmed worker exit and preserves unconfirmed staging")
+
+        let startupFolder = root.appendingPathComponent("startup-history-save-recovery")
+        try fm.createDirectory(at: startupFolder.appendingPathComponent("outputs"), withIntermediateDirectories: true)
+        let startupHistory = startupFolder.appendingPathComponent("jobs.json")
+        let interruptedRequest = NativeRequest(prompt: "Previously running", output: startupFolder.appendingPathComponent("outputs/interrupted.png").path)
+        let interrupted = NativeJob(id: UUID(), createdAt: Date(), request: interruptedRequest,
+            state: "running", phase: "denoise", completed: 1, total: 4, elapsed: 1)
+        let startupBytes = try JSONEncoder().encode([interrupted])
+        try startupBytes.write(to: startupHistory)
+        try fm.setAttributes([.immutable: true], ofItemAtPath: startupHistory.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: startupHistory.path) }
+        let startup = NativeJobStore(directory: startupFolder, workerExecutable: try worker("success"))
+        try check(startup.jobs.first?.id == interrupted.id && startup.jobs.first?.state == "interrupted" &&
+                  startup.busy && startup.workerCleanupPending && startup.storageError != nil,
+                  "Startup did not recover readable history or blocked admission incorrectly after its write failed")
+        await startup.refreshWorkerCleanup()
+        let lockedHistory = try Data(contentsOf: startupHistory)
+        try check(startup.busy && startup.workerCleanupPending && lockedHistory == startupBytes,
+                  "Unwritable history changed or let new work run before startup recovery was saved")
+        try fm.setAttributes([.immutable: false], ofItemAtPath: startupHistory.path)
+        await startup.refreshWorkerCleanup()
+        try check(!startup.busy && !startup.workerCleanupPending && startup.storageError == nil,
+                  "Readable startup history could not retry its interrupted save after disk recovery")
+        let persistedStartup = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: startupHistory))
+        try check(persistedStartup.count == 1 && persistedStartup.first?.id == interrupted.id && persistedStartup.first?.state == "interrupted",
+                  "Startup retry did not save the original task with its interrupted state")
+        let nextStartupRequest = request(startup)
+        let nextStartupJob = try await startup.generateInQueue(modelURL: root, request: nextStartupRequest,
+            streamingRequest: NativeRequestV2(legacy: nextStartupRequest, targetBytes: 10 << 30))
+        try check(nextStartupJob.state == "succeeded", "Startup retry left the generation queue unusable")
+        print("PASS: readable history recovers a failed startup save in the same App session and accepts a new job")
+
         let corrupt = root.appendingPathComponent("corrupt-history")
         try fm.createDirectory(at: corrupt, withIntermediateDirectories: true)
         let bytes = Data("broken history".utf8)
