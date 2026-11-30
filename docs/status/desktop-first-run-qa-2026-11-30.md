@@ -183,6 +183,20 @@
 
 第十轮原始记录在 `build/desktop-first-run-tenth.wuo6c3Zh/`、`build/qa-service-terminal-restart.8BKDKi/`、`build/qa-web-draft-storage.DG5qjBpE/` 和 `build/qa-external-model-retry.7VQyBXxx/`。
 
+## 第十一轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 另存视频过程中正常退出 App | 旧版解压 App 的「另存为」已复制完成但尚未发布目标时按 ⌘Q，进程直接退出，目标缺失并遗留暂存副本。 | 新版在真实窗口显示正在等待另存，发布完成后自动退出。输出与源 MP4 逐字节相同，暂存目录已清理。制造实际目标冲突时 App 留在原窗口，原目标中的标记文件保留。Swift 回归另覆盖多个并行导出。 |
+| 另存失败后换文件名重试 | 在真实窗口中，改名重试已成功写出 MP4，但仍显示上一次目标被目录占用的错误。 | 最终解压 App 再现目标冲突，确实显示此次错误并保持窗口开启。改名重试后旧提示清除，目标 MP4 与源文件逐字节相同，冲突目录的标记文件保留，App 可正常退出。 |
+| 启动时历史可读，恢复状态写入失败 | 对可读的旧任务文件设置真实 macOS Locked 标记。初始化读到了旧记录，但恢复写入失败后，「检查清理状态」无法在当前进程恢复接单。 | 解除锁定后，在同一 `NativeJobStore` 中重试并持久化原记录的中断状态，随后可完成模拟任务。历史真正损坏时仍停止接单。 |
+| 组件组合写盘成功，随后刷模型库失败或取消 | 真正的模型助手已创建新安装 ID，旧界面丢弃结果并保持表单开启，容易再次提交。 | 已确认的同一条安装仍可查看，表单完成，当前创作设置保留。保留真实刷新错误或取消反馈。15 组模型库测试连续通过三轮，原生组件测试的 73 项断言通过。 |
+| 网页移除素材后刷新列表失败 | Mac 已确认移除，后续读取返回 503，网页仍显示旧卡片和失效的结果入口。 | 仅在 Mac 确认后移除对应卡片并更新结果入口，任务记录保留。列表刷新失败同时报告移除成功和实际读取错误，队列连接状态独立显示。较旧响应也不能恢复已移除的链接。61 项 Chromium 工作流通过。 |
+
+本轮通过 74 项仓库测试、61 项 Chromium 工作流，以及无模型的 Swift 视频播放与导出、本地 API、LAN、模型库和工作进程集成。最终 ZIP 普通解压后通过严格验签，包内 CLI 通过 8 项生命周期与 RPC 检查及五项自检。打包的五个改动源文件哈希与工作区一致，包内网页脚本也已逐字节核对。本轮没有下载或运行真实模型。临时签名包的 Gatekeeper 检查仍为拒绝，本机有效签名身份数为 0。
+
+第十一轮原始记录在 `build/desktop-first-run-eleventh.y5nAMpzB/`、`build/qa-startup-history-retry.1rg4af/`、`build/qa-composition-refresh.ZPUH4n4P/` 和 `build/qa-web-gallery-removal.dVwrv0dZ/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
