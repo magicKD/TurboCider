@@ -246,9 +246,11 @@ final class NativeJobStore: ObservableObject {
         didSet { if !busy && oldValue { startGenerationQueue() } }
     }
     @Published private(set) var workerCleanupPending = false
-    @Published private(set) var storageError: String? {
-        didSet { if storageError != oldValue { startGenerationQueue() } }
+    @Published private var historyStorageError: String? {
+        didSet { if historyStorageError != oldValue { startGenerationQueue() } }
     }
+    @Published private var cancellationSaveFailure: (jobID: UUID, message: String)?
+    var storageError: String? { historyStorageError ?? cancellationSaveFailure?.message }
     private(set) var retainedResultsError: String?
     @Published private(set) var sessionState = "未加载"
     @Published private(set) var requiresProcessRestart = false
@@ -362,7 +364,7 @@ final class NativeJobStore: ObservableObject {
                 try persist()
             }
         } catch {
-            storageError = error.localizedDescription
+            historyStorageError = error.localizedDescription
             workerRecoveryReadFailed = true; workerCleanupPending = true; busy = true
             sessionState = "无法确认历史任务状态 · 请修复历史记录后重新打开 App"
         }
@@ -390,19 +392,23 @@ final class NativeJobStore: ObservableObject {
                 jobs[i].state = "interrupted"; jobs[i].error = "工作进程已退出，可重新生成。"
             }
             try persist()
-            storageError = nil
+            historyStorageError = nil
             workerCleanupPending = jobs.contains { $0.state == "cleanup_pending" }
             busy = workerCleanupPending
             sessionState = workerCleanupPending ? "等待旧工作进程退出" : "未加载"
             if !workerCleanupPending, jobs.contains(where: { $0.runtimeWorker != nil }) {
                 await trimRuntimeProgramsAfterExit()
             }
-        } catch { storageError = error.localizedDescription }
+        } catch { historyStorageError = error.localizedDescription }
     }
 
     private func persist() throws {
         try JSONEncoder().encode(jobs).write(to: directory.appendingPathComponent("jobs.json"), options: .atomic)
         lastPersist = Date()
+        if let cancellationSaveFailure, jobs.contains(where: { $0.id == cancellationSaveFailure.jobID && $0.isTerminal }) {
+            self.cancellationSaveFailure = nil
+            startGenerationQueue()
+        }
     }
     func deleteJob(_ id: UUID) throws {
         try deleteJobs([id])
@@ -492,7 +498,7 @@ final class NativeJobStore: ObservableObject {
                 for index in jobs.indices where unrestored.contains(URL(fileURLWithPath: jobs[index].request.output).resolvingSymlinksInPath()) {
                     jobs[index].outputDeleted = true
                 }
-                do { try persist() } catch { storageError = error.localizedDescription }
+                do { try persist() } catch { historyStorageError = error.localizedDescription }
                 forgetTrashedResults(Set(unrestored))
                 throw NativeFailure(message: "删除未完成：\(deletionError.localizedDescription)。\(unrestored.count) 个文件未能自动恢复，请在废纸篓中找回。")
             }
@@ -659,7 +665,8 @@ final class NativeJobStore: ObservableObject {
         engine?.cancel()
         if let id = activeID, let i = jobs.firstIndex(where: { $0.id == id }) {
             jobs[i].state = "cancelling"
-            do { try persist() } catch { storageError = error.localizedDescription }
+            // Cancellation is already in progress. Its terminal write may recover the history.
+            do { try persist() } catch { cancellationSaveFailure = (id, error.localizedDescription) }
         }
     }
     @discardableResult
@@ -933,7 +940,7 @@ final class NativeJobStore: ObservableObject {
                 jobs[i].error = error.localizedDescription
                 jobs[i].elapsed = Self.seconds(start.duration(to: .now))
                 if !transaction.published { transaction.discardRecovery() }
-                do { try persist() } catch { storageError = error.localizedDescription }
+                do { try persist() } catch { historyStorageError = error.localizedDescription }
             }
             sessionState = "超分未完成 · 原图已保留"
             throw error
@@ -1003,7 +1010,7 @@ final class NativeJobStore: ObservableObject {
         } onCancel: {
             Task { @MainActor [weak self] in
                 do { try self?.cancelGeneration(job.id) }
-                catch { self?.storageError = error.localizedDescription }
+                catch { self?.historyStorageError = error.localizedDescription }
             }
         }
     }
@@ -1014,7 +1021,7 @@ final class NativeJobStore: ObservableObject {
 
     private func startGenerationQueue() {
         guard generationQueue == nil else { return }
-        if let failure = storageError ?? (requiresProcessRestart ? "请重启 App 恢复推理会话。" : nil) {
+        if let failure = historyStorageError ?? (requiresProcessRestart ? "请重启 App 恢复推理会话。" : nil) {
             let waiters = generationWaiters
             generationWaiters.removeAll()
             afterGenerationUpscales.removeAll()
@@ -1077,7 +1084,7 @@ final class NativeJobStore: ObservableObject {
         } catch {
             afterGenerationUpscales.removeValue(forKey: job.id)
             do { try finishQueuedGeneration(job.id, error: error is CancellationError ? nil : error) }
-            catch { storageError = error.localizedDescription }
+            catch { historyStorageError = error.localizedDescription }
             generationWaiters.removeValue(forKey: job.id)?.resume(throwing: error)
         }
     }
@@ -1414,15 +1421,15 @@ final class NativeJobStore: ObservableObject {
                     // The finalizing receipt is already durable. Do not turn a
                     // published image into a failed/cancelled job if final save fails.
                     jobs[i].state = "finalizing"
-                    storageError = failure.localizedDescription
+                    historyStorageError = failure.localizedDescription
                 } else if workerCleanupPending {
                     imageTransaction?.retainForWorkerCleanup()
                     jobs[i].state = "cleanup_pending"
-                    do { try persist() } catch { storageError = error.localizedDescription }
+                    do { try persist() } catch { historyStorageError = error.localizedDescription }
                 } else {
                     imageTransaction?.discardRecovery()
                     jobs[i].state = cancelled ? "cancelled" : "failed"
-                    do { try persist() } catch { storageError = error.localizedDescription }
+                    do { try persist() } catch { historyStorageError = error.localizedDescription }
                 }
             }
             if imageTransaction?.published == true {
@@ -1506,7 +1513,7 @@ final class NativeJobStore: ObservableObject {
         current.firstDenoiseStepSeconds = telemetry.firstDenoiseStepSeconds
         jobs[i] = current
         if Date().timeIntervalSince(lastPersist) > 1 {
-            do { try persist() } catch { storageError = error.localizedDescription; cancel() }
+            do { try persist() } catch { historyStorageError = error.localizedDescription; cancel() }
         }
     }
 }

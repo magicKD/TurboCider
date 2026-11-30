@@ -234,6 +234,54 @@ enum PublicImageJobTests {
         try check(failedBeforeWorkerExit && !fm.fileExists(atPath: blockedRequest.output),
                   "Queued caller hung when cancellation could not save while foreground work was active")
         print("PASS: queued cancellation reports a persistence failure while foreground work continues")
+
+        for activeStartedInQueue in [true, false] {
+            let folder = root.appendingPathComponent("active-cancel-recovery-\(activeStartedInQueue)")
+            let cancelling = NativeJobStore(directory: folder, workerExecutable: gatedWorker)
+            let cancellingRequest = request(cancelling)
+            let cancellingIntent = NativeRequestV2(legacy: cancellingRequest, targetBytes: 10 << 30)
+            let cancellable = Task {
+                if activeStartedInQueue {
+                    return try await cancelling.generateInQueue(modelURL: root, request: cancellingRequest, streamingRequest: cancellingIntent)
+                }
+                return try await cancelling.generate(modelURL: root, request: cancellingRequest, streamingRequest: cancellingIntent)
+            }
+            let (cancellingJob, _) = try await waitForGatedWorker(cancelling)
+            var pending = cancellingRequest
+            pending.output = folder.appendingPathComponent("outputs/pending.png").path
+            let pendingRequest = pending
+            let next = Task { try await cancelling.generateInQueue(modelURL: root, request: pendingRequest,
+                streamingRequest: NativeRequestV2(legacy: pendingRequest, targetBytes: 10 << 30)) }
+            for _ in 0..<200 where !cancelling.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
+            try check(cancelling.hasQueuedGeneration, "Another job did not enter the queue before active cancellation")
+            let cancellingHistory = folder.appendingPathComponent("jobs.json")
+            let cancellingBackup = folder.appendingPathComponent("jobs.backup")
+            try fm.moveItem(at: cancellingHistory, to: cancellingBackup)
+            try fm.createDirectory(at: cancellingHistory, withIntermediateDirectories: false)
+            cancelling.cancel()
+            let reportedCancellationSaveFailure = cancelling.storageError != nil && cancelling.activeJob?.state == "cancelling"
+            try fm.removeItem(at: cancellingHistory)
+            try fm.moveItem(at: cancellingBackup, to: cancellingHistory)
+            do { _ = try await cancellable.value; throw NativeFailure(message: "Cancelled active worker published its image") }
+            catch is CancellationError {}
+            let saved = try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: cancellingHistory))
+            try check(reportedCancellationSaveFailure && saved.first(where: { $0.id == cancellingJob.id })?.state == "cancelled" &&
+                      !fm.fileExists(atPath: cancellingRequest.output), "Active cancellation was not durably recovered after a failed save")
+            let admissionRestored = cancelling.storageError == nil
+            if !admissionRestored {
+                // Settle the waiting caller even when the regression fails.
+                if let pendingJob = cancelling.jobs.first(where: { $0.state == "queued" }) { try cancelling.cancelGeneration(pendingJob.id) }
+                _ = try? await next.value
+            }
+            try check(admissionRestored, "Terminal cancellation saved successfully, but the App still blocked new work")
+            let (_, nextGate) = try await waitForGatedWorker(cancelling)
+            try Data().write(to: nextGate)
+            let nextResult = try await next.value
+            try check(nextResult.state == "succeeded" && nextResult.id != cancellingJob.id,
+                      "A recovered queue could not complete the waiting caller's job")
+        }
+        print("PASS: a durable active cancellation clears its transient save error and resumes waiting callers")
+
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
         let original = request(live)
         let task = Task { try await live.generate(modelURL: root, request: original, streamingRequest: NativeRequestV2(legacy: original, targetBytes: 10 << 30)) }
