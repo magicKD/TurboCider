@@ -965,6 +965,54 @@ test('the SeedVR2 output summary follows the default preset and a saved manual s
   assert.equal(sent[0]?.width, 640);
 });
 
+test('reusing video upscale with a missing installation keeps the video workflow until a compatible model is ready', async t => {
+  const savedVideo = { ...own, id: 'saved-video', name: '历史任务的源视频', kind: 'video', frames: 9, fps: 24 };
+  const pictureModel = { id: 'real-esrgan-x2plus', name: 'Real-ESRGAN', kind: 'image', coreML: true,
+    operations: ['image.upscale'], installations: [{ id: 'image-upscaler', name: '图片超分', loras: [] }] };
+  const relay = { id: 'relayvsr-2x', name: 'RelayVSR', kind: 'video', operations: ['video.upscale'],
+    width: 512, height: 512, steps: 1, variants: [{ id: 'int8', name: 'RelayVSR INT8' }] };
+  const previous = { ...job, operation: 'video.upscale' };
+  let registered = false;
+  const sent = [];
+  const page = await workspace(t, 'jobs', {
+    readJobs: () => ({ items: [previous], busy: false, queued: 0 }),
+    readCatalog: () => ({ ...catalog, models: [
+      { ...relay, installations: registered ? [{ id: 'recovered-video', name: '视频超分', loras: [] }] : [] }, pictureModel
+    ] }),
+    reuse: { installation: 'removed-video', operation: 'video.upscale', prompt: '', media: [savedVideo.id],
+      referenceAssets: [savedVideo], width: 192, height: 192, frames: 9, fps: 24, audio: true },
+    submit: request => sent.push(request)
+  });
+  await button(page, '复用设置').click();
+  await page.waitForURL(origin + '/#upscale');
+  const workflow = page.getByRole('combobox', { name: '工作流', exact: true });
+  assert.equal(await workflow.inputValue(), 'video.upscale');
+  assert.equal(await page.locator('#upscale .ref-name').textContent(), savedVideo.name);
+  const submit = page.locator('#upscale button[type=submit]');
+  assert.equal(await submit.isDisabled(), true);
+  await page.getByText('Mac 尚未安装 RelayVSR。', { exact: true }).waitFor();
+
+  registered = true;
+  await button(page, '检查安装状态').click();
+  await page.getByRole('combobox', { name: '模型安装', exact: true }).waitFor();
+  assert.equal(await workflow.inputValue(), 'video.upscale');
+  await page.evaluate(() => {
+    const slot = 'turbocider.drafts.client-workflows/upscale';
+    const saved = TC.preference(slot);
+    Object.assign(saved.active, { operation: 'image.upscale', model: 'real-esrgan-x2plus', installation: 'image-upscaler' });
+    TC.preference(slot, saved);
+  });
+  await page.reload();
+  assert.equal(await workflow.inputValue(), 'video.upscale');
+  assert.equal(await submit.isEnabled(), true);
+  const accepted = page.waitForResponse(response => response.url().endsWith('/api/studio/submit'));
+  await submit.click();
+  await accepted;
+  assert.equal(sent[0]?.operation, 'video.upscale');
+  assert.equal(sent[0]?.installation, 'recovered-video');
+  assert.deepEqual(sent[0]?.media, [savedVideo.id]);
+});
+
 test('Web library loads older uploads and removes one through its own media action', async t => {
   const older = { ...own, id: 'older', name: '较早上传的图片' };
   let removed = false;

@@ -343,7 +343,12 @@
   function bindDraft() {
     const options = models();
     const existing = drafts[key()];
-    const workflow = page === 'create' && creationIntent(existing?.operation) ? existing.operation : null;
+    let workflow = existing?.operation;
+    if (page === 'upscale' && workflow?.endsWith('.upscale')) {
+      const kind = existing.refs?.length === 1 ? existing.refs[0]?.kind : undefined;
+      // Older drafts could switch workflows without changing the saved source.
+      if (kind === 'image' || kind === 'video') workflow = kind + '.upscale';
+    } else if (page !== 'create' || !creationIntent(workflow)) workflow = undefined;
     let model = options.find(item => item.id === existing?.model);
     if (workflow && !model?.operations.includes(workflow)) model = modelForOperation(workflow);
     if (!workflow && !model) {
@@ -355,6 +360,7 @@
     const draft = existing || draftDefaults(model, install);
     if (!draft.installation && install?.turbo) draft.params.steps = install.steps ?? 8;
     draft.model = model?.id ?? ''; draft.installation = install?.id ?? '';
+    if (workflow && draft.operation !== workflow) setDraftOperation(draft, workflow);
     initializeInputs(draft);
     if (!workflow && !modelOperations(model).includes(draft.operation) && page !== 'template' && (page !== 'create' || model)) {
       setDraftOperation(draft, modelOperations(model)[0] || '');
