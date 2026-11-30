@@ -88,6 +88,33 @@ import SwiftUI
               updated !== first, updated.height < first.height else {
             throw NativeFailure(message: "History thumbnails retained a replaced file")
         }
+
+        func bitmapData(width: Int, height: Int) throws -> Data {
+            guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0), let pixels = bitmap.bitmapData else {
+                throw NativeFailure(message: "Cannot create thumbnail fixture")
+            }
+            pixels.initialize(repeating: 127, count: bitmap.bytesPerRow * height)
+            guard let bytes = bitmap.representation(using: .bmp, properties: [:]) else {
+                throw NativeFailure(message: "Cannot encode thumbnail fixture")
+            }
+            return bytes
+        }
+        let preservedTimestamp = Date(timeIntervalSince1970: 1_700_000_000)
+        let sameMetadataSource = root.appendingPathComponent("thumbnail-same-metadata.bmp")
+        let landscape = try bitmapData(width: 32, height: 16)
+        let portrait = try bitmapData(width: 16, height: 32)
+        guard landscape.count == portrait.count else { throw NativeFailure(message: "Expected equal-sized BMP fixtures") }
+        try landscape.write(to: sameMetadataSource, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: preservedTimestamp], ofItemAtPath: sameMetadataSource.path)
+        let landscapeThumbnail = await cache.thumbnail(path: sameMetadataSource.path, maxPixel: 160)
+        try portrait.write(to: sameMetadataSource, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: preservedTimestamp], ofItemAtPath: sameMetadataSource.path)
+        let portraitThumbnail = await cache.thumbnail(path: sameMetadataSource.path, maxPixel: 160)
+        guard landscapeThumbnail?.width == 32, portraitThumbnail?.width == 16, portraitThumbnail?.height == 32 else {
+            throw NativeFailure(message: "History thumbnail was stale after replacing a file with the same timestamp and size")
+        }
         print("PASS offscreen render: model headers, comparison, stage progress and image thumbnail cache reuse and invalidation")
     }
 }

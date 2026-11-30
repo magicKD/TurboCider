@@ -19,8 +19,9 @@ struct StudioControlsTests {
         }
         var results: [String: Any] = [:]
         func generate(_ name: String) async throws {
-            let resolved = try await store.resolveAcceleration(studio.draft)
-            studio.rememberAcceleration(resolved)
+            let snapshot = studio.draft
+            let resolved = try await store.resolveAcceleration(snapshot)
+            studio.rememberAcceleration(resolved, from: snapshot)
             let output = root.appendingPathComponent(name + ".png")
             let request = try resolved.request(output: output)
             let job = try await store.generate(modelURL: URL(fileURLWithPath: resolved.modelPath), request: request)

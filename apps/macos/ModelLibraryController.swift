@@ -92,6 +92,7 @@ enum LibraryTool {
     let accelerationHardware: AccelerationHardware?
     @Published private(set) var loras: [LibraryLoRA] = []
     @Published private(set) var busy = false
+    private(set) var downloadActive = false
     @Published private(set) var event: LibraryDownloadEvent?
     @Published var message: String?
     @Published private(set) var inspections: [String: InstallationInspection] = [:]
@@ -188,7 +189,8 @@ enum LibraryTool {
         creationChecks.removeValue(forKey: key)
         return ready
     }
-    @discardableResult private func readInspection(modelID: String, path: String) async throws -> InstallationInspection {
+    @discardableResult private func readInspection(modelID: String, path: String,
+                                                   publishUnsupported: Bool = true) async throws -> InstallationInspection {
         let key = inspectionKey(modelID: modelID, path: path), request = UUID(), libraryRoot = root
         inspectionRequests[key] = request
         defer { if inspectionRequests[key] == request { inspectionRequests.removeValue(forKey: key) } }
@@ -200,6 +202,11 @@ enum LibraryTool {
         guard report.modelID == modelID, report.path == URL(fileURLWithPath: path).standardizedFileURL.path else {
             throw NativeFailure(message: "安装检查返回了其他模型或路径，请重试。")
         }
+        if !publishUnsupported, report.issues.map(\.code) == ["unsupported_model"] {
+            inspections.removeValue(forKey: key)
+            inspections.removeValue(forKey: modelID + "\n" + path)
+            return report
+        }
         inspections[key] = report
         // The model overview also indexes by the displayed path.
         inspections[modelID + "\n" + path] = report
@@ -208,34 +215,36 @@ enum LibraryTool {
     func inspect(modelID: String, path: String) {
         perform { [self] in _ = try await readInspection(modelID: modelID, path: path) }
     }
-    func useInstallation(modelID: String, path: String, studio: StudioState, select: @escaping () -> Void) {
+    func useInstallation(modelID: String, path: String, studio: StudioState, checkSelectedFolder: Bool = false,
+                         select: @escaping () -> Void) {
         guard !busy, !studio.imageInputsBusy else { return }
         // Downloaded registrations can represent an intentionally partial set of
         // files. The last inspection is in memory and may predate file changes.
-        guard installations.contains(where: { $0.modelID == modelID && $0.path == path && $0.repository != nil }) else {
+        guard checkSelectedFolder || installations.contains(where: { $0.modelID == modelID && $0.path == path && $0.repository != nil }) else {
             select()
             return
         }
         perform { [self] in
-            try await validateInstallation(modelID: modelID, path: path, studio: studio)
+            try await validateInstallation(modelID: modelID, path: path, studio: studio, allowUnsupported: checkSelectedFolder)
             select()
         }
     }
-    private func validateInstallation(modelID: String, path: String, studio: StudioState) async throws {
+    private func validateInstallation(modelID: String, path: String, studio: StudioState, allowUnsupported: Bool) async throws {
         let workspace = studio.workspaceResetID
         let originalModelID = studio.draft.modelID
         let originalPath = studio.draft.modelPaths[modelID]
-        let report = try await readInspection(modelID: modelID, path: path)
-        if let issue = report.issues.first {
-            throw NativeFailure(message: "无法使用此安装：\(issue.message)")
+        let report = try await readInspection(modelID: modelID, path: path, publishUnsupported: !allowUnsupported)
+        if let issue = report.issues.first(where: { !allowUnsupported || $0.code != "unsupported_model" }) {
+            throw NativeFailure(message: "无法使用此安装：\(issue.path) · \(issue.message)")
         }
         guard studio.workspaceResetID == workspace, studio.draft.modelID == originalModelID,
               studio.draft.modelPaths[modelID] == originalPath, !studio.imageInputsBusy else {
             throw NativeFailure(message: "安装已检查；创作配置已变化，请重新选择。")
         }
     }
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+    private func perform(downloading: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
+        downloadActive = downloading
         busy = true; event = nil; message = nil
         operation = Task { [weak self] in
             defer { self?.finishOperation() }
@@ -248,6 +257,7 @@ enum LibraryTool {
         }
     }
     private func finishOperation() {
+        downloadActive = false
         busy = false; operation = nil; activeLoRARegistration = nil; cancellationMessage = nil
         startNextLoRARegistration()
     }
@@ -600,7 +610,7 @@ enum LibraryTool {
             }
     }
     func downloadPrunaVAE(studio: StudioState) {
-        perform { [self] in
+        perform(downloading: true) { [self] in
             let response = try await LibraryTool.run(["download-vae", "prunavaed", "--root", root]) { [weak self] event in
                 Task { @MainActor in self?.event = event }
             }
@@ -622,7 +632,7 @@ enum LibraryTool {
         message = "已选择 PrunaVAED；下次 LTX 生成将使用此视频解码器。"
     }
     func downloadTinyVAE(_ asset: TinyVAEAsset, source: TinyVAESource) {
-        perform { [self] in
+        perform(downloading: true) { [self] in
             let response = try await LibraryTool.run(["download-tiny", asset.id, source.rawValue, "--root", root]) { [weak self] event in
                 Task { @MainActor in self?.event = event }
             }
@@ -644,7 +654,7 @@ enum LibraryTool {
         message = "已选择 \(asset.title)。请在对应模型的“Tiny VAE 与实时预览”中开启所需功能。"
     }
     func download(_ request: LibraryDownloadRequest, studio: StudioState) {
-        perform { [self] in
+        perform(downloading: true) { [self] in
             let response = try await LibraryTool.run(["download", "{request}", "--root", root], payload: JSONEncoder().encode(request)) { [weak self] event in
                 Task { @MainActor in self?.event = event }
             }

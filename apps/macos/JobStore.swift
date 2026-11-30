@@ -378,7 +378,7 @@ final class NativeJobStore: ObservableObject {
     /// Re-check only; persisted PIDs are never signalled after an App restart.
     func refreshWorkerCleanup() async {
         guard workerCleanupPending, !workerRecoveryReadFailed else { return }
-        guard await NativeProcessRunner.shared.pollCleanup() else { return }
+        guard await NativeProcessRunner.shared.pollCleanup(), workerCleanupPending else { return }
         do {
             for i in jobs.indices where jobs[i].state == "cleanup_pending" {
                 guard var worker = jobs[i].supervisedWorker else { continue }
@@ -388,6 +388,7 @@ final class NativeJobStore: ObservableObject {
                 jobs[i].state = "interrupted"; jobs[i].error = "工作进程已退出，可重新生成。"
             }
             try persist()
+            storageError = retainedResultsReadError.map { "无法读取保留的作品。\($0.localizedDescription)" }
             workerCleanupPending = jobs.contains { $0.state == "cleanup_pending" }
             busy = workerCleanupPending
             sessionState = workerCleanupPending ? "等待旧工作进程退出" : "未加载"

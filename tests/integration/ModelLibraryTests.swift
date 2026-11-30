@@ -35,6 +35,34 @@ import Darwin
         try check(StudioState(directory: restoredPaths, models: []).draft.modelPaths["flux2-klein-4b"] == legacyPath,
                   "Legacy FLUX installation was not migrated when another model was configured")
         print("PASS: persisted model path, explicit removal and legacy migration across relaunch")
+        let accelerationStudio = StudioState(directory: directory.appendingPathComponent("acceleration-settings"), models: [])
+        var beforeResolution = StudioDraft()
+        beforeResolution.modelID = "z-image-turbo"
+        beforeResolution.modelPaths[beforeResolution.modelID] = "/fixture/old-installation"
+        beforeResolution.acceleration = StudioAcceleration(policy: "gpu_ane", sourceManifest: "/fixture/source.json")
+        beforeResolution.prompt = "Clouds above a mountain"
+        var resolved = beforeResolution
+        resolved.acceleration?.manifest = "/fixture/compiled.json"
+        let changes: [(String, (inout StudioDraft) -> Void)] = [
+            ("path", { $0.modelPaths[$0.modelID] = "/fixture/new-installation" }),
+            ("manifest", { $0.acceleration?.manifest = "/fixture/new-selection.json" }),
+            ("cache", { $0.acceleration?.coreMLCache = "/fixture/new-cache" }),
+            ("prompt", { $0.prompt = "Different prompt and token count" })
+        ]
+        let settingsEncoder = JSONEncoder(); settingsEncoder.outputFormatting = [.sortedKeys]
+        for (name, change) in changes {
+            accelerationStudio.draft = beforeResolution
+            change(&accelerationStudio.draft)
+            let expected = try settingsEncoder.encode(accelerationStudio.draft)
+            accelerationStudio.rememberAcceleration(resolved, from: beforeResolution)
+            try check(try settingsEncoder.encode(accelerationStudio.draft) == expected,
+                      "Delayed acceleration resolution overwrote changed \(name)")
+        }
+        accelerationStudio.draft = beforeResolution
+        accelerationStudio.rememberAcceleration(resolved, from: beforeResolution)
+        try check(accelerationStudio.draft.acceleration?.manifest == resolved.acceleration?.manifest,
+                  "Current acceleration resolution did not publish its result")
+        print("PASS: delayed acceleration settings preserve a newer model installation, manifest, cache or prompt")
         try await ModelLibraryRegistrationRegression.run(directory: directory)
         let scanRoot = directory.appendingPathComponent("scan-fixture")
         for (index, folder) in ["lora", "loras", "split_files/lora", "models/loras"].enumerated() {
@@ -227,6 +255,7 @@ import Darwin
         var holdCommand: String?
         var failInspection = false
         var incompletePaths = Set<String>()
+        var unsupportedPaths = Set<String>()
         var failPaths = Set<String>()
         var failListOnce = false
         var maximumConcurrentCalls = 0
@@ -256,6 +285,8 @@ import Darwin
                 var report = InstallationInspection(modelID: arguments[1], path: URL(fileURLWithPath: arguments[2]).standardizedFileURL.path)
                 if incompletePaths.contains(arguments[2]) {
                     report.issues = [.init(code: "missing_component", path: "fake.safetensors", message: "fixture model file missing")]
+                } else if unsupportedPaths.contains(arguments[2]) {
+                    report.issues = [.init(code: "unsupported_model", path: arguments[1], message: "fixture has no inspection rules")]
                 }
                 return try response(report)
             case "configure":
@@ -439,6 +470,23 @@ import Darwin
         try await wait("select repaired managed installation") { !controller.busy }
         try check(selected && controller.inspection(modelID: modelID, path: path)?.status == "files_present",
                   "Manual retry after repairing files did not select the installation")
+        let chosenPath = directory.appendingPathComponent("newly-chosen-folder").path
+        helper.incompletePaths.insert(chosenPath)
+        selected = false
+        controller.useInstallation(modelID: "flux2-klein-4b", path: chosenPath, studio: studio, checkSelectedFolder: true) { selected = true }
+        try await wait("inspect manually selected directory") { !controller.busy }
+        try check(!selected && controller.message?.contains("fake.safetensors") == true,
+                  "An independently chosen model folder was accepted with missing files")
+        helper.incompletePaths.remove(chosenPath)
+        controller.useInstallation(modelID: "flux2-klein-4b", path: chosenPath, studio: studio, checkSelectedFolder: true) { selected = true }
+        try await wait("select repaired local directory") { !controller.busy }
+        try check(selected, "Repaired local directory could not be selected")
+        selected = false
+        helper.unsupportedPaths.insert(chosenPath)
+        controller.useInstallation(modelID: "llada-image-turbo", path: chosenPath, studio: studio, checkSelectedFolder: true) { selected = true }
+        try await wait("select local model without specific inspection rules") { !controller.busy }
+        try check(selected && controller.inspection(modelID: "llada-image-turbo", path: chosenPath) == nil,
+                  "An unknown inspection status blocked a manually configured model")
         print("PASS: managed installation activation reinspects partial and repaired files, handles cancellation and preserves a newer model selection")
     }
 

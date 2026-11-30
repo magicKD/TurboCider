@@ -127,8 +127,9 @@ actor ImageThumbnailCache {
     func thumbnail(path: String, maxPixel: Int) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
-        guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) else { return nil }
-        let key = "\(url.path)#\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)#\(values.fileSize ?? 0)#\(maxPixel)" as NSString
+        guard let values = try? url.resourceValues(forKeys: [.fileResourceIdentifierKey, .contentModificationDateKey, .fileSizeKey]) else { return nil }
+        let identity = values.fileResourceIdentifier.map { String(describing: $0) } ?? ""
+        let key = "\(url.path)#\(identity)#\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)#\(values.fileSize ?? 0)#\(maxPixel)" as NSString
         if let cached = images.object(forKey: key) { return cached }
         guard let decoded = await PreviewBitmap.decode(path: url.path, data: nil, maxPixel: maxPixel), !Task.isCancelled else { return nil }
         images.setObject(decoded, forKey: key, cost: decoded.bytesPerRow * decoded.height)

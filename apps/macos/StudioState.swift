@@ -222,7 +222,7 @@ struct StudioStreamingState: Codable, Sendable, Equatable {
     }
 }
 
-struct StudioAcceleration: Codable, Sendable {
+struct StudioAcceleration: Codable, Equatable, Sendable {
     var policy = "gpu"
     var automaticVersion: Int? = 1
     var manifest = ""
@@ -2177,10 +2177,13 @@ final class StudioState: ObservableObject {
         message = "已应用本机实验流式配置：512×512、9 步。采样预算 10 GiB，不承诺应用内存上限。"
         save()
     }
-    func rememberAcceleration(_ resolved: StudioDraft) {
-        guard draft.modelID == resolved.modelID, draft.activeLoRAs == resolved.activeLoRAs,
-              draft.acceleration?.policy == resolved.acceleration?.policy,
-              draft.acceleration?.runtimeAneProfileID == resolved.acceleration?.runtimeAneProfileID else { return }
+    func rememberAcceleration(_ resolved: StudioDraft, from snapshot: StudioDraft) {
+        guard draft.modelID == snapshot.modelID, draft.modelPath == snapshot.modelPath,
+              draft.acceleration == snapshot.acceleration, draft.profilePath == snapshot.profilePath,
+              draft.operation == snapshot.operation, draft.residency == snapshot.residency,
+              draft.width == snapshot.width, draft.height == snapshot.height, draft.steps == snapshot.steps,
+              draft.prompt == snapshot.prompt, draft.activeLoRAs == snapshot.activeLoRAs,
+              draft.activeAssets == snapshot.activeAssets, draft.streaming.selection == snapshot.streaming.selection else { return }
         draft.acceleration = resolved.acceleration
         save()
     }

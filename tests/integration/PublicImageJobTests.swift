@@ -217,29 +217,58 @@ enum PublicImageJobTests {
         let task = Task { try await live.generate(modelURL: root, request: original, streamingRequest: NativeRequestV2(legacy: original, targetBytes: 10 << 30)) }
         var restored: NativeJobStore?
         var recoveryFailure: Error?
+        var previousWorkerID: UUID?
         do {
-            var ready = false
             for _ in 0..<400 {
-                if let reference = live.jobs.first?.publicWorker, fm.fileExists(atPath: reference.stagedOutput) { ready = true; break }
+                if let job = live.activeJob, let reference = job.publicWorker, fm.fileExists(atPath: reference.stagedOutput) {
+                    previousWorkerID = job.id; break
+                }
                 try await Task.sleep(for: .milliseconds(25))
             }
-            try check(ready, "Fake worker never wrote partial output")
+            guard let previousWorkerID else { throw NativeFailure(message: "Fake worker never wrote partial output") }
+            var dependentRequest = original
+            dependentRequest.output = live.directory.appendingPathComponent("outputs/dependent.png").path
+            let dependent = NativeJob(id: UUID(), createdAt: Date(), request: dependentRequest, state: "queued", phase: "queued",
+                completed: 0, total: 1, elapsed: 0, webOrigin: WebJobOrigin(deviceID: UUID(), requestID: UUID(), digest: "fixture",
+                    mediaIDs: [previousWorkerID], template: nil, afterJob: previousWorkerID))
+            try live.enqueueGenerationJobs([dependent])
             let reopened = NativeJobStore(directory: live.directory)
             restored = reopened
-            try check(reopened.busy && reopened.workerCleanupPending && reopened.jobs.first?.state == "cleanup_pending", "Live worker was marked interrupted on restore")
+            // The original store is still alive only to drive the fake worker to exit.
+            try live.cancelGeneration(dependent.id)
+            try check(reopened.busy && reopened.workerCleanupPending &&
+                      reopened.jobs.first(where: { $0.id == previousWorkerID })?.state == "cleanup_pending",
+                      "Live worker was marked interrupted on restore")
+            try check(reopened.jobs.first(where: { $0.id == dependent.id })?.state == "interrupted" && !reopened.hasQueuedGeneration,
+                      "Restart left a dependent job admitted before its parent result was confirmed")
             await reopened.refreshWorkerCleanup()
             try check(reopened.busy, "Live worker released admission")
             do { _ = try await reopened.generate(modelURL: root, request: original); throw NativeFailure(message: "Recovery admitted a new job") }
-            catch { try check(reopened.jobs.count == 1, "Blocked recovery created another job") }
+            catch { try check(reopened.jobs.count == 2, "Blocked recovery created another job") }
         } catch { recoveryFailure = error }
         live.cancel()
         do { _ = try await task.value; throw NativeFailure(message: "Cancelled fake worker succeeded") }
         catch is CancellationError {}
-        try check(live.jobs[0].state == "cancelled" && !live.busy, "Cancellation did not settle")
         if let recoveryFailure { throw recoveryFailure }
-        guard let restored else { throw NativeFailure(message: "Missing recovered store") }
+        guard let restored, let previousWorkerID else { throw NativeFailure(message: "Missing recovered worker") }
+        try check(live.jobs.first { $0.id == previousWorkerID }?.state == "cancelled" && !live.busy, "Cancellation did not settle")
+        let restoredHistory = restored.directory.appendingPathComponent("jobs.json")
+        let restoredBackup = restored.directory.appendingPathComponent("jobs.backup")
+        try fm.moveItem(at: restoredHistory, to: restoredBackup)
+        try fm.createDirectory(at: restoredHistory, withIntermediateDirectories: false)
         await restored.refreshWorkerCleanup()
-        try check(!restored.busy && !restored.workerCleanupPending && restored.jobs[0].state == "interrupted", "Confirmed old worker did not unblock recovery")
+        try check(restored.busy && restored.workerCleanupPending && restored.storageError != nil,
+                  "Failed recovery save released work before it was durable")
+        try fm.removeItem(at: restoredHistory)
+        try fm.moveItem(at: restoredBackup, to: restoredHistory)
+        await restored.refreshWorkerCleanup()
+        try check(!restored.busy && !restored.workerCleanupPending && restored.storageError == nil &&
+                  restored.jobs.first(where: { $0.id == previousWorkerID })?.state == "interrupted",
+                  "Successful cleanup retry did not remove its storage error and reopen admission")
+        let retry = NativeJob(id: UUID(), createdAt: Date(), request: original, state: "queued", phase: "queued",
+            completed: 0, total: 1, elapsed: 0)
+        try restored.enqueueGenerationJobs([retry])
+        try restored.cancelGeneration(retry.id)
         try check(!fm.fileExists(atPath: original.output), "Cancelled worker published output")
         for started in [false, true] {
             let folder = root.appendingPathComponent(started ? "unknown-launch" : "never-started")

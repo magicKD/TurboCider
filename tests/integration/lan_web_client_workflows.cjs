@@ -728,6 +728,33 @@ test('creation journey: refreshing before the submit reply still finds the accep
   assert.equal(await prompt(page).inputValue(), current.prompt);
 });
 
+test('creation journey: a rejection after switching pages keeps the error in the rebuilt form', async t => {
+  let release;
+  const delayedReply = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'create');
+  await page.route('**/api/studio/submit', async route => {
+    await delayedReply;
+    await route.fulfill({ status: 409, json: { error: '模型正在切换，请重试。' } });
+  });
+  try {
+    await prompt(page).fill('保留本轮的提示词');
+    const original = await page.locator('#create form').elementHandle();
+    const submit = page.locator('#create button[type=submit]');
+    const sent = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+    await submit.click();
+    await sent;
+    await page.locator('.rail [data-nav=jobs]').click();
+    await page.locator('#jobs').waitFor();
+    await page.locator('.rail [data-nav=create]').click();
+    await page.waitForFunction(form => !form.isConnected, original);
+    assert.equal(await submit.isDisabled(), true);
+    release();
+    await page.waitForFunction(() => !document.querySelector('#create button[type=submit]').disabled);
+    assert.equal(await prompt(page).inputValue(), '保留本轮的提示词');
+    await page.locator('#create form').getByText('模型正在切换，请重试。', { exact: true }).waitFor();
+  } finally { release(); }
+});
+
 test('creation journey: reattaching the same file does not revive a result with a broken reference', async t => {
   const current = { ...job, id: 'before-ref-change', output: { ...own, name: '之前的修图结果' } };
   let requestID;

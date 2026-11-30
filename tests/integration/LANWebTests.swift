@@ -265,7 +265,7 @@ import UniformTypeIdentifiers
         try check(foreignJob.status == 404, "Second device accessed first device's job")
         await api.refreshJobs(offset: 0)
         try check(api.jobs.first?.id == id, "Shared API history did not load")
-        try await testWorkspace(web, url: url, phone: phone, tablet: tablet, tabletID: tabletID,
+        try await testWorkspace(web, studio: studio, url: url, phone: phone, tablet: tablet, tabletID: tabletID,
                                 image: asset.data, installation: install, apiJob: id, archived: archived, root: root,
                                 incompleteHistory: incompleteHistory, inspection: inspection)
         web.stop()
@@ -282,7 +282,7 @@ import UniformTypeIdentifiers
         print("LAN web integration passed: pairing and direct sessions, workspace isolation, image and video uploads, range playback, and shared queue")
     }
 
-    private static func testWorkspace(_ web: LANWebServer, url: URL, phone: String, tablet: String,
+    private static func testWorkspace(_ web: LANWebServer, studio: StudioState, url: URL, phone: String, tablet: String,
                               tabletID: UUID, image: Data, installation: LibraryInstallation,
                               apiJob: String, archived: UUID, root: URL, incompleteHistory: [UUID],
                               inspection: InspectionPause) async throws {
@@ -361,6 +361,27 @@ import UniformTypeIdentifiers
             try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": item.id], cookie: tablet)
         }
         try check(rejectedSelection.status == 403, "A delayed selection changed the Mac after management was revoked")
+        do {
+            let pendingInstallation = try publishFlux(complete: true)
+            let originalDraft = studio.draft
+            web.setManagement(true, for: tabletID)
+            inspection.path = pendingInstallation.path; inspection.waiting = false
+            defer {
+                inspection.path = nil
+                studio.draft = originalDraft
+                web.setManagement(false, for: tabletID)
+            }
+            let pending = Task {
+                try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": pendingInstallation.id], cookie: tablet)
+            }
+            for _ in 0..<200 where !inspection.waiting { try await Task.sleep(for: .milliseconds(5)) }
+            try check(inspection.waiting, "The installation switch test did not pause during the model file check")
+            studio.draft.modelPaths[completeFlux.modelID] = completeFlux.path
+            inspection.path = nil
+            let lateSelection = try await pending.value
+            try check(lateSelection.status == 409 && studio.draft.modelPaths[completeFlux.modelID] == completeFlux.path,
+                      "A delayed Web selection overwrote the newer desktop installation")
+        }
         let safeCatalog = try await revokeWhileInspecting { _ in
             try await fetch(url, "/api/studio/catalog", cookie: tablet)
         }
@@ -475,7 +496,7 @@ import UniformTypeIdentifiers
         let forbidden = try await fetch(url, "/api/studio/host", json: ["action": "refresh"], cookie: guest)
         try check(forbidden.status == 403, "A direct session controlled host management")
         web.setManagement(true, for: tabletID)
-        let partial = try {
+        let partialInstall = try {
             let library = try LibraryStore()
             let lease = try library.acquireLease()
             defer { withExtendedLifetime(lease) {} }
@@ -484,7 +505,7 @@ import UniformTypeIdentifiers
             return try library.publish(staging: staging, modelID: Qwen21Installation.modelID, name: "Partial test download",
                 provider: "fixture", repository: "fixture/partial", revision: "fixture", components: [:])
         }()
-        let partialSelection = try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": partial.id], cookie: tablet)
+        let partialSelection = try await fetch(url, "/api/studio/host", json: ["action": "selectModel", "id": partialInstall.id], cookie: tablet)
         try check(partialSelection.status == 404 && partialSelection.text().contains("无法使用此安装"),
                   "Host activated a partial download or hid its file check: \(partialSelection.status) \(partialSelection.text())")
         let updatedCatalog = try await fetch(url, "/api/studio/catalog", cookie: tablet).object()

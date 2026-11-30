@@ -690,7 +690,7 @@ struct AccelerationView: View {
         studio.message = nil
         Task { do {
             let resolved = try await store.resolveAcceleration(snapshot)
-            studio.rememberAcceleration(resolved)
+            studio.rememberAcceleration(resolved, from: snapshot)
             if resolved.usesRuntimeANE { studio.message = "实验描述已准备，生成时由独立进程加载并显示实际路线。"; return }
             let output = store.directory.appendingPathComponent("unused-warmup.png")
             let request = try await Task.detached { try resolved.request(output: output) }.value

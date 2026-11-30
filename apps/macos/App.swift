@@ -41,7 +41,7 @@ struct TurboCiderNativeApp: App {
                        submitting: $submitting).frame(minWidth: 980, minHeight: 700)
                 .onAppear {
                     delegate.store = store; delegate.studio = studio; delegate.playground = playground
-                    delegate.api = api; delegate.web = web; delegate.submitting = submitting
+                    delegate.api = api; delegate.web = web; delegate.library = library; delegate.submitting = submitting
                 }
                 .onChange(of: submitting) { _, value in delegate.submitting = value }
         }
@@ -77,13 +77,14 @@ struct TurboCiderNativeApp: App {
     weak var playground: PlaygroundState?
     weak var api: LocalAPIController?
     weak var web: LANWebServer?
+    weak var library: ModelLibraryController?
     var submitting = false
     func applicationWillTerminate(_ notification: Notification) { web?.stop(); api?.terminateNow() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         studio?.save()
         playground?.save()
         guard submitting || store?.busy == true || store?.hasQueuedGeneration == true || api?.running == true ||
-                (web?.mode ?? .off) != .off ||
+                (web?.mode ?? .off) != .off || library?.downloadActive == true ||
                 studio?.imageInputsBusy == true || playground?.importing == true ||
                 playground?.importTask != nil else { return .terminateNow }
         let alert = NSAlert(); alert.messageText = "任务仍在进行中"; alert.informativeText = "退出会中断本机任务。草稿与历史记录会保留。"
@@ -2068,9 +2069,17 @@ struct StudioView: View {
             }
             do { try studio.installZImage(model: url, sharedText: shared) }
             catch { studio.message = error.localizedDescription }
-        } else if modelID == Qwen21Installation.modelID {
-            studio.selectInstallation(modelID: modelID, path: url.path)
-        } else { studio.draft.modelPaths[modelID] = url.path; studio.selectModel(modelID); studio.save() }
+        } else {
+            library.useInstallation(modelID: modelID, path: url.path, studio: studio, checkSelectedFolder: true) {
+                if modelID == Qwen21Installation.modelID {
+                    studio.selectInstallation(modelID: modelID, path: url.path)
+                } else {
+                    studio.draft.modelPaths[modelID] = url.path
+                    studio.selectModel(modelID)
+                    studio.save()
+                }
+            }
+        }
     }
     private func importConfiguration() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.json]
@@ -2130,7 +2139,7 @@ struct StudioView: View {
         let snapshot = studio.draft
         Task { do {
             let resolved = try await store.resolveAcceleration(snapshot)
-            studio.rememberAcceleration(resolved)
+            studio.rememberAcceleration(resolved, from: snapshot)
             if resolved.usesRuntimeANE { studio.message = "实验描述已准备，点击生成后独立进程会加载模型。"; return }
             if resolved.usesPublicStreaming {
                 throw NativeFailure(message: "public 流式加载会在生成时解析并锁定档位；请直接点击生成。")
@@ -2169,7 +2178,7 @@ struct StudioView: View {
             defer { submitting = false; studioGenerationTask = nil }
             do {
                 let resolved = try await store.resolveAcceleration(snapshot)
-                studio.rememberAcceleration(resolved)
+                studio.rememberAcceleration(resolved, from: snapshot)
                 let pair = try await Task.detached {
                     try resolved.publicStreamingRequest(output: output)
                 }.value

@@ -260,7 +260,13 @@ private struct InstallationProbe {
             json("mlx_dit.json"); weights("mlx_dit.safetensors"); json("tokenizer/tokenizer.json")
             component("text_encoder"); weights("vae/taew2_1.safetensors")
             report.preparation.append("Wan 需要原生 MLX/TAEHV 组件及模型目录中的 vae/taew2_1.safetensors；文件检查不运行 Python。")
-        default: issue("unsupported_model", report.modelID, "此型号没有安装检查规则。")
+        default:
+            do {
+                let contents = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                                           options: [.skipsHiddenFiles])
+                if contents.isEmpty { issue("missing_weights", report.path, "所选模型文件夹为空。") }
+            } catch { issue("missing_root", report.path, error.localizedDescription) }
+            issue("unsupported_model", report.modelID, "此型号没有安装检查规则。")
         }
     }
 }

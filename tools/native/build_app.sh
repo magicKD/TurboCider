@@ -61,14 +61,18 @@ build_app_integration_test() {
  shift
  "$SWIFTC" "${FLAGS[@]}" "$SDK_SOURCE" "${STATE[@]}" "$@" -o "$OUT/$executable"
 }
+build_model_library_helper() {
+ "$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O "${LIBRARY[@]}" services/model-library/main.swift -o "$OUT/turbocider-library"
+}
 APP_TARGETS="${TURBOCIDER_APP_TARGETS:-all}"
 case "$APP_TARGETS" in
  all|seedvr2|upscale-presentation|tiny-vae|prunavaed|desktop-media|mini-apps|lan-web) ;;
  *) printf 'TURBOCIDER_APP_TARGETS must be all, seedvr2, upscale-presentation, tiny-vae, prunavaed, desktop-media, mini-apps or lan-web\n' >&2; exit 2 ;;
 esac
 if [[ "$APP_TARGETS" == lan-web ]]; then
+ build_model_library_helper
  build_app_integration_test turbocider-lan-web-tests tests/integration/LANWebTests.swift
- printf 'Built LAN Web integration tests\n'
+ printf 'Built LAN Web integration tests and model-library helper\n'
  exit 0
 fi
 if [[ "$APP_TARGETS" == mini-apps ]]; then
@@ -108,7 +112,7 @@ build_app_integration_test turbocider-qwen21-app-tests tests/integration/Qwen21A
 build_app_integration_test turbocider-qwen21-workflow-tests tests/integration/Qwen21WorkflowTests.swift
 build_app_integration_test turbocider-qwen21-gpu-acceptance tests/integration/Qwen21GPUAcceptance.swift
 fi
-"$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O "${LIBRARY[@]}" services/model-library/main.swift -o "$OUT/turbocider-library"
+build_model_library_helper
 if [[ "$APP_ONLY" == 0 && "$APP_TARGETS" == all ]]; then
 "$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O "${LIBRARY[@]}" tests/integration/LibraryStoreTests.swift -o "$OUT/turbocider-library-store-tests"
 "$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O "${LIBRARY[@]}" tests/integration/HubClientTests.swift -o "$OUT/turbocider-hub-tests"

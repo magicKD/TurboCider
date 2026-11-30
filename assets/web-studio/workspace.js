@@ -619,7 +619,8 @@
     const submitLabel = isTemplate ? '运行模板 ↗' : upside ? '提交超分 ↗' : '开始生成 ↗';
     const submit = node('button', submitLabel, 'primary');
     submit.type = 'submit';
-    const resultMessage = node('p', null, 'form-message'); resultMessage.setAttribute('role', 'status'); resultMessage.hidden = true;
+    const resultMessage = node('p', null, 'form-message submission-feedback');
+    resultMessage.setAttribute('role', 'status'); resultMessage.hidden = true;
     const requirement = node('p', null, 'form-message'); requirement.setAttribute('role', 'status');
     const output = node('p', null, 'inline-note');
     const currentForm = form;
@@ -1049,12 +1050,14 @@
       refreshJobs().catch(() => {});
     } catch (failure) {
       if (getSession()?.workspace !== workspace) return;
+      const feedback = currentSubmission() === submission ? form.querySelector('.submission-feedback') : null;
       if (failure.status >= 400 && failure.status < 500 && drafts[draftKey] === current && current.submission === submission) {
         current.submission = previous;
         saveDraft(draftKey);
       }
-      error.textContent = failure.message || '任务提交失败。'; error.hidden = false;
-      toast(error.textContent, true);
+      const message = failure.message || '任务提交失败。';
+      if (feedback) { feedback.textContent = message; feedback.hidden = false; }
+      toast(message, true);
     } finally {
       if (busyToken === token) busyToken = null;
       if (getSession()?.workspace === workspace && composerPages.includes(page)) {
