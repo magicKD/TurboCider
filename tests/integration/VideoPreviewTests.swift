@@ -31,11 +31,29 @@ import AVKit
                 defer { try? FileManager.default.removeItem(at: root) }
                 let replaced = root.appendingPathComponent("replaced.mp4")
                 try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: replaced)
+                let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+                let attributes: [FileAttributeKey: Any] = [.modificationDate: timestamp]
+                try FileManager.default.setAttributes(attributes, ofItemAtPath: replaced.path)
+                let metadataKeys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .fileResourceIdentifierKey]
+                let originalMetadata = try replaced.resourceValues(forKeys: metadataKeys)
+                guard let fileSize = originalMetadata.fileSize, fileSize > 0 else { fatalError("Fixture video is empty") }
                 _ = try await thumbnails.thumbnail(path: replaced.path, maxPixel: 120)
-                try Data("not a video".utf8).write(to: replaced, options: .atomic)
+                let invalid = root.appendingPathComponent("invalid.mp4")
+                try Data().write(to: invalid)
+                let invalidFile = try FileHandle(forWritingTo: invalid)
+                try invalidFile.truncate(atOffset: UInt64(fileSize))
+                try invalidFile.close()
+                try FileManager.default.setAttributes(attributes, ofItemAtPath: invalid.path)
+                precondition(rename(invalid.path, replaced.path) == 0, "Could not atomically replace the fixture")
+                let newMetadata = try URL(fileURLWithPath: replaced.path).resourceValues(forKeys: metadataKeys)
+                let originalIdentity = String(describing: originalMetadata.fileResourceIdentifier)
+                let newIdentity = String(describing: newMetadata.fileResourceIdentifier)
+                precondition(originalMetadata.fileSize == newMetadata.fileSize &&
+                             originalMetadata.contentModificationDate == newMetadata.contentModificationDate &&
+                             originalIdentity != newIdentity, "Fixture must keep the old cache key fields")
                 do {
                     _ = try await thumbnails.thumbnail(path: replaced.path, maxPixel: 120)
-                    fatalError("Replacing the file reused a stale successful thumbnail")
+                    fatalError("Replacing the file at the same size and date reused the old thumbnail")
                 } catch { /* An unreadable replacement must fail, not show stale media. */ }
                 try FileManager.default.removeItem(at: replaced)
                 try FileManager.default.copyItem(at: URL(fileURLWithPath: path), to: replaced)
@@ -75,6 +93,7 @@ import AVKit
                 window.contentView = NSView()
                 window.close()
                 print("PASS video preview: bounded/cached thumbnails, file replacement, corrupt-file recovery, cancellation, mount, playback, stable updates, release and reload; no inference runtime")
+                try export(source: URL(fileURLWithPath: path), in: root)
                 if CommandLine.arguments.count >= 3 {
                     try await compare(source: path, output: CommandLine.arguments[2])
                 }
@@ -82,6 +101,42 @@ import AVKit
             } catch { print("FAIL \(error)"); exit(1) }
         }
         app.run()
+    }
+
+    private static func export(source: URL, in root: URL) throws {
+        let fileManager = FileManager.default
+        let alias = root.appendingPathComponent("linked.mp4")
+        let destination = root.appendingPathComponent("exported.mp4")
+        try fileManager.createSymbolicLink(at: alias, withDestinationURL: source)
+        try MediaResultExport.copy(from: alias, to: destination)
+        precondition(fileManager.contentsEqual(atPath: source.path, andPath: destination.path),
+                     "Export did not copy the source bytes")
+        let exported = try destination.resourceValues(forKeys: [.isSymbolicLinkKey])
+        precondition(exported.isSymbolicLink == false, "Export copied a link instead of media")
+        do {
+            try MediaResultExport.copy(from: root.appendingPathComponent("missing.mp4"), to: destination)
+            fatalError("Export succeeded without its source")
+        } catch {
+            precondition(fileManager.contentsEqual(atPath: source.path, andPath: destination.path),
+                         "Failed export changed the previous result")
+        }
+        try Data("Old export".utf8).write(to: destination)
+        try MediaResultExport.copy(from: source, to: destination)
+        precondition(fileManager.contentsEqual(atPath: source.path, andPath: destination.path),
+                     "Confirmed export did not replace the old contents")
+        let directory = root.appendingPathComponent("occupied.mp4", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+        let marker = directory.appendingPathComponent("keep")
+        try Data().write(to: marker)
+        do {
+            try MediaResultExport.copy(from: source, to: directory)
+            fatalError("Export replaced a directory")
+        } catch {
+            precondition(fileManager.fileExists(atPath: marker.path), "Failed publication changed the destination")
+            let contents = try fileManager.contentsOfDirectory(atPath: root.path)
+            precondition(!contents.contains { $0.hasPrefix(".tc-export-") }, "Failed export left a staging directory")
+        }
+        print("PASS media export: private content copy, confirmed overwrite, failure preservation and staging cleanup")
     }
 
     @MainActor private static func compare(source: String, output: String) async throws {

@@ -1894,6 +1894,11 @@ struct StudioView: View {
         return VStack(alignment: .leading, spacing: 18) {
             Text("素材库").font(.largeTitle.weight(.medium))
             Text("单击选择，Ctrl/⌘ 点击多选，Shift 点击连续选择；双击查看结果。").foregroundStyle(.secondary)
+            if let error = store.retainedResultsError {
+                Label(error, systemImage: "externaldrive.badge.exclamationmark")
+                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    .accessibilityIdentifier("retainedResultsError")
+            }
             HStack {
                 Picker("类型", selection: $resultMedia) {
                     ForEach(HistoryMediaFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -1904,9 +1909,9 @@ struct StudioView: View {
             }
             resultSelectionControls(orderedIDs: orderedIDs, selected: resultSelection.ids.intersection(visibleIDs))
             ScrollView {
-                if output.isEmpty {
+                if output.isEmpty, store.retainedResultsError == nil {
                     ContentUnavailableView("还没有生成结果", systemImage: "photo", description: Text("在创作中生成图片或视频。"))
-                } else if visible.isEmpty {
+                } else if !output.isEmpty, visible.isEmpty {
                     ContentUnavailableView("没有符合条件的素材", systemImage: "magnifyingglass")
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 180))], spacing: 18) {
@@ -2197,10 +2202,13 @@ struct StudioView: View {
         }
     }
     private func exportResult(_ path: String) {
-        let panel = NSSavePanel(); panel.allowedContentTypes = URL(fileURLWithPath: path).pathExtension.lowercased() == "png" ? [.png] : [.mpeg4Movie]; panel.nameFieldStringValue = URL(fileURLWithPath: path).lastPathComponent
+        let source = URL(fileURLWithPath: path)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = source.pathExtension.lowercased() == "png" ? [.png] : [.mpeg4Movie]
+        panel.nameFieldStringValue = source.lastPathComponent
         if panel.runModal() == .OK, let destination = panel.url {
             Task {
-                do { try await Task.detached { try Data(contentsOf: URL(fileURLWithPath: path)).write(to: destination, options: .atomic) }.value }
+                do { try await Task.detached { try MediaResultExport.copy(from: source, to: destination) }.value }
                 catch { studio.message = error.localizedDescription }
             }
         }

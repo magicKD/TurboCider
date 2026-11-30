@@ -249,6 +249,7 @@ final class NativeJobStore: ObservableObject {
     @Published private(set) var storageError: String? {
         didSet { if storageError != oldValue { startGenerationQueue() } }
     }
+    private(set) var retainedResultsError: String?
     @Published private(set) var sessionState = "未加载"
     @Published private(set) var requiresProcessRestart = false
     @Published var externalServiceActive = false {
@@ -287,7 +288,6 @@ final class NativeJobStore: ObservableObject {
     private var afterGenerationUpscales: [UUID: (model: URL, compute: UpscaleCompute)] = [:]
     private var upscalingGenerationID: UUID?
     private var retainedResultsFile: URL { directory.appendingPathComponent("retained-results.json") }
-    private var retainedResultsReadError: Error?
     var hasQueuedGeneration: Bool { jobs.contains { $0.state == "queued" } }
     var activeJob: NativeJob? { jobs.first { $0.id == activeID } }
     var isPreloadingUpscaler: Bool { busy && activeID == nil && upscalePrepareTask != nil }
@@ -370,8 +370,7 @@ final class NativeJobStore: ObservableObject {
                     $0.hasOutput && FileManager.default.fileExists(atPath: $0.request.output)
                 }.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             } catch {
-                retainedResultsReadError = error
-                storageError = "无法读取保留的作品。\(error.localizedDescription)"
+                retainedResultsError = "无法读取已移出任务历史的作品。\(error.localizedDescription)"
             }
         }
     }
@@ -388,7 +387,7 @@ final class NativeJobStore: ObservableObject {
                 jobs[i].state = "interrupted"; jobs[i].error = "工作进程已退出，可重新生成。"
             }
             try persist()
-            storageError = retainedResultsReadError.map { "无法读取保留的作品。\($0.localizedDescription)" }
+            storageError = nil
             workerCleanupPending = jobs.contains { $0.state == "cleanup_pending" }
             busy = workerCleanupPending
             sessionState = workerCleanupPending ? "等待旧工作进程退出" : "未加载"
@@ -416,7 +415,7 @@ final class NativeJobStore: ObservableObject {
             $0.hasOutput && FileManager.default.fileExists(atPath: $0.request.output)
         }
         if !results.isEmpty {
-            if let retainedResultsReadError { throw retainedResultsReadError }
+            if let retainedResultsError { throw NativeFailure(message: retainedResultsError) }
             var updated = retainedResults
             for job in results { updated[job.id] = job }
             // Write first so an interruption can only leave duplicate metadata.

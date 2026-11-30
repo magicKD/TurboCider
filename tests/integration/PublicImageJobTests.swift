@@ -85,6 +85,28 @@ enum PublicImageJobTests {
             let leftovers = try fm.contentsOfDirectory(atPath: store.directory.appendingPathComponent("outputs").path)
             try check(!leftovers.contains(where: { $0.hasPrefix(".tc-image-staging-") }), "Worker staging leaked: \(mode)")
         }
+        let archiveRoot = root.appendingPathComponent("success")
+        let archiveFile = archiveRoot.appendingPathComponent("retained-results.json")
+        let archiveBytes = Data("broken retained results".utf8)
+        try archiveBytes.write(to: archiveFile)
+        let archiveStore = NativeJobStore(directory: archiveRoot, workerExecutable: try worker("success"))
+        try check(archiveStore.storageError == nil && archiveStore.libraryResults.count == 1,
+                  "Unreadable retained results blocked otherwise healthy task history")
+        try check(archiveStore.retainedResultsError != nil, "Unreadable retained results were not reported")
+        var archiveRequest = request(archiveStore)
+        archiveRequest.output = archiveRoot.appendingPathComponent("outputs/after-archive-error.png").path
+        let afterArchiveError = try await archiveStore.generateInQueue(modelURL: root, request: archiveRequest,
+            streamingRequest: NativeRequestV2(legacy: archiveRequest, targetBytes: 10 << 30))
+        try check(afterArchiveError.state == "succeeded", "Archive damage prevented a new queued image")
+        var deletionRejected = false
+        do { try archiveStore.deleteJob(afterArchiveError.id) }
+        catch { deletionRejected = error.localizedDescription == archiveStore.retainedResultsError }
+        let persistedArchive = try Data(contentsOf: archiveFile)
+        try check(deletionRejected && persistedArchive == archiveBytes && archiveStore.libraryResults.count == 2,
+                  "Deleting completed history overwrote the unreadable archive or removed a new work")
+        try check(NativeJobStore(directory: archiveRoot).libraryResults.count == 2,
+                  "Healthy history did not survive restart with unreadable retained results")
+        print("PASS: unreadable retained results preserve live history, queue admission and archived bytes")
         let streaming = NativeJobStore(directory: root.appendingPathComponent("events"), workerExecutable: try worker("events"))
         let streamedRequest = request(streaming)
         let streamed = Task { try await streaming.generate(modelURL: root, request: streamedRequest,
@@ -299,6 +321,10 @@ enum PublicImageJobTests {
         await unreadable.refreshWorkerCleanup()
         let preserved = try Data(contentsOf: corrupt.appendingPathComponent("jobs.json"))
         try check(unreadable.busy && preserved == bytes, "Recovery overwrote unreadable history")
+        try archiveBytes.write(to: corrupt.appendingPathComponent("retained-results.json"))
+        let bothUnreadable = NativeJobStore(directory: corrupt)
+        try check(bothUnreadable.storageError == unreadable.storageError && bothUnreadable.retainedResultsError != nil,
+                  "Unreadable retained results masked the primary history error")
         print("PASS: public image worker success/mismatched ID/hash/PNG rejection, cancel, live/unknown/unstarted worker recovery and unreadable-history admission (fake worker)")
     }
 }

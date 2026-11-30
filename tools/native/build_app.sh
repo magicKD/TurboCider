@@ -37,7 +37,7 @@ STATE+=(apps/macos/TensorCacheController.swift)
 STATE+=(apps/macos/LTXWorker.swift)
 STATE+=(apps/macos/ImageOutputTransaction.swift)
 STATE+=(apps/macos/WorkerRequestEnvelope.swift apps/macos/WorkerTerminalEnvelope.swift apps/macos/WorkerProcessIdentity.swift apps/macos/NativeProcessRunner.swift apps/macos/PublicImageWorker.swift apps/macos/PublicImageQueries.swift apps/macos/WorkerEventFraming.swift apps/macos/WorkerEventStream.swift apps/macos/RuntimeImageWorker.swift)
-STATE+=(apps/macos/VideoPreview.swift)
+STATE+=(apps/macos/VideoPreview.swift apps/macos/MediaResultExport.swift)
 STATE+=(apps/macos/TinyVAE.swift)
 STATE+=(apps/macos/SeedVR2ResourceAdvice.swift)
 STATE+=(apps/macos/SeedVR2Workflow.swift)
@@ -128,7 +128,7 @@ fi
 if [[ "$APP_TARGETS" == desktop-media ]]; then
  build_app_integration_test turbocider-desktop-media-tests tests/integration/DesktopMediaWorkflowTests.swift
  build_app_integration_test turbocider-keyframe-workflow-tests tests/integration/KeyframeWorkflowTests.swift
- "$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O apps/macos/VideoPreview.swift "${VIDEO_VIEWS[@]}" tests/integration/VideoPreviewTests.swift -o "$OUT/turbocider-video-preview-tests"
+ "$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O apps/macos/VideoPreview.swift apps/macos/MediaResultExport.swift "${VIDEO_VIEWS[@]}" tests/integration/VideoPreviewTests.swift -o "$OUT/turbocider-video-preview-tests"
  printf 'Built desktop media workflow, video preview tests and App\n'
  exit 0
 fi
@@ -165,7 +165,7 @@ build_app_integration_test turbocider-studio-gpu-model-tests tests/integration/S
 build_app_integration_test turbocider-ane-library-tests tests/integration/ANELibraryTests.swift
 build_app_integration_test turbocider-studio-variant-tests tests/integration/StudioVariantTests.swift
 "$SWIFTC" "${FLAGS[@]}" "$SDK_SOURCE" tests/integration/ZImagePromptTests.swift -o "$OUT/turbocider-z-image-prompt-tests"
-"$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O apps/macos/VideoPreview.swift "${VIDEO_VIEWS[@]}" tests/integration/VideoPreviewTests.swift -o "$OUT/turbocider-video-preview-tests"
+"$SWIFTC" -sdk "$SDK" -target "arm64-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$OUT/module-cache" -parse-as-library -O apps/macos/VideoPreview.swift apps/macos/MediaResultExport.swift "${VIDEO_VIEWS[@]}" tests/integration/VideoPreviewTests.swift -o "$OUT/turbocider-video-preview-tests"
 
 "$SWIFTC" "${FLAGS[@]}" "$SDK_SOURCE" tests/integration/StreamingResolutionTests.swift -o "$OUT/turbocider-streaming-resolution-tests"
 build_app_integration_test turbocider-ltx-worker-tests tests/integration/LTXWorkerTests.swift

@@ -14,10 +14,11 @@ actor VideoThumbnailCache {
 
     func thumbnail(path: String, maxPixel: Int = 320) async throws -> CGImage {
         try Task.checkCancellation()
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        let values = try url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        let values = try url.resourceValues(forKeys: [.fileResourceIdentifierKey, .contentModificationDateKey, .fileSizeKey])
+        let identity = values.fileResourceIdentifier.map { String(describing: $0) } ?? ""
         let limit = min(2400, max(1, maxPixel))
-        let key = "\(url.path)#\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)#\(values.fileSize ?? 0)#\(limit)" as NSString
+        let key = "\(url.path)#\(identity)#\(values.contentModificationDate?.timeIntervalSince1970 ?? 0)#\(values.fileSize ?? 0)#\(limit)" as NSString
         if let image = images.object(forKey: key) { return image }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
