@@ -55,7 +55,9 @@ struct HistoryManagementTests {
         selection.clear()
         try check(selection.ids.isEmpty && selection.anchor == nil, "Clear left a stale selection anchor")
 
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tc-history-\(UUID())")
+        let temporaryDirectory = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+        let root = temporaryDirectory.appendingPathComponent("tc-history-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let outputs = root.appendingPathComponent("outputs")
         let history = root.appendingPathComponent("jobs.json")
@@ -166,6 +168,37 @@ struct HistoryManagementTests {
         try rejects { try mixedStore.trashOutputs([jobs[0].id, externalJob.id]) }
         try rejects { try mixedStore.trashOutputs([jobs[0].id, jobs[3].id]) }
         try check(jobs.allSatisfy(exists) && exists(externalJob), "Invalid image batch moved files before validation")
+
+        let formerOutput = outputs.appendingPathComponent("former-result.mp4")
+        var formerRequest = NativeRequest(prompt: "Old video", output: formerOutput.path)
+        formerRequest.operation = "video.generate"
+        let formerJob = NativeJob(id: UUID(), createdAt: Date(), request: formerRequest,
+                                  state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1)
+        try Data([10]).write(to: formerOutput)
+        try save(jobs + [formerJob])
+        let formerStore = NativeJobStore(directory: root)
+        let historyBeforeFolderDeletion = try Data(contentsOf: history)
+        try FileManager.default.removeItem(at: formerOutput)
+        try FileManager.default.createDirectory(at: formerOutput, withIntermediateDirectories: false)
+        let unrelated = formerOutput.appendingPathComponent("keep.txt")
+        let unrelatedBytes = Data("ordinary folder content".utf8)
+        try unrelatedBytes.write(to: unrelated)
+        let paths = [formerOutput.path, jobs[0].request.output].sorted()
+        var unexpectedlyTrashed: [URL] = []
+        defer {
+            for (source, path) in zip(unexpectedlyTrashed, paths) {
+                try? FileManager.default.moveItem(at: source, to: URL(fileURLWithPath: path))
+            }
+        }
+        var rejectedFolder = false
+        do { unexpectedlyTrashed = try formerStore.trashOutputs([formerJob.id, jobs[0].id]) }
+        catch { rejectedFolder = error.localizedDescription.contains("普通文件") }
+        try check((try? Data(contentsOf: unrelated)) == unrelatedBytes && exists(jobs[0]),
+                  "Deleting stale history moved an unrelated folder or another selected result to Trash")
+        try check(rejectedFolder && unexpectedlyTrashed.isEmpty && formerStore.jobs.allSatisfy { $0.outputDeleted == nil } &&
+                  (try Data(contentsOf: history)) == historyBeforeFolderDeletion,
+                  "Rejected folder deletion changed the batch or its history")
+        print("PASS: batch trash rejects a folder at a stale result path and preserves its contents, other results and history")
 
         let symlink = outputs.appendingPathComponent("link.png")
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: external)

@@ -451,16 +451,29 @@ final class NativeJobStore: ObservableObject {
         let url = URL(fileURLWithPath: result.request.output)
         let canonical = url.resolvingSymlinksInPath()
         let managed = directory.appendingPathComponent("outputs").resolvingSymlinksInPath()
-        guard canonical.path.hasPrefix(managed.path + "/"),
-              (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
+        guard canonical.path.hasPrefix(managed.path + "/") else {
             throw NativeFailure(message: "只能在 App 中删除本 App 输出目录里的结果；外部文件请在 Finder 中管理。")
         }
+        _ = try outputFileExistsForTrash(url)
         guard !jobs.lazy.filter({ !$0.isTerminal }).flatMap({ $0.request.inputs ?? [] }).contains(where: {
             URL(fileURLWithPath: $0.path).resolvingSymlinksInPath() == canonical
         }) else {
             throw NativeFailure(message: "当前任务正在使用此图片，请等待完成。")
         }
-        return url
+        return canonical
+    }
+    private func outputFileExistsForTrash(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+                throw NativeFailure(message: "结果路径已不是普通文件。请在 Finder 中查看。")
+            }
+            return true
+        }
+        guard errno == ENOENT else {
+            throw NativeFailure(message: "无法检查结果文件。请在 Finder 中查看。")
+        }
+        return false
     }
     @discardableResult func trashOutput(_ id: UUID) throws -> URL? {
         try trashOutputs([id]).first
@@ -469,12 +482,12 @@ final class NativeJobStore: ObservableObject {
     /// restore moved files if a move or the history write fails.
     @discardableResult func trashOutputs(_ ids: Set<UUID>) throws -> [URL] {
         guard !ids.isEmpty else { return [] }
-        let urls = try ids.map { try outputURLForDeletion($0).resolvingSymlinksInPath() }
-        let paths = Set(urls)
+        let paths = Set(try ids.map { try outputURLForDeletion($0) })
         let previous = jobs
         var moved: [(original: URL, trashed: URL)] = []
         do {
-            for url in paths.sorted(by: { $0.path < $1.path }) where FileManager.default.fileExists(atPath: url.path) {
+            for url in paths.sorted(by: { $0.path < $1.path }) {
+                guard try outputFileExistsForTrash(url) else { continue }
                 var trashed: NSURL?
                 try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
                 if let trashed { moved.append((url, trashed as URL)) }
