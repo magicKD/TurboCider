@@ -523,6 +523,55 @@ test('task progress updates keep mounted history rows and keyboard focus', async
   assert.deepEqual(observed, { mounted: 121, focus: '复用设置' });
 });
 
+test('cancelling the same web task stays locked across progress and page changes and can recover after failure', async t => {
+  let current = { ...job, id: 'cancel-task', operation: 'image.generate', state: 'queued', position: 1 };
+  let requestID, release, attempts = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'create', {
+    submitResult: payload => { requestID = payload.requestID; return [current]; },
+    readJobs: url => ({ items: [current], busy: true, queued: 0,
+      submission: requestID && url.searchParams.get('submission') === requestID ? current : null })
+  });
+  await page.route('**/api/studio/cancel', async route => {
+    assert.deepEqual(route.request().postDataJSON(), { id: current.id });
+    if (++attempts === 1) {
+      await pending;
+      return route.fulfill({ status: 503, json: { error: '暂时无法取消任务' } });
+    }
+    current = { ...current, state: 'cancelling' };
+    return route.fulfill({ json: true });
+  });
+  const canvas = page.getByRole('region', { name: '预览' });
+  await prompt(page).fill('要取消的任务');
+  await page.locator('#create button[type=submit]').click();
+  const started = page.waitForRequest(request => request.url().endsWith('/api/studio/cancel'));
+  await button(canvas, '取消任务').click();
+  await started;
+  let rowCancel;
+  try {
+    current = { ...current, state: 'running', phase: 'denoise', position: 0, completed: 1, total: 8 };
+    await button(canvas, '查看进度').click();
+    const row = page.locator('#job-list li').filter({ hasText: job.label });
+    await row.getByText('推理中', { exact: true }).waitFor();
+    rowCancel = button(row, '取消');
+    const locked = await rowCancel.isDisabled();
+    if (!locked) {
+      const duplicate = page.waitForResponse(response => response.url().endsWith('/api/studio/cancel'));
+      await rowCancel.click();
+      await duplicate;
+    }
+    assert.deepEqual({ locked, attempts }, { locked: true, attempts: 1 });
+  } finally { release(); }
+  await page.getByText('暂时无法取消任务', { exact: true }).waitFor();
+  await rowCancel.click();
+  await page.locator('#job-list [data-state=cancelling]').waitFor();
+  await page.locator('.rail [data-nav=create]').click();
+  await canvas.getByText('正在停止', { exact: true }).first().waitFor();
+  assert.equal(await button(canvas, '取消任务').count(), 0);
+  assert.equal(attempts, 2);
+});
+
 test('a delayed app list cannot bring back a community app removed on the Mac', async t => {
   const app = { id: 'fixture-app', name: '社区测试应用', url: '/apps/fixture-app/', description: '', permissions: [] };
   let reads = 0, installed = true, release;

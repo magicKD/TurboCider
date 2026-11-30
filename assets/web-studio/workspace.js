@@ -38,6 +38,7 @@
   let jobFilter = 'all', jobScope = 'own', libraryScope = 'own';
   let jobTabsKey, jobOptionsKey, jobEmptyKey;
   const jobRows = new Map();
+  const pendingCancellations = new Map();
   let jobRequest = 0, queueReply = 0, jobReply = 0;
   let appsRequest = 0;
   let libraryFilters = { own: 'all', host: 'all' }, libraryScopeVersion = 0, libraryRequest = 0;
@@ -1218,7 +1219,8 @@
     const unavailable = waiting && matched === null && !submitting;
     const waitingStatus = waiting && (submitting ? '正在提交…' : unavailable ? '未找到本次任务' : '正在查询本次任务…');
     const hash = JSON.stringify([requestID, waitingStatus, selected?.id, selected?.state, selected?.position,
-      selected?.completed, selected?.total, selected?.phase, selected?.livePreview, selected?.output?.url, selected?.error, ref?.id]);
+      selected?.completed, selected?.total, selected?.phase, selected?.livePreview, selected?.output?.url, selected?.error,
+      ref?.id, pendingCancellations.has(selected?.id)]);
     if (hash === previewKey) return;
     previewKey = hash;
     const sample = !requestID && !selected && !ref && page === 'create' && activeDraft.operation === 'image.generate';
@@ -1252,7 +1254,8 @@
     }
     const buttons = selected?.output ? actions(button('查看详情', () => inspect(selected.output, selected)),
       downloaded(selected.output), button('继续使用', () => reuseMedia(selected.output))) : selected && !terminal.has(selected.state) ?
-      actions(button('查看进度', () => { location.hash = '#jobs'; }), button('取消任务', action(() => mutateJob('cancel', selected)))) : null;
+      actions(button('查看进度', () => { location.hash = '#jobs'; }),
+        canCancelJob(selected) ? cancelTaskButton(selected, '取消任务') : null) : null;
     const error = selected?.error ? node('p', selected.error, 'form-message') : null;
     setChildren(panel, [title, canvas, sample && sampleCaption(),
       selected && !terminal.has(selected.state) && jobProgress(selected), buttons, error]);
@@ -1421,6 +1424,29 @@
       !terminal.has(job.state) ? phases[job.phase] || '' : '', count].filter(Boolean).join(' · ');
   }
   function jobTitle(job) { return job ? job.label || operations[job.operation] || '任务' : ''; }
+  function canCancelJob(job) {
+    return !terminal.has(job.state) && !['cancelling', 'cleanup_pending'].includes(job.state);
+  }
+  function cancelTaskButton(job, label, classes) {
+    const control = button(label, action(() => cancelJob(job)), classes);
+    control.disabled = pendingCancellations.has(job.id);
+    return control;
+  }
+  async function cancelJob(job) {
+    if (!canCancelJob(job) || pendingCancellations.has(job.id)) return;
+    const workspace = getSession()?.workspace, request = Symbol();
+    pendingCancellations.set(job.id, request);
+    renderJobs(); renderPreview();
+    try { await mutateJob('cancel', job); }
+    catch (error) {
+      if (pendingCancellations.get(job.id) === request && getSession()?.workspace === workspace) throw error;
+    } finally {
+      if (pendingCancellations.get(job.id) === request) {
+        pendingCancellations.delete(job.id);
+        renderJobs(); renderPreview();
+      }
+    }
+  }
   async function mutateJob(path, job, ask) {
     if (ask && !confirm(ask)) return;
     const workspace = getSession()?.workspace;
@@ -1515,6 +1541,7 @@
         jobRows.set(job.id, row);
       }
       row.job = job;
+      if (row.cancel) row.cancel.disabled = pendingCancellations.has(job.id);
       if (row.meter) {
         const detail = progressText(job);
         if (row.detail.textContent !== detail) row.detail.textContent = detail;
@@ -1547,8 +1574,9 @@
       remove.disabled = job.canDelete === false;
       if (remove.disabled && job.deleteBlockedReason) left.append(node('small', job.deleteBlockedReason));
       buttons.append(button('复用设置', action(() => reuseJob(row.job))), remove);
-    } else if (!['cancelling', 'cleanup_pending'].includes(job.state)) {
-      buttons.append(button('取消', action(() => mutateJob('cancel', row.job)), 'action-danger'));
+    } else if (canCancelJob(job)) {
+      row.cancel = cancelTaskButton(job, '取消', 'action-danger');
+      buttons.append(row.cancel);
     }
     const thumb = node('div', null, 'job-thumb');
     thumb.append(job.output?.kind === 'image' ? mediaElement(job.output, true) : icon(job.operation.startsWith('video.') ? 'video' : 'image'));
@@ -2117,6 +2145,7 @@
   window.addEventListener('tc-session', ({ detail }) => {
     drafts = readStoredDrafts(detail.workspace);
     draftReuses.clear();
+    pendingCancellations.clear();
     savedDraftVersions.clear();
     for (const [target, draft] of Object.entries(drafts)) {
       if (target !== 'preserved') savedDraftVersions.set(target, JSON.stringify(draft));
