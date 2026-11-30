@@ -247,6 +247,19 @@
 
 原始记录在 `build/desktop-first-run-fourteenth.d6uZC06R/`、`build/qa-shared-recovery-status.bcZM7c/`、`build/qa-vanished-components.3jMU5PKS/` 和 `build/qa-web-reuse-new-draft.UQfy7Rgp/`。
 
+## 第十五轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 桌面任务操作失败后重试 | 在旧解压 App 上给隔离的 `jobs.json` 设置 Locked 标记。删除失败时记录保持；解锁重试成功后，界面仍显示无法保存。 | 最终解压 App 在原页面重试删除，错误提示消失；随后撤销并校验素材字节。另一个隔离实例验证撤销写入失败可重试，且任务页错误不出现在素材库。 |
+| 网页取消等待期间切换页面 | Chromium 挂起从创作预览发出的取消请求，随后让状态从排队变成运行并打开任务页。旧版允许第二次提交同一个任务的取消。 | 预览与任务页共用按任务编号保存的取消状态。回归覆盖服务端 503 后重试、任务状态变化，以及 Mac 已在停止或清理时的按钮状态。 |
+| 已请求取消的图片任务在工作进程退出前重启 | 旧版会保留清理限制，但把已持久化的取消意图改为通用中断。确认退出后任务显示「已中断」。 | 无模型原生集成用真实受控子进程及连续两次重开验证取消意图。退出确认前继续等待清理，确认退出后写入「已取消」，输出没有发布。 |
+| 在模型下载预览和开始之间仓库更新 | 本地回环夹具发布同名同大小、实际字节不同的新版本，旧版会直接安装新版本。 | 下载前校验已预览的文件及版本。过期预览不传输文件、不登记；重新预览后仅传输一次新文件。完整回环回归连续通过三轮。 |
+
+74 项仓库测试、65 项 Chromium 工作流，以及 LAN、模拟工作进程和本地下载夹具通过。最终 ZIP 普通解压后通过严格验签与五项无模型自检。未下载或运行真实模型。当前临时签名包实测仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-fifteenth.S5tQkXtz/`、`build/qa-web-cancel-pending.ftN2ue4y/`、`build/qa-restart-cancellation.T95D2O/` 和 `build/qa-stale-model-preview.dlLKrTUB/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
