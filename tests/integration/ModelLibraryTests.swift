@@ -329,8 +329,8 @@ import Darwin
     private static func check(_ value: Bool, _ message: String) throws {
         if !value { throw NativeFailure(message: message) }
     }
-    private static func wait(_ label: String, until predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    private static func wait(_ label: String, timeout: Duration = .seconds(3), until predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
         while !predicate() {
             guard ContinuousClock.now < deadline else { throw NativeFailure(message: "Controller fixture timed out: \(label)") }
             try await Task.sleep(for: .milliseconds(1))
@@ -524,7 +524,49 @@ import Darwin
                   delayedController.installations.map(\.modelID) == [qwen] &&
                   delayedController.message?.contains("创作配置已变化") == true,
                   "A delayed import overrode the new draft selection or lost the validated registration")
+
+        let failedIndex = Helper()
+        failedIndex.indexes[root.path] = persisted
+        failedIndex.failListOnce = true
+        let recovery = ModelLibraryController(root: root, metadataRunner: failedIndex.run)
+        recovery.importPaths(config, studio: studio)
+        try await wait("recover committed entries after an import index failure") { !recovery.busy }
+        try check(recovery.installations.map(\.modelID) == [qwen] &&
+                  recovery.message?.contains("fixture index read failed") == true &&
+                  studio.draft.modelPaths[qwen] == previousPath.path,
+                  "A failed import index refresh hid committed entries or changed the draft")
+
+        let cancelledRoot = directory.appendingPathComponent("cancelled-import-library")
+        let staged = directory.appendingPathComponent("partially-registered.marker")
+        let helper = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("turbocider-library")
+        let slowImport = directory.appendingPathComponent("interrupted-import-helper")
+        try """
+        #!/bin/sh
+        TURBOCIDER_LIBRARY_PARENT_PID=$$ "$6" "$1" "$2" "$3" "$4" "$5" > /dev/null || exit 1
+        : > "$7"
+        exec /bin/sleep 30
+        """.write(to: slowImport, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: slowImport.path)
+        let cancelling = ModelLibraryController(root: cancelledRoot, metadataRunner: { arguments in
+            if arguments.first == "import" {
+                return try await LibraryTool.run(arguments + [helper.path, staged.path], executable: slowImport)
+            }
+            return try await LibraryTool.run(arguments)
+        })
+        defer { cancelling.cancel() }
+        cancelling.importPaths(config, studio: studio)
+        try await wait("wait until the import helper has written an index", timeout: .seconds(10)) {
+            fm.fileExists(atPath: staged.path) || !cancelling.busy
+        }
+        try check(fm.fileExists(atPath: staged.path), "Import helper exited before writing the index: \(cancelling.message ?? "unknown failure")")
+        cancelling.cancel()
+        try await wait("refresh the index after cancelling the import", timeout: .seconds(10)) { !cancelling.busy }
+        try check(cancelling.installations.map(\.modelID) == [qwen] &&
+                  cancelling.message?.contains("已取消导入") == true &&
+                  studio.draft.modelPaths[qwen] == previousPath.path,
+                  "Cancelled import hid committed registrations or overwrote the newer draft selection")
         print("PASS: model-path import rejects invalid entries and preserves valid registrations, existing paths and newer draft choices")
+        print("PASS: failed or cancelled model-path import reloads committed registrations without activating them")
     }
 
     private static func managedInstallationSelection(directory: URL) async throws {

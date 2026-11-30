@@ -82,9 +82,12 @@ import os
         try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
         let start = ContinuousClock.now
-        guard ["download", "download-tiny", "download-vae"].allSatisfy({ LibraryTool.metadataDeadline(for: $0) == nil }),
-              LibraryTool.metadataDeadline(for: "inspect") == .seconds(20), LibraryTool.metadataDeadline(for: "plan") == .seconds(180) else {
-            throw NativeFailure(message: "Model transfers inherited a metadata deadline or metadata lost its deadline")
+        guard ["download", "download-tiny", "download-vae"].allSatisfy({ LibraryTool.metadataDeadline(for: [$0]) == nil }),
+              LibraryTool.metadataDeadline(for: ["import", config.path, "--validate-installations"]) == nil,
+              LibraryTool.metadataDeadline(for: ["import", config.path]) == .seconds(20),
+              LibraryTool.metadataDeadline(for: ["inspect"]) == .seconds(20),
+              LibraryTool.metadataDeadline(for: ["plan"]) == .seconds(180) else {
+            throw NativeFailure(message: "Model transfers or validated import inherited the metadata deadline, or metadata lost its deadline")
         }
         let work = Task { try await LibraryTool.run(["download-vae"], executable: stub) }
         try await Task.sleep(for: .milliseconds(150)); work.cancel()

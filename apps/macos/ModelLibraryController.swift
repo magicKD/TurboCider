@@ -3,9 +3,10 @@ import Combine
 import Darwin
 
 enum LibraryTool {
-    static func metadataDeadline(for command: String?) -> Duration? {
-        switch command {
+    static func metadataDeadline(for arguments: [String]) -> Duration? {
+        switch arguments.first {
         case "download", "download-tiny", "download-vae": return nil
+        case "import" where arguments.dropFirst(2).contains("--validate-installations"): return nil
         case "plan": return .seconds(180)
         default: return .seconds(20)
         }
@@ -52,7 +53,7 @@ enum LibraryTool {
             }
             var cancelledAt: ContinuousClock.Instant?
             let start = ContinuousClock.now
-            let deadline = metadataDeadline(for: arguments.first)
+            let deadline = metadataDeadline(for: arguments)
             while true {
                 _ = try readEvents()
                 if !process.isRunning { break }
@@ -400,9 +401,29 @@ enum LibraryTool {
         let workspace = studio.workspaceResetID
         let previousPaths = studio.libraryModelPaths
         perform { [self] in
-            let response = try await metadataRunner(["import", url.path, "--validate-installations", "--root", root])
-            let imported = try LibraryTool.decode(ImportedPaths.self, from: response)
-            try await readIndex()
+            let importRoot = root
+            let imported: ImportedPaths
+            do {
+                let response = try await metadataRunner(["import", url.path, "--validate-installations", "--root", importRoot])
+                imported = try LibraryTool.decode(ImportedPaths.self, from: response)
+                try await readIndex(root: importRoot)
+                try Task.checkCancellation()
+            } catch let importError {
+                // The helper commits each registration as it goes. Re-read its
+                // index even when the user has cancelled the current operation.
+                let detail: String
+                do {
+                    try await Task { try await self.readIndex(root: importRoot) }.value
+                    detail = "已完成的登记可在本机模型中查看。"
+                } catch {
+                    detail = "无法刷新模型库：\(error.localizedDescription)"
+                }
+                if Task.isCancelled || importError is CancellationError {
+                    cancellationMessage = (cancellationMessage ?? "已取消导入。") + detail
+                    throw CancellationError()
+                }
+                throw NativeFailure(message: "\(importError.localizedDescription)\n\(detail)")
+            }
             var errors = imported.errors
             for item in imported.installations {
                 guard studio.workspaceResetID == workspace, !studio.imageInputsBusy,
