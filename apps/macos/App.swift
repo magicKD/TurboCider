@@ -176,6 +176,7 @@ struct StudioView: View {
     @StateObject private var tensorCache = TensorCacheController()
     @State private var page: StudioPage? = .studio
     @State private var selected: UUID?
+    @State private var openingResult: ResultOpening?
     @State private var selectedTasks: Set<UUID> = []
     @State private var taskStatus: HistoryTaskStatus = .all
     @State private var taskSource: HistoryTaskSource = .all
@@ -210,6 +211,19 @@ struct StudioView: View {
     @State private var showingCanvasSizing = false
     @State private var showingVideoImages = false
     @State private var keyframeHistoryRole: StudioKeyframeRole?
+
+    private struct DraftInputFocus: Equatable {
+        let operation: String
+        let assets: [StudioAsset]
+        let initialImageID: UUID?
+    }
+    private struct ResultOpening {
+        let id: UUID
+        var restoredFocus: DraftInputFocus? = nil
+    }
+    private var draftInputFocus: DraftInputFocus {
+        DraftInputFocus(operation: studio.draft.operation, assets: studio.draft.assets, initialImageID: studio.draft.initImageID)
+    }
     private var selectedJob: NativeJob? { selected.flatMap(store.libraryResult) }
     private var previewAsset: StudioAsset? {
         if videoUpscaling { return studio.draft.activeAssets.first }
@@ -412,13 +426,23 @@ struct StudioView: View {
             resultSelection.retain(Set(ids))
             if let selected, !ids.contains(selected) { self.selected = nil }
         }
-        .onChange(of: studio.draft.assets) { old, new in
-            guard old != new else { return }
-            let current = new.first { $0.id == previewAssetID }
-            focusInput(current)
-        }
-        .onChange(of: studio.draft.operation) { _, _ in
-            focusInput(); showingVideoImages = false; keyframeHistoryRole = nil
+        .onChange(of: draftInputFocus) { old, new in
+            let operationChanged = old.operation != new.operation
+            if operationChanged { showingVideoImages = false; keyframeHistoryRole = nil }
+            if let opening = openingResult, let restored = opening.restoredFocus {
+                if restored == draftInputFocus, opening.id == selected, page == .studio {
+                    if restored == new { openingResult = nil }
+                    return
+                }
+                openingResult = nil
+            }
+            if old.initialImageID != new.initialImageID, let asset = new.assets.first(where: { $0.id == new.initialImageID }) {
+                focusInput(asset)
+            } else if operationChanged {
+                focusInput()
+            } else if old.assets != new.assets {
+                focusInput(new.assets.first { $0.id == previewAssetID })
+            }
         }
         .onChange(of: studio.workspaceResetID) { _, _ in
             focusInput(); annotationAsset = nil; preparationAsset = nil; showingCanvasSizing = false
@@ -436,6 +460,8 @@ struct StudioView: View {
         .onChange(of: page) { previous, next in
             showingRecentResults = false
             if previous == .models && next != .models { starterModelID = nil }
+            var opening = openingResult
+            openingResult = nil
             if next == .studio {
                 if imageUpscaling || studio.draft.operation.hasSuffix(".upscale") {
                     guard !store.busy, !submitting, !studio.imageInputsBusy, !store.externalServiceActive,
@@ -445,8 +471,17 @@ struct StudioView: View {
                         return
                     }
                 }
+                let previousFocus = draftInputFocus
                 guard studio.activateCreation() else { page = previous; return }
                 imageUpscaling = false
+                if let id = opening?.id, store.libraryResult(id) != nil {
+                    selected = id; compareOriginal = false; resultSelection.select(id, orderedIDs: outputIDs)
+                    if draftInputFocus != previousFocus {
+                        // Keep this preview across the input changes made by restoring the creation draft.
+                        opening?.restoredFocus = draftInputFocus
+                        openingResult = opening
+                    }
+                }
             }
         }
         .onChange(of: studio.draft.modelID) { _, _ in
@@ -458,9 +493,6 @@ struct StudioView: View {
         }
         .onChange(of: imageUpscaling) { _, isUpscaling in
             if isUpscaling { selected = nil; compareOriginal = false; resultSelection.clear() }
-        }
-        .onChange(of: studio.draft.initImageID) { _, id in
-            if let asset = studio.draft.assets.first(where: { $0.id == id }) { focusInput(asset) }
         }
         .onChange(of: library.installationGeneration) { _, _ in
             studio.invalidateStreamingInstallation()
@@ -2000,6 +2032,7 @@ struct StudioView: View {
             }
     }
     private func showResult(_ job: NativeJob) {
+        openingResult = page == .studio ? nil : ResultOpening(id: job.id)
         selected = job.id; imageUpscaling = false; compareOriginal = false; showingRecentResults = false
         resultSelection.select(job.id, orderedIDs: outputIDs)
         page = .studio
