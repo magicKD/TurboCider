@@ -332,6 +332,19 @@
 
 原始记录在 `build/desktop-first-run-twentieth.ktxPilRP/`、`build/qa-history-undo-queue-order.vyQMBD/`、`build/qa-web-app-remove.aEpS8u87/` 和 `build/qa-ane-config-web-routes.8v0fOur2/`。
 
+## 第二十一轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| App 启动时只有已结束的历史任务 | 旧解压 App 读取锁定且有效的 `jobs.json`，队列为 0 项却提示检查清理，退出时还要求确认中断任务。 | 启动只在需要恢复未结束任务时写入历史。最终解压 App 在同一条件下显示原「已取消」记录，可直接退出，文件 SHA-256 一致。Swift 回归覆盖普通文件和锁定文件。 |
+| 提交未完成时从网页创作切到任务页 | Chromium 挂起提交响应，切到任务页后让 Mac 确认提交，随后的读取返回 503。界面提示提交成功，列表却看不到任务。 | 提交确认会立即显示任务和取消按钮，迟到的旧列表不会移除已确认的任务。现有任务保留，73 项 Chromium 工作流通过。 |
+| 启动时迁移旧 LoRA，权重路径变成目录 | 真实模型库助手拒绝原同名目录，导致已登记的 SeedVR2 和后续有效 LoRA 都没显示。 | 独立登记继续，界面报告具体失效项。有效模型和其它 LoRA 正常加载，恢复原文件后再次启动可补登记。 |
+| 已请求取消的进程内任务重启后变成中断 | 原生夹具持久化 Core ML 图片超分的取消请求。旧版恢复为「已中断」。 | 历史和共享 API 显示「已取消」，第二次重开仍保留取消状态。未请求取消及无法确认已退出的独立 LTX 工作进程仍按中断处理。15 项无模型工作进程检查通过。 |
+
+74 项仓库测试、73 项 Chromium 工作流、Swift Studio、模型库助手、共享 LAN 和模拟工作进程回归通过。两次真实桌面复验均在点击前核验进程的隔离状态目录、用户目录和模型库，默认历史和两份草稿文件的写入时间未变化。最终 ZIP 普通解压后通过严格验签、五项无模型自检和 SHA-256 核验。未下载或运行模型。临时签名包仍被 Gatekeeper 拒绝，本机有效签名身份为 0。
+
+原始记录在 `build/desktop-first-run-twenty-first.T6EEPHrR/`、`build/qa-web-submit-queue.Hr8N7Ev6/`、`build/qa-legacy-lora-refresh.iq1xKUpS/` 和 `build/qa-embedded-cancel-restart.43TF93/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
