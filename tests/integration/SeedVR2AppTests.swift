@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 
 @main struct SeedVR2AppTests {
@@ -309,6 +310,8 @@ import Foundation
         studio.draft.seedvr2VAE = nil
         try check(video.operation == "video.upscale" && video.frames == 25 && video.fps == 24,
                   "source frame count/FPS were not applied to the draft")
+        try await verifyLongerAudio(source: localVideo, directory: root.appendingPathComponent("longer-audio"),
+                                    models: studio.models, video: video)
         try check(video.inputs?.first?.kind == "video" && video.inputs?.first?.role == "source", "video source role/kind mismatch")
         try check(NativeRequestV2(legacy: video).outputs[0].kind == "video", "schema-2 video output kind mismatch")
         let source = studio.draft.activeAssets[0]
@@ -574,6 +577,51 @@ import Foundation
                 .write(to: root.appendingPathComponent("generation-report.json"), options: .atomic)
             try await jobs.unload()
         }
+    }
+
+    @MainActor private static func verifyLongerAudio(source: URL, directory: URL, models: [StudioModel], video: NativeRequest) async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let audioURL = directory.appendingPathComponent("longer-audio.wav")
+        do {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+            let frameCount: AVAudioFrameCount = 96_000
+            let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
+            silence.frameLength = frameCount
+            silence.floatChannelData![0].update(repeating: 0, count: Int(frameCount))
+            let audioFile = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+            try audioFile.write(from: silence)
+        }
+        let sourceVideo = AVURLAsset(url: source)
+        let sourceAudio = AVURLAsset(url: audioURL)
+        let videoTrack = try await sourceVideo.loadTracks(withMediaType: .video).first.unwrap("Missing video fixture track")
+        let audioTrack = try await sourceAudio.loadTracks(withMediaType: .audio).first.unwrap("Missing audio fixture track")
+        let composition = AVMutableComposition()
+        for (type, track) in [(AVMediaType.video, videoTrack), (.audio, audioTrack)] {
+            let destination = try composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid)
+                .unwrap("Cannot compose audio/video fixture")
+            try destination.insertTimeRange(try await track.load(.timeRange), of: track, at: .zero)
+        }
+        let mixed = directory.appendingPathComponent("video-with-longer-audio.mov")
+        let exporter = try AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough)
+            .unwrap("Cannot export audio/video fixture")
+        try await exporter.export(to: mixed, as: .mov)
+        let asset = AVURLAsset(url: mixed)
+        let track = try await asset.loadTracks(withMediaType: .video).first.unwrap("Export lost the video track")
+        let videoDuration = try await track.load(.timeRange).duration
+        let totalDuration = try await asset.load(.duration)
+        guard totalDuration > videoDuration else { throw NativeFailure(message: "Fixture audio did not extend beyond the video track") }
+
+        let studio = StudioState(directory: directory, models: models)
+        studio.draft.modelPaths[video.model] = directory.path
+        guard studio.activateSeedVR2Upscaling(kind: "video") else { throw NativeFailure(message: "Cannot select SeedVR2 video") }
+        await studio.addFiles([mixed])
+        let input = try studio.draft.activeAssets.first.unwrap(studio.message ?? "Combined input did not import")
+        let request = try studio.draft.request(output: directory.appendingPathComponent("unused.mp4"))
+        guard input.frames == video.frames, input.fps == video.fps,
+              request.frames == video.frames, request.fps == video.fps, request.audio == false else {
+            throw NativeFailure(message: "Longer audio changed the SeedVR2 frame count/FPS to \(request.frames)/\(String(describing: request.fps))")
+        }
+        print("PASS SeedVR2 frame count uses the video track when audio ends later")
     }
 }
 

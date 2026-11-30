@@ -1438,7 +1438,8 @@ actor StudioAssetImporter {
         let naturalSize = try await track.load(.naturalSize)
         let transform = try await track.load(.preferredTransform)
         let rate = try await track.load(.nominalFrameRate)
-        let duration = try await asset.load(.duration)
+        // Another track, such as audio, can extend beyond the last video frame.
+        let duration = try await track.load(.timeRange).duration
         var size = naturalSize
         if preserveTiming, let format = try await track.load(.formatDescriptions).first {
             let coded = CMVideoFormatDescriptionGetDimensions(format)
