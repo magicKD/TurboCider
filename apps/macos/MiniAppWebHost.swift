@@ -18,6 +18,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     private let package: MiniAppPackage
     private weak var runtime: MiniAppRuntime?
     private weak var activeView: WKWebView?
+    private var storageScript: WKUserScript?
     private var materialTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private static let channel = "turbocider"
     private static let policy = [
@@ -114,15 +115,10 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         configuration.setURLSchemeHandler(self, forURLScheme: "tcapp")
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: Self.channel)
-        let saved = (try? JSONEncoder().encode(runtime?.storageSnapshot(package) ?? [:]))?.base64EncodedString() ?? "e30="
-        let storageBootstrap = """
-        Object.defineProperty(window, 'TurboCiderStorage', {
-          value: JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('\(saved)'), c => c.charCodeAt(0))))
-        });
-        """
-        configuration.userContentController.addUserScript(WKUserScript(source: Self.sdkBridge + "\n" + storageBootstrap,
+        configuration.userContentController.addUserScript(WKUserScript(source: Self.sdkBridge,
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let view = WKWebView(frame: .zero, configuration: configuration)
+        storageScript = nil
         activeView = view
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -147,6 +143,26 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         return view
     }
 
+    private func refreshStorageScript(in controller: WKUserContentController) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let saved = (try? encoder.encode(runtime?.storageSnapshot(package) ?? [:]))?.base64EncodedString() ?? "e30="
+        let source = """
+        Object.defineProperty(window, 'TurboCiderStorage', {
+          value: JSON.parse(new TextDecoder().decode(Uint8Array.from(atob('\(saved)'), c => c.charCodeAt(0))))
+        });
+        """
+        guard storageScript?.source != source else { return }
+        if let previous = storageScript {
+            let scripts = controller.userScripts.filter { $0.source != previous.source }
+            controller.removeAllUserScripts()
+            for script in scripts { controller.addUserScript(script) }
+        }
+        let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        controller.addUserScript(script)
+        storageScript = script
+    }
+
     func disconnect(_ webView: WKWebView) {
         materialTasks.values.forEach { $0.cancel() }
         materialTasks.removeAll()
@@ -164,11 +180,12 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard action.targetFrame?.isMainFrame == true, owns(action.request.url),
+        guard webView === activeView, action.targetFrame?.isMainFrame == true, owns(action.request.url),
               action.request.url?.pathExtension == "html" else {
             decisionHandler(.cancel)
             return
         }
+        refreshStorageScript(in: webView.configuration.userContentController)
         decisionHandler(.allow)
     }
 

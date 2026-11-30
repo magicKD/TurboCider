@@ -190,6 +190,7 @@ struct MiniAppTests {
         try require(bridge["media"] as? Bool == true && bridge["ui"] as? Bool == true, "Built-in WebKit assets and UI did not load: \(bridge)")
         try require(bridge["preference"] as? String == "official" && bridge["isolated"] as? Bool == true &&
                     bridge["networkBlocked"] as? Bool == true, "WebKit isolation and storage: \(bridge)")
+        try await testStorageAcrossReload(officialView, runtime: runtime, app: official)
         let separate = try await exampleView.callAsyncJavaScript("""
             try { await TurboCider.media.get(id); return 'leaked'; }
             catch (error) { return error.code; }
@@ -402,6 +403,26 @@ struct MiniAppTests {
             try await runtime.call("handshake", payload: [:], app: example)
         }
         print("PASS WebKit official/community UI, media, typed dependencies, cancellation, history restore ordering, isolation and persisted installation")
+    }
+
+    private static func testStorageAcrossReload(_ view: WKWebView, runtime: MiniAppRuntime, app: MiniAppPackage) async throws {
+        let value = "updated in the embedded app"
+        _ = try await view.callAsyncJavaScript("""
+            await TurboCider.storage.set('test', saved);
+            window.miniAppBeforeReload = true;
+            """, arguments: ["saved": value], in: nil, contentWorld: .page)
+        try require(runtime.storageSnapshot(app)["test"] == value, "The embedded app's write must reach persistent storage")
+        view.reload()
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(100))
+            let reloaded = try? await view.evaluateJavaScript("Boolean(window.WB && !window.miniAppBeforeReload && document.readyState === 'complete')")
+            if reloaded as? Bool == true {
+                let actual = try await view.evaluateJavaScript("window.TurboCiderStorage.test") as? String
+                try require(actual == value, "A reloaded mini-app started with an old storage value: \(actual ?? "none")")
+                return
+            }
+        }
+        throw Check("The embedded app document did not reload")
     }
 
     private static func testCanvasGeometry() throws {
