@@ -474,7 +474,6 @@ struct PlaygroundDocument: Codable, Sendable {
         saveTask?.cancel(); readSavedDocument()
     }
     private func readSavedDocument() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         do {
             var decoded = try JSONDecoder().decode(PlaygroundDocument.self, from: Data(contentsOf: fileURL))
             let legacyTemplates: [PlaygroundTemplate] = [.outfit, .identity]
@@ -504,6 +503,11 @@ struct PlaygroundDocument: Codable, Sendable {
             }
             document = decoded; revision = UUID(); loadBlocked = false; storageError = nil; saved = !migrated
             message = nil
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            // Re-reading after the user moved a damaged file aside keeps the in-memory draft editable.
+            guard loadBlocked else { return }
+            loadBlocked = false; storageError = nil; saved = false
+            message = "已找不到原保存文件。可以继续编辑，保存时会创建新文件。"
         } catch {
             loadBlocked = true; saved = false
             storageError = "无法恢复 Playground：\(error.localizedDescription)。保存已暂停，原文件不会被覆盖；修复文件后可重新读取。"

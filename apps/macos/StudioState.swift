@@ -1741,15 +1741,14 @@ final class StudioState: ObservableObject {
             do { preservedHistoryDrafts = try JSONDecoder().decode([PreservedHistoryDraft].self, from: Data(contentsOf: preservedHistoryFile)) }
             catch { preservedHistoryReadError = error; message = "无法读取保留的草稿。\(error.localizedDescription)" }
         }
-        creationDraft = readDraft(at: creationFile)
+        creationDraft = readState(StudioDraft.self, at: creationFile)
         creationDraft?.normalizeLTXTiming()
-        if let active = readDraft(at: file) {
+        if let active = readState(StudioDraft.self, at: file) {
             draft = active
         } else if let creationDraft, isCreationDraft(creationDraft) {
             draft = creationDraft
         }
-        if let data = try? Data(contentsOf: qwenEditOptimizationsFile),
-           let records = try? JSONDecoder().decode([String: QwenEditOptimization].self, from: data) {
+        if let records = readState([String: QwenEditOptimization].self, at: qwenEditOptimizationsFile) {
             qwenEditOptimizations = records
         } else {
             // Migrate preferences from the last editor draft on existing installs.
@@ -1987,25 +1986,25 @@ final class StudioState: ObservableObject {
         value.qwen21WeightCacheBudget = (preset ?? .custom).rawValue
         if preset == nil { value.qwen21WeightCacheCustomMiB = miB }
     }
-    private func readDraft(at url: URL) -> StudioDraft? {
+    private func readState<Value: Decodable>(_ type: Value.Type, at url: URL) -> Value? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            return try JSONDecoder().decode(StudioDraft.self, from: Data(contentsOf: url))
+            return try JSONDecoder().decode(type, from: Data(contentsOf: url))
         } catch {
             unreadableDrafts.insert(url)
             saved = false
-            message = "无法读取草稿 \(url.lastPathComponent)：\(error.localizedDescription)"
+            message = "无法读取 \(url.lastPathComponent)：\(error.localizedDescription)"
             return nil
         }
     }
-    private func writeDraft(_ value: StudioDraft, to url: URL) throws {
+    private func writeState(_ value: some Encodable, to url: URL) throws {
         let data = try JSONEncoder().encode(value)
         if unreadableDrafts.contains(url) {
             if FileManager.default.fileExists(atPath: url.path) {
                 let backup = url.deletingLastPathComponent().appendingPathComponent(
                     "\(url.deletingPathExtension().lastPathComponent)-recovery-\(UUID().uuidString).json")
                 try Data(contentsOf: url, options: .mappedIfSafe).write(to: backup, options: .atomic)
-                message = "已保留无法读取的草稿副本 \(backup.lastPathComponent)。"
+                message = "已保留无法读取的文件副本 \(backup.lastPathComponent)。"
             }
             unreadableDrafts.remove(url)
         }
@@ -2016,19 +2015,22 @@ final class StudioState: ObservableObject {
         if isCreationDraft(draft) { creationDraft = draft }
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let creationDraft { try writeDraft(creationDraft, to: creationFile) }
-            try writeDraft(draft, to: file)
-            saved = true
+            if let creationDraft { try writeState(creationDraft, to: creationFile) }
+            try writeState(draft, to: file)
         } catch {
             saved = false; message = "草稿保存失败：\(error.localizedDescription)"
             return
         }
         if qwenEditOptimizationsDirty {
             do {
-                try JSONEncoder().encode(qwenEditOptimizations).write(to: qwenEditOptimizationsFile, options: .atomic)
+                try writeState(qwenEditOptimizations, to: qwenEditOptimizationsFile)
                 qwenEditOptimizationsDirty = false
-            } catch { message = "Qwen 图片编辑配置同步失败。\(error.localizedDescription)" }
+            } catch {
+                saved = false; message = "Qwen 图片编辑配置同步失败。\(error.localizedDescription)"
+                return
+            }
         }
+        saved = true
     }
     func applySeedVR2MemoryAdvice() {
         guard draft.modelID == "seedvr2-3b" else { return }

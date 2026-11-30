@@ -288,8 +288,54 @@ import Foundation
                   "Saving after recovery did not retain the damaged bytes exactly once")
         let persistedRecovery = StudioState(directory: damagedDirectory, models: studio.models)
         try check(persistedRecovery.draft.prompt == recovered.draft.prompt, "The recovered draft could not be saved and reopened")
+        try restoreQwenSettings(root: root, models: studio.models)
         print("PASS desktop media: mixed/reopened history, first-frame request, copy ownership including linked references, undo, persistence and damaged-draft recovery, video settings, missing source/executor, cancellation, conflicts and duplicate clicks")
     }
+
+    @MainActor private static func restoreQwenSettings(root: URL, models: [StudioModel]) throws {
+        let manager = FileManager.default
+        let installation = root.appendingPathComponent("qwen-path-fixture")
+        for name in ["diffusion_models/qwen_image_2.1_bf16.safetensors", "text_encoders/qwen3vl_8b_bf16.safetensors"] {
+            let file = installation.appendingPathComponent(name)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        let directory = root.appendingPathComponent("qwen-preferences")
+        let settings = directory.appendingPathComponent("qwen-edit-optimizations.json")
+        let initial = StudioState(directory: directory, models: models)
+        initial.selectModel(Qwen21Installation.modelID)
+        initial.draft.modelPaths[initial.draft.modelID] = installation.path
+        initial.draft.operation = "image.edit"
+        initial.draft.qwen21ReferenceSize = 512
+        initial.save()
+        let damaged = Data("{\"earlier-installation\":".utf8)
+        try damaged.write(to: settings)
+        let recovered = StudioState(directory: directory, models: models)
+        recovered.save()
+        let backups = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("qwen-edit-optimizations-recovery-") }
+        guard backups.count == 1, (try Data(contentsOf: backups[0])) == damaged,
+              recovered.qwenEditOptimization(for: installation.path)?.referenceSize == 512 else {
+            throw NativeFailure(message: "Recovering edit optimizations overwrote the damaged preference file")
+        }
+        try manager.removeItem(at: settings)
+        try manager.createDirectory(at: settings, withIntermediateDirectories: false)
+        let marker = settings.appendingPathComponent("keep")
+        try Data("fixture blocker".utf8).write(to: marker)
+        recovered.draft.qwen21ReferenceSize = 1024
+        recovered.save()
+        guard !recovered.saved, manager.fileExists(atPath: marker.path) else {
+            throw NativeFailure(message: "A failed edit preference write reported that the draft was saved")
+        }
+        try manager.moveItem(at: settings, to: directory.appendingPathComponent("removed-blocker"))
+        recovered.save()
+        let reopened = StudioState(directory: directory, models: models)
+        guard recovered.saved, reopened.qwenEditOptimization(for: installation.path)?.referenceSize == 1024 else {
+            throw NativeFailure(message: "Edit preferences were not saved after the storage path recovered")
+        }
+        print("PASS Qwen edit preferences: damaged bytes backed up, partial-save error and successful retry")
+    }
+
     @MainActor private static func checkArchive(_ studio: StudioState) throws -> PreservedHistoryDraft {
         guard let entry = studio.preservedHistoryDrafts.first else {
             throw NativeFailure(message: "Draft archive did not survive a new StudioState")

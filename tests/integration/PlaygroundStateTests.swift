@@ -236,6 +236,18 @@ import UniformTypeIdentifiers
             state.save() // Also cancels the pending debounced save.
             try check(!state.saved && state.storageError != nil && (try Data(contentsOf: file)) == payload,
                       "\(name) persistence was overwritten by a later edit/save")
+            let backup = directory.appendingPathComponent("playground-backup.json")
+            try FileManager.default.moveItem(at: file, to: backup)
+            state.reload()
+            try check(state.storageError == nil && state.canEditSettings && !state.saved &&
+                      !FileManager.default.fileExists(atPath: file.path),
+                      "Playground remained locked after the damaged \(name) file was moved aside")
+            state.setInstruction("Start another draft after moving the damaged file")
+            state.save()
+            let recovered = PlaygroundState(directory: directory, initialSettings: initial, models: [model])
+            try check(state.saved && recovered.instruction == state.instruction &&
+                      (try Data(contentsOf: backup)) == payload,
+                      "The new draft did not reopen or overwrote the preserved \(name) file")
         }
     }
 
