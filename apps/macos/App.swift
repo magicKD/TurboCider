@@ -178,6 +178,7 @@ struct StudioView: View {
     @State private var selected: UUID?
     @State private var openingResult: ResultOpening?
     @State private var selectedTasks: Set<UUID> = []
+    @State private var taskActionError: String?
     @State private var taskStatus: HistoryTaskStatus = .all
     @State private var taskSource: HistoryTaskSource = .all
     @State private var resultSelection = HistorySelection()
@@ -1879,14 +1880,26 @@ struct StudioView: View {
                     .disabled(selected.isEmpty).accessibilityIdentifier("deleteSelectedTasks")
                 Spacer()
                 Button("清空全部任务历史", role: .destructive) {
-                    do { try store.clearHistory(); selectedTasks = [] }
-                    catch { studio.message = error.localizedDescription }
+                    performTaskAction { try store.clearHistory(); selectedTasks = [] }
                 }.disabled(deletableJobIDs.isEmpty).accessibilityIdentifier("clearTaskHistory")
+            }
+            if let taskActionError {
+                HStack(alignment: .top) {
+                    Label(taskActionError, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red).textSelection(.enabled)
+                    Spacer()
+                    Button { self.taskActionError = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("关闭任务操作提示")
+                }.font(.callout).accessibilityIdentifier("taskActionError")
             }
             if deletableJobIDs.count < store.jobs.count {
                 Text("进行中的任务及其依赖的记录会保留。").font(.caption).foregroundStyle(.secondary)
             }
-            if !store.deletedJobs.isEmpty { Button("撤销删除 \(store.deletedJobs.count) 项任务") { do { try store.undoDeleteJob() } catch { studio.message = error.localizedDescription } }.accessibilityIdentifier("undoDeleteJob") }
+            if !store.deletedJobs.isEmpty {
+                Button("撤销删除 \(store.deletedJobs.count) 项任务") {
+                    performTaskAction { try store.undoDeleteJob() }
+                }.accessibilityIdentifier("undoDeleteJob")
+            }
             if !active.isEmpty {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -1936,7 +1949,9 @@ struct StudioView: View {
                     Button("复用参数") { reuseParameters(job) }.disabled(assetControlsLocked)
                     if job.hasOutput {
                         Button("查看结果") { showResult(job) }
-                        Button("删除\(job.outputMediaKind.title)", role: .destructive) { trashResult(job) }.disabled(store.busy)
+                        Button("删除\(job.outputMediaKind.title)", role: .destructive) {
+                            performTaskAction { try moveResultsToTrash([job.id]) }
+                        }.disabled(store.busy)
                     }
                     if job.outputDeleted == true { Text("\(job.outputMediaKind.title)已删除").foregroundStyle(.secondary) }
                     Button("删除任务记录", role: .destructive) { deleteTasks([job.id]) }
@@ -1978,8 +1993,7 @@ struct StudioView: View {
                 Button(job.state == "queued" ? "取消排队" : "终止任务") {
                     guard let current = store.jobs.first(where: { $0.id == job.id }),
                           HistoryTaskQueue.canCancel(current, activeJobID: store.activeJob?.id) else { return }
-                    do { try store.cancelGeneration(current.id) }
-                    catch { studio.message = error.localizedDescription }
+                    performTaskAction { try store.cancelGeneration(current.id) }
                 }.buttonStyle(.borderless).accessibilityIdentifier("cancelTask-\(job.id)")
             }
         }.accessibilityElement(children: .contain).padding(.vertical, 6)
@@ -2151,8 +2165,11 @@ struct StudioView: View {
         return count > 1 ? "删除所选 \(count) 个结果（移到废纸篓）" : "删除\(job.outputMediaKind.title)（移到废纸篓）"
     }
     private func deleteTasks(_ ids: Set<UUID>) {
-        do { try store.deleteJobs(ids); selectedTasks.subtract(ids) }
-        catch { studio.message = error.localizedDescription }
+        performTaskAction { try store.deleteJobs(ids); selectedTasks.subtract(ids) }
+    }
+    private func performTaskAction(_ action: () throws -> Void) {
+        do { try action(); taskActionError = nil }
+        catch { taskActionError = error.localizedDescription }
     }
     private func chooseModel(_ id: String) {
         let modelID = id == Qwen21Installation.turboID ? Qwen21Installation.modelID : id
@@ -2254,17 +2271,15 @@ struct StudioView: View {
             try await store.prepare(modelURL: URL(fileURLWithPath: path), request: request, warmup: false)
         } catch { studio.message = error is CancellationError ? "加载已取消" : error.localizedDescription } }
     }
-    private func trashResult(_ job: NativeJob) {
-        trashResults([job.id])
-    }
     private func trashResults(_ ids: Set<UUID>) {
-        do {
-            try store.trashOutputs(ids)
-            resultSelection.retain(Set(outputIDs))
-            if let selected, !outputIDs.contains(selected) { self.selected = nil }
-            compareOriginal = false
-        }
+        do { try moveResultsToTrash(ids) }
         catch { studio.message = error.localizedDescription }
+    }
+    private func moveResultsToTrash(_ ids: Set<UUID>) throws {
+        try store.trashOutputs(ids)
+        resultSelection.retain(Set(outputIDs))
+        if let selected, !outputIDs.contains(selected) { self.selected = nil }
+        compareOriginal = false
     }
     private func generate() {
         guard !store.externalServiceActive, !store.requiresProcessRestart, !store.workerCleanupPending,
