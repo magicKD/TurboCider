@@ -114,6 +114,19 @@
 
 第五轮原始记录在 `build/desktop-first-run-fifth.7SnH4Upa/`、`build/qa-active-cancel-recovery.hlNFUR/`、`build/qa-offline-library.Pe4yhgS2/` 和 `build/qa-web-queue-status.WspYTR5y/`。
 
+## 第六轮排查
+
+| 场景 | 修复前证据 | 回归证据 |
+| --- | --- | --- |
+| 拖放来源同时提供文件路径和图片数据 | 用实际 `NSItemProvider` 提供读取失败的文件路径及合法 PNG，旧创作页没有导入可用图片。 | 创作和创作模板共用导入逻辑。回归覆盖连续表示读取失败、拒绝非本地文件路径后使用 PNG、本地文件优先，以及整次失败时保留此前图片。视频仍要求本地文件。 |
+| 已登记的模型移到另一目录 | 同一个模型登记了新路径，首次刷新仍选中已不存在的旧路径。 | 使用隔离模型索引和合成安装验证跳过旧路径及被普通文件占用的路径，新路径重启后仍生效。原登记和用户明确选择的路径保留。 |
+| 在素材库批量删除时，旧结果路径已变成文件夹 | 旧版在专用 APFS 测试卷上会把占用旧输出名的文件夹移入废纸篓。 | 移动前验证整批路径，只接受现存普通文件或已经缺失的历史结果。回归确认文件夹内容、同批其它文件及任务历史的字节均保持，普通批量删除和回滚仍通过。 |
+| 网页快速复用同一草稿里的两条历史记录 | 第一条请求晚到后覆盖第二条。旧版刷新页面也保留了错误的旧草稿。 | 根据目标草稿确认最后提交的复用，延迟响应和刷新后都保留最后选择。53 项 Chromium 交互测试及 Swift LAN 集成通过。 |
+
+本轮仓库测试 74 项及相关桌面、创作模板、模型库、历史和工作进程集成通过。最终 ZIP 通过源码哈希核对、普通解压、严格验签和五项无模型自检。实际解压 App 从空模型库进入参考编辑，取消文件选择后保持空状态，重新选择测试 PNG 后可预览，仍正确禁用生成。退出后核对两个草稿指向独立的本地素材文件，文件与原 PNG 字节一致。本轮未下载或运行真实模型。Gatekeeper 仍拒绝临时签名的 QA 包，本机有效签名身份数为 0。
+
+第六轮原始记录在 `build/desktop-first-run-sixth.lWgeF3J4/`、`build/qa-moved-model-refresh.roO2sICK/`、`build/qa-history-trash-type.AAfdH9/` 和 `build/qa-web-history-reuse.IYYzw9pA/`。
+
 ## 重跑入口
 
 - Swift 服务与素材覆盖使用现有 `tests/integration` 入口。网页客户端可用 `node --test tests/integration/lan_web_client_workflows.cjs` 运行，设置现有 Playwright 和 Chrome 路径后全程使用模拟的 Mac 响应。
