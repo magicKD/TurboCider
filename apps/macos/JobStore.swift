@@ -404,6 +404,12 @@ final class NativeJobStore: ObservableObject {
         guard workerCleanupPending, !workerRecoveryReadFailed else { return }
         guard await NativeProcessRunner.shared.pollCleanup(), workerCleanupPending else { return }
         let finalizing = jobs.enumerated().filter { $0.element.state == "finalizing" }
+        let cancelledWorker = cancellationSaveFailure.flatMap { failure in
+            jobs.enumerated().first {
+                $0.element.id == failure.jobID && $0.element.state == "cleanup_pending" &&
+                    $0.element.supervisedWorker?.exitConfirmed == true
+            }
+        }
         var stagingError: String?
         do {
             for i in jobs.indices where jobs[i].state == "cleanup_pending" {
@@ -434,7 +440,10 @@ final class NativeJobStore: ObservableObject {
             }
         } catch {
             for (index, job) in finalizing { jobs[index] = job }
-            if publishedImageSaveError != nil { publishedImageSaveError = error.localizedDescription }
+            if let (index, job) = cancelledWorker {
+                jobs[index] = job
+                cancellationSaveFailure = (job.id, error.localizedDescription)
+            } else if publishedImageSaveError != nil { publishedImageSaveError = error.localizedDescription }
             else { historyStorageError = error.localizedDescription }
         }
     }
@@ -1528,7 +1537,17 @@ final class NativeJobStore: ObservableObject {
                 } else {
                     imageTransaction?.discardRecovery()
                     jobs[i].state = cancelled ? "cancelled" : "failed"
-                    do { try persist() } catch { historyStorageError = error.localizedDescription }
+                    do { try persist() } catch {
+                        if cancelled, jobs[i].supervisedWorker?.exitConfirmed == true {
+                            jobs[i].supervisedWorker?.cancellationRequested = true
+                            jobs[i].state = "cleanup_pending"
+                            cancellationSaveFailure = (id, error.localizedDescription)
+                            workerCleanupPending = true
+                            sessionState = "已停止 · 取消记录待保存"
+                            throw error
+                        }
+                        historyStorageError = error.localizedDescription
+                    }
                 }
             }
             if imageTransaction?.published == true {

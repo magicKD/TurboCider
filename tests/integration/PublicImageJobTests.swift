@@ -535,6 +535,57 @@ enum PublicImageJobTests {
         }
         print("PASS: durable active cancellation clears transient cancellation and progress save errors and resumes waiting callers")
 
+        let terminalCancel = NativeJobStore(directory: root.appendingPathComponent("terminal-cancellation-save-retry"),
+            workerExecutable: try worker("gated-cancel"))
+        let terminalRequest = request(terminalCancel)
+        let cancelledWork = Task { try await terminalCancel.generateInQueue(modelURL: root, request: terminalRequest,
+            streamingRequest: NativeRequestV2(legacy: terminalRequest, targetBytes: 10 << 30)) }
+        let (terminalJob, terminalGate) = try await waitForGatedWorker(terminalCancel)
+        var remaining = terminalRequest
+        remaining.output = terminalCancel.directory.appendingPathComponent("outputs/remaining.png").path
+        let remainingRequest = remaining
+        let remainingWork = Task { try await terminalCancel.generateInQueue(modelURL: root, request: remainingRequest,
+            streamingRequest: NativeRequestV2(legacy: remainingRequest, targetBytes: 10 << 30)) }
+        for _ in 0..<200 where !terminalCancel.hasQueuedGeneration { try await Task.sleep(for: .milliseconds(25)) }
+        guard let remainingID = terminalCancel.jobs.first(where: { $0.state == "queued" })?.id else {
+            throw NativeFailure(message: "Waiting caller did not enter terminal cancellation fixture")
+        }
+        let terminalHistory = terminalCancel.directory.appendingPathComponent("jobs.json")
+        let recordedJobs = { try JSONDecoder().decode([NativeJob].self, from: Data(contentsOf: terminalHistory)) }
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: terminalHistory.path) }
+        try terminalCancel.cancelGeneration(terminalJob.id)
+        let durableCancellation = try recordedJobs().first(where: { $0.id == terminalJob.id })
+        try check(durableCancellation?.state == "cancelling" && durableCancellation?.publicWorker?.cancellationRequested == true,
+                  "Cancellation was not committed before the terminal save fault")
+        try fm.setAttributes([.immutable: true], ofItemAtPath: terminalHistory.path)
+        try Data().write(to: terminalGate)
+        let cancellationFailed = await cancelledWork.result
+        let whileLocked = try recordedJobs().first(where: { $0.id == terminalJob.id })
+        if case .success = cancellationFailed { throw NativeFailure(message: "Cancelled worker completed successfully") }
+        try check(whileLocked?.state == "cancelling" && terminalCancel.activeJob == nil &&
+                  terminalCancel.jobs.first(where: { $0.id == terminalJob.id })?.supervisedWorker?.exitConfirmed == true &&
+                  !fm.fileExists(atPath: terminalRequest.output), "Fixture did not stop its worker while the terminal save remained blocked")
+        await terminalCancel.refreshWorkerCleanup()
+        let stayedFenced = terminalCancel.workerCleanupPending && terminalCancel.storageError != nil &&
+            terminalCancel.jobs.first(where: { $0.id == terminalJob.id })?.state == "cleanup_pending" &&
+            terminalCancel.jobs.first(where: { $0.id == remainingID })?.state == "queued"
+        try fm.setAttributes([.immutable: false], ofItemAtPath: terminalHistory.path)
+        await terminalCancel.refreshWorkerCleanup()
+        let durableStop = try recordedJobs().first(where: { $0.id == terminalJob.id })
+        let resumedAfterStop = terminalCancel.storageError == nil && durableStop?.state == "cancelled" && durableStop?.phase == "cancelled"
+        if !resumedAfterStop {
+            try? terminalCancel.cancelGeneration(remainingID)
+            _ = await remainingWork.result
+        }
+        try check(stayedFenced && resumedAfterStop,
+                  "Restored storage could not finish the cancelled worker's terminal save in the same session")
+        let (resumedJob, resumedGate) = try await waitForGatedWorker(terminalCancel)
+        try Data().write(to: resumedGate)
+        let resumedResult = try await remainingWork.value
+        try check(resumedJob.id == remainingID && resumedResult.state == "succeeded",
+                  "A failed cancellation terminal save discarded an unaffected queued caller")
+        print("PASS: a cancelled worker can save its terminal state after confirmed exit and resume queued work")
+
         let live = NativeJobStore(directory: root.appendingPathComponent("live"), workerExecutable: try worker("hang"))
         let recoveryAPI = LocalAPIController(directory: root.appendingPathComponent("shared-recovery-api"), httpPort: 0)
         defer { recoveryAPI.stop() }
