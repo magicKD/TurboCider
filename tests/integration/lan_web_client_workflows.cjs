@@ -196,6 +196,34 @@ test('confirming job reuse commits the draft even if the browser goes back while
   assert.equal(await prompt(page).inputValue(), '当前草稿');
 });
 
+test('only the most recent history reuse can open the same destination draft', async t => {
+  const earlier = { ...job, id: 'older', label: '较早选中的任务' };
+  const latest = { ...job, id: 'latest', label: '最后选中的任务' };
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await workspace(t, 'jobs', {
+    readJobs: () => ({ items: [earlier, latest], busy: false, queued: 0 })
+  });
+  await page.route('**/api/studio/reuse', async route => {
+    const { id } = route.request().postDataJSON();
+    if (id === earlier.id) await pending;
+    await route.fulfill({ json: { installation: 'turbo', operation: 'image.generate', prompt: id,
+      media: [], referenceAssets: [], width: 512, height: 512, steps: 8 } });
+  });
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/studio/reuse'));
+  await button(page.locator('#job-list li').filter({ hasText: earlier.label }), '复用设置').click();
+  const stale = await requested;
+  try {
+    await button(page.locator('#job-list li').filter({ hasText: latest.label }), '复用设置').click();
+    await page.waitForFunction(() => document.querySelector('#create textarea')?.value === 'latest');
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const active = await prompt(page).inputValue();
+  await page.reload();
+  assert.deepEqual([active, await prompt(page).inputValue()], [latest.id, latest.id]);
+});
+
 test('delayed reference preparation follows the original image across a reorder', async t => {
   const second = { ...own, id: 'second', name: '第二张参考图' };
   let release;

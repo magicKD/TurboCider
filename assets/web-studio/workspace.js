@@ -33,6 +33,7 @@
   let drafts = {}, page = 'create', templateID, activeDraft, form, canvasTask, previewKey, hideRecentPreview = false;
   let refreshComposerSubmission;
   const savedDraftVersions = new Map();
+  const draftReuses = new Map();
   let jobFilter = 'all', jobScope = 'own', libraryScope = 'own';
   let jobTabsKey, jobOptionsKey, jobEmptyKey;
   const jobRows = new Map();
@@ -208,6 +209,10 @@
     const dialog = $('media-dialog');
     let choices, status;
     const apply = async preserve => {
+      if (getSession()?.workspace !== workspace) return;
+      const request = Symbol();
+      draftReuses.set(target, request);
+      const isCurrent = () => getSession()?.workspace === workspace && draftReuses.get(target) === request;
       const content = dialog.open ? $('dialog-content').firstElementChild : null;
       const buttons = choices ? [dialog.querySelector('.dialog-head button'), ...choices.children] : [];
       const preventDismissal = event => event.preventDefault();
@@ -230,10 +235,13 @@
       }
       try {
         const draft = await loadDraft();
-        if (getSession()?.workspace !== workspace) return;
+        if (!isCurrent()) return;
         if (dialog.open && content?.isConnected) dialog.close();
         openDraft(target, draft, preserve, location.hash === route);
+      } catch (error) {
+        if (isCurrent()) throw error;
       } finally {
+        if (draftReuses.get(target) === request) draftReuses.delete(target);
         unlock();
       }
     };
@@ -2009,6 +2017,7 @@
 
   window.addEventListener('tc-session', ({ detail }) => {
     drafts = readStoredDrafts(detail.workspace);
+    draftReuses.clear();
     savedDraftVersions.clear();
     for (const [target, draft] of Object.entries(drafts)) {
       if (target !== 'preserved') savedDraftVersions.set(target, JSON.stringify(draft));
