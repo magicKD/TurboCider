@@ -1122,6 +1122,7 @@
       jobReply = jobRequest;
       if (page !== 'jobs' || jobScope !== 'host') {
         jobs = [...created.filter(entry => !jobs.some(job => job.id === entry.id)), ...jobs];
+        renderJobs();
       }
       renderPreview();
       if (window.matchMedia('(max-width: 720px)').matches && currentSubmission() === submission) {

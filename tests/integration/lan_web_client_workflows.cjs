@@ -1093,6 +1093,46 @@ test('acknowledging a submission does not replace a draft saved later in another
   assert.equal(await prompt(second).inputValue(), latest);
 });
 
+test('submission confirmation updates the queue after leaving creation even if refresh fails', async t => {
+  const accepted = { ...job, id: 'accepted-while-on-queue', label: '刚刚提交的任务', operation: 'image.generate', state: 'queued' };
+  let confirmSubmission, releaseOldQueue, reads = 0;
+  const submitReply = new Promise(resolve => { confirmSubmission = resolve; });
+  const oldQueueReply = new Promise(resolve => { releaseOldQueue = resolve; });
+  t.after(() => { confirmSubmission(); releaseOldQueue(); });
+  const page = await workspace(t, 'create', {
+    submitResult: async () => { await submitReply; return [accepted]; }
+  });
+  await prompt(page).fill('提交时继续查看队列');
+  const submitted = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await page.locator('#create button[type=submit]').click();
+  await submitted;
+  await page.locator('.rail [data-nav=jobs]').click();
+  const existing = page.getByText(job.label, { exact: true });
+  await existing.waitFor();
+  await page.route('**/api/studio/jobs', async route => {
+    if (++reads === 1) {
+      await oldQueueReply;
+      return route.fulfill({ json: { items: [job], busy: false, queued: 0 } });
+    }
+    return route.fulfill({ status: 503, json: { error: '队列暂不可读取' } });
+  });
+  const reading = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await button(page, '刷新').click();
+  const stale = await reading;
+  const row = page.locator('#job-list li').filter({ hasText: accepted.label });
+  try {
+    confirmSubmission();
+    await page.getByText('已提交到 Mac 的任务队列。', { exact: true }).waitFor();
+    await page.locator('#queue.is-offline').waitFor();
+    assert.deepEqual({ accepted: await row.count(), existing: await existing.isVisible() }, { accepted: 1, existing: true });
+    assert.equal(await button(row, '取消').isEnabled(), true);
+  } finally { releaseOldQueue(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await row.isVisible(), true);
+  assert.equal(await existing.isVisible(), true);
+});
+
 test('a newer single-source choice wins over an earlier upload', async t => {
   let release;
   const pending = new Promise(resolve => { release = resolve; });
