@@ -528,6 +528,41 @@ test('a delayed queue transport failure cannot overwrite a newer successful refr
   assert.equal(await page.locator('#queue-text').textContent(), '排队 3');
 });
 
+test('a stalled browser queue poll cannot freeze the newly selected Mac queue', async t => {
+  const macJob = { ...job, id: 'mac-job', label: 'Mac 队列任务', state: 'queued' };
+  let release, hostReads = 0, macQueued = 1;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'jobs');
+  await page.getByText(job.label, { exact: true }).waitFor();
+  await page.route(/\/api\/studio\/jobs(?:\?.*)?$/, async route => {
+    if (new URL(route.request().url()).searchParams.get('scope') === 'host') {
+      hostReads++;
+      return route.fulfill({ json: { items: [macJob], busy: true, queued: macQueued } });
+    }
+    await pending;
+    return route.fulfill({ json: { items: [job], busy: true, queued: 9 } });
+  });
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  const stale = await requested;
+  const status = page.locator('#queue-text');
+  try {
+    await button(page, '查看 Mac / API 任务').click();
+    await page.getByText(macJob.label, { exact: true }).waitFor();
+    assert.equal(await status.textContent(), '排队 1');
+    macQueued = 4;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(() => document.querySelector('#queue-text')?.textContent === '排队 4', null, { timeout: 2800 })
+      .catch(error => { if (error.name !== 'TimeoutError') throw error; });
+    assert.deepEqual({ status: await status.textContent(), refreshed: hostReads > 1 }, { status: '排队 4', refreshed: true });
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await status.textContent(), '排队 4');
+  assert.equal(await page.getByText(job.label, { exact: true }).count(), 0);
+});
+
 test('a confirmed task record deletion survives a failed refresh and an older queue reply', async t => {
   const target = { ...job, label: '要删除的任务记录', output: { ...own, id: 'saved-output' } };
   const other = { ...job, id: 'keep-job', label: '保留的任务记录' };

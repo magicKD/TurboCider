@@ -2131,16 +2131,16 @@
     if (page === 'models') showDownload();
   }
   async function poll() {
-    const session = getSession();
-    if (queuePoll || !session || document.hidden) return;
-    const queueRequest = refreshJobs();
-    queuePoll = queueRequest;
-    try { await queueRequest; }
+    const session = getSession(), version = scopeVersion;
+    if (queuePoll?.version === version || !session || document.hidden) return;
+    const request = { version };
+    queuePoll = request;
+    try { await refreshJobs(); }
     catch { return; }
-    finally { if (queuePoll === queueRequest) queuePoll = null; }
+    finally { if (queuePoll === request) queuePoll = null; }
 
     const refresh = ['models', 'settings'].includes(page) ? refreshDevices : refreshRequestedInstallation;
-    if (getSession() !== session || panelPolls.has(refresh)) return;
+    if (getSession() !== session || scopeVersion !== version || panelPolls.has(refresh)) return;
     const panelRequest = refresh();
     panelPolls.set(refresh, panelRequest);
     try { await panelRequest; }
