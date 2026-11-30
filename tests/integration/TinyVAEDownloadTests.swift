@@ -106,6 +106,24 @@ private final class TinyDownloadProgress: @unchecked Sendable {
         try check(
             HubClient(publicHuggingFaceMirror: true).endpoint.host == "hf-mirror.com",
             "mirror endpoint missing")
+        let blob = store.root.appendingPathComponent("blobs/\(digest)")
+        let oldPath = URL(fileURLWithPath: recovered.path).appendingPathComponent("fixture.safetensors")
+        var corrupt = data
+        corrupt[corrupt.startIndex] ^= 1
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: blob.path)
+        let output = try FileHandle(forWritingTo: blob)
+        try output.write(contentsOf: corrupt)
+        try output.close()
+        try check(try Data(contentsOf: oldPath) == corrupt, "fixture did not corrupt the original shared inode")
+        let repaired = try await downloader.install(fixture())
+        let repairedPath = URL(fileURLWithPath: repaired.path).appendingPathComponent("fixture.safetensors")
+        try check(try Data(contentsOf: repairedPath) == data && Data(contentsOf: blob) == data,
+                  "retry did not publish verified VAE bytes")
+        try check(try Data(contentsOf: oldPath) == corrupt && store.read().installations.count == 2,
+                  "retry rewrote the original VAE installation")
+        let cached = try await downloader.install(fixture())
+        try check(cached.id == repaired.id, "next retry did not reuse the repaired VAE installation")
+        print("PASS: pinned VAE retry repaired same-size corrupted cache")
         print(
             "PASS Tiny VAE public pinned download, progress, SHA/size rejection, cancel/cleanup, retry, index and cache reuse"
         )

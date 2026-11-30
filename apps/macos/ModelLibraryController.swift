@@ -636,18 +636,20 @@ enum LibraryTool {
         }
     }
     func tinyVAEPath(_ asset: TinyVAEAsset) -> String? {
-        installations.filter { $0.modelID == asset.installationModelID && $0.revision == asset.revision }
-            .map { URL(fileURLWithPath: $0.path).appendingPathComponent(asset.filename).path }
-            .first { FileManager.default.fileExists(atPath: $0) }
+        pinnedVAEPath(asset)
     }
     var prunaVAEPath: String? {
-        let asset = PrunaVAEAsset.model
-        return installations.filter { $0.modelID == asset.installationModelID && $0.revision == asset.revision }
-            .map { URL(fileURLWithPath: $0.path).appendingPathComponent(asset.filename).path }
-            .first { path in
-                guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
-                return values.isRegularFile == true && values.fileSize == Int(asset.size)
+        pinnedVAEPath(PrunaVAEAsset.model)
+    }
+    private func pinnedVAEPath(_ asset: some PinnedVAEAsset) -> String? {
+        for item in installations.reversed() where item.modelID == asset.installationModelID && item.revision == asset.revision {
+            let file = URL(fileURLWithPath: item.path).appendingPathComponent(asset.filename)
+            if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, let size = values.fileSize, size == asset.size {
+                return file.path
             }
+        }
+        return nil
     }
     func downloadPrunaVAE(studio: StudioState) {
         perform(downloading: true) { [self] in

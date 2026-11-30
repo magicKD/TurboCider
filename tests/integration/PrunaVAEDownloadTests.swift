@@ -46,6 +46,24 @@ private struct PrunaFixture: PinnedVAEAsset {
                   && pin.size == 1_327_909_418
                   && pin.sha256 == "4cbf0cbe6c185514d62c6c58c35dc42d7ea15924f34391e08be12f44bfccdf1d",
                   "Pruna source pin changed")
+        let blob = store.root.appendingPathComponent("blobs/\(sha)")
+        let oldPath = URL(fileURLWithPath: item.path).appendingPathComponent(asset.filename)
+        var corrupt = data
+        corrupt[corrupt.startIndex] ^= 1
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: blob.path)
+        let output = try FileHandle(forWritingTo: blob)
+        try output.write(contentsOf: corrupt)
+        try output.close()
+        try check(try Data(contentsOf: oldPath) == corrupt, "fixture did not corrupt the original shared inode")
+        let repaired = try await downloader.install(asset)
+        let repairedPath = URL(fileURLWithPath: repaired.path).appendingPathComponent(asset.filename)
+        try check(try Data(contentsOf: repairedPath) == data && Data(contentsOf: blob) == data,
+                  "retry did not publish verified VAE bytes")
+        try check(try Data(contentsOf: oldPath) == corrupt && store.read().installations.count == 2,
+                  "retry rewrote the original VAE installation")
+        let cached = try await downloader.install(asset)
+        try check(cached.id == repaired.id, "next retry did not reuse the repaired VAE installation")
+        print("PASS: pinned VAE retry repaired same-size corrupted cache")
         print("PASS PrunaVAED ModelScope download, integrity rejection, publication and verified reuse")
     }
 }

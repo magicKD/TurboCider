@@ -336,7 +336,49 @@ import Darwin
             try await Task.sleep(for: .milliseconds(1))
         }
     }
+    private static func pinnedVAERepairUsesLatest(directory: URL) async throws {
+        let root = directory.appendingPathComponent("repaired-vaes")
+        let studioDirectory = directory.appendingPathComponent("repaired-vae-studio")
+        let studio = StudioState(directory: studioDirectory, models: [])
+        let tiny = TinyVAEAsset.all[0], pruna = PrunaVAEAsset.model
+        let helper = Helper()
+        var index = LibraryIndex()
+        func add(_ asset: some PinnedVAEAsset, label: String, size: Int64? = nil) throws -> URL {
+            let folder = root.appendingPathComponent(label)
+            let file = folder.appendingPathComponent(asset.filename)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: UInt64(size ?? asset.size))
+            try handle.close()
+            index.installations.append(LibraryInstallation(id: UUID().uuidString, modelID: asset.installationModelID,
+                name: label, path: folder.path, managed: true, revision: asset.revision, components: [:], createdAt: Date()))
+            return file
+        }
+        let oldTiny = try add(tiny, label: "old-tiny"), oldPruna = try add(pruna, label: "old-pruna")
+        let newTiny = try add(tiny, label: "new-tiny"), newPruna = try add(pruna, label: "new-pruna")
+        _ = try add(tiny, label: "truncated-tiny", size: 1)
+        _ = try add(pruna, label: "truncated-pruna", size: 1)
+        helper.indexes[root.path] = index
+        let controller = ModelLibraryController(root: root, metadataRunner: helper.run)
+        controller.configure(root: root, studio: studio)
+        try await wait("reload repaired VAE registrations") { !controller.busy }
+        try check(controller.tinyVAEPath(tiny) == newTiny.path && controller.prunaVAEPath == newPruna.path,
+                  "New VAE registrations were shadowed by older snapshots or truncated files")
+        controller.useTinyVAE(tiny, studio: studio)
+        controller.usePrunaVAE(studio: studio)
+        let restored = StudioState(directory: studioDirectory, models: [])
+        try check(restored.draft.tinyVAEPaths[tiny.id] == newTiny.path && restored.draft.ltxPrunaVAEPath == newPruna.path,
+                  "The App did not persist selection of the repaired VAE paths")
+        try FileManager.default.removeItem(at: newTiny)
+        try FileManager.default.removeItem(at: newPruna)
+        try check(controller.tinyVAEPath(tiny) == oldTiny.path && controller.prunaVAEPath == oldPruna.path,
+                  "A missing latest VAE hid an older on-disk candidate")
+        print("PASS: repaired Tiny and Pruna VAE paths take precedence, persist through App selection, and fall back when missing")
+    }
+
     static func run(directory: URL) async throws {
+        try await pinnedVAERepairUsesLatest(directory: directory)
         let root = directory.appendingPathComponent("fixture-library")
         let a = URL(fileURLWithPath: "/fixture/a.safetensors"), b = URL(fileURLWithPath: "/fixture/b.safetensors")
         // A failed inspection must still drain additions, without concurrent writes.

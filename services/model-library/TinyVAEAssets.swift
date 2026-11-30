@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum TinyVAESource: String, CaseIterable, Identifiable {
     case huggingface, mirror
@@ -96,7 +97,7 @@ struct PinnedVAEDownloader: Sendable {
                     totalBytes: asset.size))
         }
         event("resolving", 0)
-        for item in try store.read().installations
+        for item in try store.read().installations.reversed()
         where item.modelID == asset.installationModelID && item.revision == asset.revision {
             let path = URL(fileURLWithPath: item.path).appendingPathComponent(asset.filename)
             if FileManager.default.fileExists(atPath: path.path),
@@ -112,12 +113,17 @@ struct PinnedVAEDownloader: Sendable {
         let staging = downloadStaging.directory
         defer { downloadStaging.cleanUp() }
         let cached = try store.managedDirectory("blobs").appendingPathComponent(asset.sha256)
+        var info = stat()
+        let hasCache = lstat(cached.path, &info) == 0
+        if hasCache {
+            guard (info.st_mode & S_IFMT) == S_IFREG, cached.resolvingSymlinksInPath().path == cached.path else {
+                throw LibraryFailure(message: "VAE 缓存损坏；原文件已保留，请检查模型库。")
+            }
+        } else if errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         let blob: URL
-        if FileManager.default.fileExists(atPath: cached.path) {
-            guard cached.resolvingSymlinksInPath().path == cached.path,
-                try cached.resourceValues(forKeys: [.fileSizeKey]).fileSize == Int(asset.size),
-                try LibraryStore.sha256(cached) == asset.sha256
-            else { throw LibraryFailure(message: "VAE 缓存损坏；原文件已保留，请检查模型库。") }
+        if hasCache, info.st_size == asset.size, try LibraryStore.sha256(cached) == asset.sha256 {
             blob = cached
         } else {
             let capacity =

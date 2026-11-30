@@ -19,7 +19,7 @@ def main():
             native = Path(os.environ.get("TURBOCIDER_TEST_NATIVE_DIR", ROOT / "build/native"))
             subprocess.run([str(native / "turbocider-tiny-vae-download-tests"),
                             f"http://127.0.0.1:{server.server_port}", root], check=True)
-        assert COUNTS.get(f"/test/tiny/resolve/{REVISION}/weights.bin") == 3, COUNTS
+        assert COUNTS.get(f"/test/tiny/resolve/{REVISION}/weights.bin") == 6, COUNTS
         assert not any("/api/" in path for path in COUNTS), COUNTS
         print("PASS: no metadata can replace pinned tiny assets; cache caused no extra network traffic")
     finally:

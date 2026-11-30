@@ -35,7 +35,7 @@ def main():
             subprocess.run([str(native / "turbocider-prunavaed-download-tests"),
                             f"http://127.0.0.1:{server.server_port}", directory], check=True)
         assert requests == [("/api/v1/models/test/pruna/repo", {
-            "Revision": ["a" * 40], "FilePath": ["vae/diffusion_pytorch_model.safetensors"]})] * 3, requests
+            "Revision": ["a" * 40], "FilePath": ["vae/diffusion_pytorch_model.safetensors"]})] * 4, requests
         print("PASS fixed ModelScope revision/path, no metadata lookups, no extra download on reuse")
     finally:
         server.shutdown()
