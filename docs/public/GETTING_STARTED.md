@@ -22,9 +22,11 @@ Core ML environment; it does not install Python, FFmpeg or model weights. Packag
 `dist/TurboCider.app` and `dist/cli/`. Keep the CLI directory intact: it includes
 required dynamic libraries, Metal resources and native helpers.
 
-The minimum macOS version follows the linked MLX library's deployment target.
-A package built with newer dependencies may require a newer OS. Local ad-hoc
-signing is not Developer ID notarization. If the default Xcode selection is
+The package derives its minimum macOS version from the App, native helpers
+and bundled dynamic libraries. A package built with newer dependencies may
+require a newer OS. For Developer ID builds, see
+[packaging for distribution](ENVIRONMENT_SETUP.md#prepare-an-app-for-distribution).
+If the default Xcode selection is
 unusable but Command Line Tools is installed:
 
 ```sh

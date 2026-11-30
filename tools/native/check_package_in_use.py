@@ -43,21 +43,28 @@ def package_processes(app: Path, cli: Path, processes: str) -> list[tuple[int, s
     return matches
 
 
+def require_package_idle(app: Path, cli: Path) -> None:
+    try:
+        processes = running_processes()
+        matches = package_processes(app, cli, processes)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(f'cannot check running package processes: {error}') from error
+    if matches:
+        details = '\n'.join(f'  PID {pid}: {path}' for pid, path in matches)
+        raise ValueError('cannot replace a running TurboCider package. Quit the App and wait for its workers '
+                         'to exit, then package again; replacing files leaves the process running old code.\n'
+                         + details)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', required=True, type=Path)
     parser.add_argument('--cli', required=True, type=Path)
     args = parser.parse_args()
     try:
-        processes = running_processes()
-        matches = package_processes(args.app, args.cli, processes)
-    except (OSError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f'cannot check running package processes: {error}\n')
-    if matches:
-        details = '\n'.join(f'  PID {pid}: {path}' for pid, path in matches)
-        parser.exit(1, 'cannot replace a running TurboCider package. Quit the App and wait for its workers '
-                    'to exit, then package again; replacing files leaves the process running old code.\n'
-                    + details + '\n')
+        require_package_idle(args.app, args.cli)
+    except ValueError as error:
+        parser.exit(1, f'{error}\n')
 
 
 if __name__ == '__main__':

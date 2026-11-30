@@ -46,9 +46,9 @@ class ReleaseBinaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'exposes instrumentation'):
                         release.check(library, manifest)
 
-    def test_packaging_guard_precedes_existing_app_removal(self):
+    def test_packaging_guard_precedes_staging(self):
         source = (ROOT / 'tools/native/package.sh').read_text()
-        self.assertLess(source.index('check_release_binary.py'), source.index('rm -rf "$APP"'))
+        self.assertLess(source.index('check_release_binary.py'), source.index('STAGE="$(mktemp'))
 
     def test_targeted_app_build_includes_model_library_helper(self):
         source = (ROOT / 'tools/native/build_app.sh').read_text()
@@ -63,9 +63,9 @@ class ReleaseBinaryTests(unittest.TestCase):
 
     def test_attention_support_notices_are_in_app_and_cli(self):
         source = (ROOT / 'tools/native/package.sh').read_text()
-        self.assertIn('cp THIRD_PARTY_NOTICES/mlx-steel-attention.md "$RES/MLX-Steel-Attention-NOTICE.md"', source)
-        self.assertIn('cp THIRD_PARTY_NOTICES/Apache-2.0.txt "$RES/Apache-2.0.txt"', source)
-        self.assertIn('cp "$RES/MLX-Steel-Attention-NOTICE.md" "$RES/Apache-2.0.txt" "$DIST/cli/"', source)
+        self.assertIn('cp -X THIRD_PARTY_NOTICES/mlx-steel-attention.md "$RES/MLX-Steel-Attention-NOTICE.md"', source)
+        self.assertIn('cp -X THIRD_PARTY_NOTICES/Apache-2.0.txt "$RES/Apache-2.0.txt"', source)
+        self.assertIn('cp -X "$RES/MLX-Steel-Attention-NOTICE.md" "$RES/Apache-2.0.txt" "$DIST/cli/"', source)
 
     def test_package_output_override_scopes_app_and_cli_together(self):
         source = (ROOT / 'tools/native/package.sh').read_text()

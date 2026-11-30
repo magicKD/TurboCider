@@ -86,7 +86,7 @@ class IndependenceTests(unittest.TestCase):
             self.assertNotIn(token, resources)
         self.assertIn('Core ML export is offline-only', resources)
         for path in ['tools/native/build.sh', 'tools/native/package.sh']:
-            self.assertNotIn('cp tools/coreml/export_', (ROOT/path).read_text())
+            self.assertNotRegex((ROOT/path).read_text(), r'\bcp(?: +-[A-Za-z]+)* +tools/coreml/export_')
         self.assertNotIn('research.scripts',(ROOT/'tools/coreml/export_flux2.py').read_text())
         for path in ['tools/dependencies/build.lock.txt','tools/dependencies/coreml.lock.txt','tools/setup_dependencies.py']:
             self.assertTrue((ROOT/path).is_file())

@@ -202,7 +202,10 @@ open dist/TurboCider.app
 
 `make package` includes the build. It produces `dist/TurboCider.app` and
 `dist/cli/`; retain the complete CLI folder, including its dynamic libraries,
-Metal resources and helpers. Packages are locally ad-hoc signed, not notarized.
+Metal resources and helpers. The default package uses a local ad-hoc signature.
+The declared macOS minimum follows the highest deployment target among the
+App, its helpers and bundled libraries. `TURBOCIDER_PACKAGE_MIN_MACOS` can set
+an explicit floor at or above that version.
 `make build` alone produces the development executables under `build/native/`.
 `make test` does not build these executables or run the separate App, library
 and API targets; keep the build-before-test order above.
@@ -225,6 +228,24 @@ model generates successfully. Model-backed validation (`make test-model`) needs
 weights and runs actual inference. Continue with
 [FLUX model and ANE preparation](FLUX_PREPARATION.md), then establish a GPU
 output before comparing hybrid inference.
+
+### Prepare an App for distribution
+
+On a Mac with a Developer ID Application signing identity and a configured
+`notarytool` keychain profile, build the native outputs and invoke the
+distribution option explicitly. The command submits the App archive to Apple's
+notary service. [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
+
+```sh
+make build
+tools/native/package.sh --notarize "Developer ID Application: YOUR NAME (TEAMID)" "keychain-profile"
+```
+
+After Apple accepts the submission, packaging staples the App, creates
+`dist/TurboCider-macOS.zip`, and checks the signature, ticket and distribution
+policy on an extracted copy. The ZIP contains the App. The separate `dist/cli/`
+and `dist/comfyui/` outputs are outside that archive. Packaging keeps previous
+outputs if preparation or verification fails.
 
 ## Troubleshooting gaps found during setup
 

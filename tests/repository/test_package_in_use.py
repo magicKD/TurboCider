@@ -66,9 +66,9 @@ class PackageInUseTests(unittest.TestCase):
             matches = CHECK.package_processes(alias, root / 'cli', f'20 {app}/Contents/MacOS/TurboCiderNativeApp')
             self.assertEqual([pid for pid, _ in matches], [20])
 
-    def test_guard_precedes_package_deletion(self):
+    def test_guard_precedes_package_staging(self):
         source = (ROOT / 'tools/native/package.sh').read_text()
-        self.assertLess(source.index('tools/native/check_package_in_use.py'), source.index('rm -rf "$APP" "$DIST/cli"'))
+        self.assertLess(source.index('tools/native/check_package_in_use.py'), source.index('STAGE="$(mktemp'))
 
 
 if __name__ == '__main__':

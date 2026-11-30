@@ -188,8 +188,7 @@ assert sys.argv[1] in ('tools/native/check_release_binary.py', 'tools/native/che
     def test_release_entrypoint_target_selection(self):
         # Execute the original entry-point setup through target selection. The
         # release guard is stubbed; real package builds validate it separately.
-        stops = {'build.sh': 'MACOS_FLAGS=(', 'build_app.sh': 'FLAGS=(',
-                 'package.sh': 'rm -rf "$APP" "$DIST/cli"'}
+        stops = {'build.sh': 'MACOS_FLAGS=(', 'build_app.sh': 'FLAGS=('}
         scenarios = (
             ('metadata', {}, '26.2', 0),
             ('missing-metadata', {'TC_TEST_OTOOL_OUTPUT': 'cmd LC_UUID\nminos 99.0\n'}, '15.0', 0),
@@ -197,27 +196,55 @@ assert sys.argv[1] in ('tools/native/check_release_binary.py', 'tools/native/che
                           'TURBOCIDER_PACKAGE_MIN_MACOS': '13.0'}, None, 0),
             ('metadata-failure', {'TC_TEST_OTOOL_STATUS': '7'}, '', 7),
         )
-        for name in ENTRY_POINTS:
+        for name in stops:
             source = (self.root / 'tools/native' / name).read_text()
             prefix = source[:source.index('\n' + stops[name])]
-            variable = 'PACKAGE_MIN_MACOS' if name == 'package.sh' else 'DEPLOYMENT_TARGET'
             probe = self.root / 'tools/native/target_probe.sh'
-            probe.write_text(prefix + f'\nprintf "%s\\n" "${variable}"\n')
+            probe.write_text(prefix + '\nprintf "%s\\n" "$DEPLOYMENT_TARGET"\n')
             for scenario, changes, expected, status in scenarios:
                 with self.subTest(script=name, scenario=scenario):
                     result, commands = self.run_script(probe.name, **changes)
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(commands, [])
                     if expected is None:
-                        expected = '13.0' if name == 'package.sh' else '14.7'
+                        expected = '14.7'
                     self.assertEqual(result.stdout, expected + ('\n' if status == 0 else ''))
                     expected_probes = [['-l', str(self.mlx / 'lib/libmlx.dylib')]]
-                    if name == 'package.sh' and status == 0:
-                        expected_probes.append(['-L', str(Path(self.env['TURBOCIDER_BUILD_OUTPUT_DIR']) / 'libturbocider.dylib')])
                     self.assertEqual(
                         [json.loads(row) for row in self.otool_calls.read_text().splitlines()],
                         expected_probes,
                     )
+
+    def test_package_requires_successful_dependency_scan_before_staging(self):
+        source = (self.root / "tools/native/package.sh").read_text()
+        prefix = source[:source.index('\nmkdir -p "$DIST"')]
+        probe = self.root / "tools/native/package_probe.sh"
+        probe.write_text(prefix + '\nprintf "ready to stage\\n"\n')
+        for status in (0, 7):
+            with self.subTest(status=status):
+                result, commands = self.run_script(probe.name, TC_TEST_OTOOL_STATUS=str(status))
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout, "ready to stage\n" if status == 0 else "")
+                self.assertEqual(commands, [])
+                expected = Path(self.env["TURBOCIDER_BUILD_OUTPUT_DIR"]) / "libturbocider.dylib"
+                self.assertEqual([json.loads(row) for row in self.otool_calls.read_text().splitlines()],
+                                 [["-L", str(expected)]])
+
+    def test_packaging_removes_the_whole_rpath_when_it_contains_spaces(self):
+        source = (self.root / "tools/native/package.sh").read_text()
+        prefix = source[:source.index("\nsource tools/native/dependencies.sh")]
+        probe = self.root / "tools/native/rpath_probe.sh"
+        probe.write_text(prefix + '\nremove_rpaths "$TURBOCIDER_BUILD_OUTPUT_DIR/ltx-video-finalizer"\n')
+        self.write_tool("install_name_tool", """import json, os, sys
+with open(os.environ["TC_TEST_COMMANDS"], "a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\\n")
+""")
+        library = str(self.mlx / "lib")
+        commands_text = f"Load command 1\n  cmd LC_RPATH\n  path {library} (offset 12)\n"
+        result, commands = self.run_script(probe.name, TC_TEST_OTOOL_OUTPUT=commands_text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [["-delete_rpath", library,
+                                     str(Path(self.env["TURBOCIDER_BUILD_OUTPUT_DIR"]) / "ltx-video-finalizer")]])
 
     def test_dependency_setup_does_not_eagerly_inspect_macho(self):
         result = subprocess.run(

@@ -92,6 +92,7 @@ test:
 	@"$(PYTHON)" tests/repository/test_layout.py
 	@"$(PYTHON)" tests/repository/test_independence.py
 	@"$(PYTHON)" -B tests/repository/test_native_build_dependencies.py
+	@"$(PYTHON)" -B -m unittest discover -s tests/repository -p 'test_package*.py'
 	@"$(PYTHON)" tests/repository/test_cpp_boundaries.py
 	@"$(PYTHON)" tests/native/test_hash_small_stack.py
 	@"$(PYTHON)" tests/native/test_runtime_build_identity.py
