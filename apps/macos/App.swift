@@ -614,8 +614,8 @@ struct StudioView: View {
 
         let visibleOutput = (page == .studio && selectedJob?.outputMediaKind.rawValue == kind) ? selectedJob?.request.output : nil
         let workspaceSource = previewAsset.flatMap { $0.mediaKind == kind ? $0.path : nil }
-        let auxiliarySource = imageUpscaling && kind == "image" && !upscaleSourcePath.isEmpty ? upscaleSourcePath : nil
-        let source = explicitSource ?? visibleOutput ?? auxiliarySource ?? workspaceSource
+        let lastImageSource = kind == "image" && !upscaleSourcePath.isEmpty ? upscaleSourcePath : nil
+        let source = explicitSource ?? visibleOutput ?? (imageUpscaling ? lastImageSource : nil) ?? workspaceSource
 
         if choice.supportsVideo {
             guard studio.activateNativeUpscaling(choice, kind: kind) else { return }
@@ -631,7 +631,7 @@ struct StudioView: View {
         } else if let variant = UpscaleVariant.from(modelID: choice.rawValue), kind == "image" {
             studio.selectUpscaleVariant(variant)
             imageUpscaling = true
-            upscaleSourcePath = source ?? ""
+            upscaleSourcePath = source ?? lastImageSource ?? ""
         }
         preferredUpscaleModels[kind] = choice
         if page != .upscale { inspector = true }
