@@ -61,6 +61,20 @@ import Darwin
         let registration = try store.register(modelID: "z-image-turbo", path: external)
         let duplicate = try store.register(modelID: "z-image-turbo", path: external)
         try check(registration.id == duplicate.id && !registration.managed, "External registration is not idempotent")
+        let indexFile = store.root.appendingPathComponent("library.json")
+        let originalIndex = try Data(contentsOf: indexFile)
+        do {
+            let mode = try fileInfo(store.root).st_mode & 0o777
+            try check(chmod(store.root.path, 0o600) == 0, "Could not make the library fixture inaccessible")
+            defer { _ = chmod(store.root.path, mode) }
+            do {
+                _ = try store.read()
+                throw LibraryFailure(message: "An inaccessible index was reported as an empty library")
+            } catch let error as LibraryFailure where error.message.contains(String(cString: strerror(EACCES))) {}
+        }
+        try check(try store.read().installations.map(\.id) == [registration.id] && Data(contentsOf: indexFile) == originalIndex,
+                  "Retry did not restore the same library registration after access returned")
+        print("PASS: inaccessible library index reports its read error and preserves persisted registrations for retry")
         let adapter = external.appendingPathComponent("adapter.safetensors")
         try Data(repeating: 0, count: 16).write(to: adapter)
         let firstLoRA = try store.registerLoRA(modelID: "z-image-turbo", path: adapter)

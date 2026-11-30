@@ -143,8 +143,8 @@ struct LibraryStore: Sendable {
     }
 
     func read() throws -> LibraryIndex {
-        guard FileManager.default.fileExists(atPath: indexURL.path) else { return LibraryIndex() }
-        let value = try JSONDecoder().decode(LibraryIndex.self, from: Data(contentsOf: indexURL))
+        guard let data = try LibraryMetadataFile.read(indexURL) else { return LibraryIndex() }
+        let value = try JSONDecoder().decode(LibraryIndex.self, from: data)
         guard value.schemaVersion == 1 else { throw LibraryFailure(message: "Unsupported model-library schema.") }
         guard Set(value.installations.map(\.id)).count == value.installations.count else {
             throw LibraryFailure(message: "Duplicate installation IDs in model library.")

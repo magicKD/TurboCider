@@ -59,8 +59,8 @@ struct LibraryInventory: Encodable, Sendable {
     }
 }
 
-private enum LibraryMetadataFile {
-    static func read(_ url: URL, limit: Int) throws -> Data? {
+enum LibraryMetadataFile {
+    static func read(_ url: URL, limit: Int? = nil) throws -> Data? {
         // Nonblocking open lets us reject a FIFO/device in place of metadata
         // without waiting for a writer. A missing index is an empty registry;
         // access errors and malformed contents are never reported as empty.
@@ -74,7 +74,7 @@ private enum LibraryMetadataFile {
         guard fstat(descriptor, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFREG else {
             throw LibraryFailure(message: "Library metadata must be a regular file: \(url.lastPathComponent)")
         }
-        guard attributes.st_size <= limit else {
+        if let limit, attributes.st_size > limit {
             throw LibraryFailure(message: "Library metadata exceeds the \(limit)-byte discovery limit.")
         }
         var data = Data(), buffer = [UInt8](repeating: 0, count: 64 * 1024)
@@ -86,7 +86,7 @@ private enum LibraryMetadataFile {
                 if errno == EINTR { continue }
                 throw LibraryFailure(message: "Cannot read library metadata: \(String(cString: strerror(errno)))")
             }
-            guard data.count <= limit - count else {
+            if let limit, data.count > limit - count {
                 throw LibraryFailure(message: "Library metadata exceeds the \(limit)-byte discovery limit.")
             }
             data.append(contentsOf: buffer.prefix(count))

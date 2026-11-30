@@ -70,6 +70,27 @@ import os
         guard controller.installations.count == 1, controller.loras.count == 1 else {
             throw NativeFailure(message: "The available library fixture did not load")
         }
+        do {
+            let mode = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? NSNumber
+            guard let mode, chmod(root.path, 0o600) == 0 else {
+                throw NativeFailure(message: "Could not temporarily block access to the library index fixture")
+            }
+            defer { _ = chmod(root.path, mode.uint16Value) }
+            controller.refresh(studio: studio)
+            try await waitForRefresh(controller)
+            guard controller.installations.map(\.id) == imported.installations.map(\.id),
+                  controller.loras.map(\.id) == imported.loras?.map(\.id),
+                  controller.message?.contains(String(cString: strerror(EACCES))) == true else {
+                throw NativeFailure(message: "An inaccessible index cleared the App's cached registrations instead of reporting a read error")
+            }
+        }
+        controller.refresh(studio: studio)
+        try await waitForRefresh(controller)
+        guard controller.installations.map(\.id) == imported.installations.map(\.id),
+              controller.loras.map(\.id) == imported.loras?.map(\.id), controller.message == nil else {
+            throw NativeFailure(message: "App refresh did not recover when index access returned")
+        }
+        print("PASS: App reports an index access error and successfully refreshes the same registrations when access returns")
         setenv("TURBOCIDER_MODEL_LIBRARY", "", 1)
         controller.refresh(studio: studio)
         try await waitForRefresh(controller)
