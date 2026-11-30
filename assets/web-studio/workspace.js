@@ -1430,24 +1430,34 @@
     return !terminal.has(job.state) && !['cancelling', 'cleanup_pending'].includes(job.state);
   }
   function cancelTaskButton(job, label, classes) {
-    const control = button(label, action(() => cancelJob(job)), classes);
+    const control = button(label, () => cancelJob(job), classes);
     control.disabled = pendingCancellations.has(job.id);
     return control;
   }
+  function confirmCancellationRead(id, read) {
+    const confirmedAfter = pendingCancellations.get(id)?.confirmedAfter;
+    if (confirmedAfter !== undefined && read > confirmedAfter) pendingCancellations.delete(id);
+  }
   async function cancelJob(job) {
     if (!canCancelJob(job) || pendingCancellations.has(job.id)) return;
-    const workspace = getSession()?.workspace, request = Symbol();
+    const workspace = getSession()?.workspace, request = {};
+    const isCurrent = () => pendingCancellations.get(job.id) === request && getSession()?.workspace === workspace;
     pendingCancellations.set(job.id, request);
     renderJobs(); renderPreview();
-    try { await mutateJob('cancel', job); }
+    try { await studio('cancel', { id: job.id }); }
     catch (error) {
-      if (pendingCancellations.get(job.id) === request && getSession()?.workspace === workspace) throw error;
-    } finally {
-      if (pendingCancellations.get(job.id) === request) {
-        pendingCancellations.delete(job.id);
-        renderJobs(); renderPreview();
-      }
+      if (!isCurrent()) return;
+      pendingCancellations.delete(job.id);
+      renderJobs(); renderPreview();
+      toast(error.message || '无法取消任务。', true);
+      return;
     }
+    if (!isCurrent()) return;
+    // A read started before the acknowledgment cannot settle the cancellation lock.
+    request.confirmedAfter = jobRequest;
+    toast('已请求取消任务。');
+    try { await refreshJobs(); }
+    catch { /* Queue status already reports the refresh failure. */ }
   }
   async function mutateJob(path, job, ask) {
     if (ask && !confirm(ask)) return;
@@ -1475,8 +1485,6 @@
       await Promise.allSettled([discardGalleryItem('outputs', job.id, '已移入 Mac 废纸篓。'), refreshJobs()]);
       return;
     }
-    await refreshJobs();
-    if (page === 'library') await renderLibrary();
   }
   function reuseJob(job) {
     const target = job.template ? 'template/' + job.template : job.operation.endsWith('.upscale') ? 'upscale' : 'create';
@@ -2122,11 +2130,15 @@
     if (!summary && request > jobReply) {
       jobReply = request;
       jobs = reply.items;
+      for (const job of jobs) confirmCancellationRead(job.id, request);
       if (requestID && reply.submission !== undefined) {
         const matched = currentSubmission();
         if (matched?.requestID === requestID) {
           canvasTask = { requestID, job: reply.submission };
-          if (reply.submission) acknowledgeSubmission(key(), matched);
+          if (reply.submission) {
+            confirmCancellationRead(reply.submission.id, request);
+            acknowledgeSubmission(key(), matched);
+          }
         }
       }
       renderJobs(); renderPreview();

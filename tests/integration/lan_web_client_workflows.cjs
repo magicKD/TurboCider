@@ -705,6 +705,45 @@ test('cancelling the same web task stays locked across progress and page changes
   assert.equal(attempts, 2);
 });
 
+test('an acknowledged cancellation stays locked until a fresh queue read can report the task state', async t => {
+  const active = { ...job, id: 'cancel-while-offline', label: '要取消的队列任务', state: 'queued' };
+  let attempts = 0, reads = 0, unavailable = true, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const page = await workspace(t, 'jobs', { readJobs: () => ({ items: [active], busy: true, queued: 1 }) });
+  const row = page.locator('#job-list li').filter({ hasText: active.label });
+  const cancel = button(row, '取消');
+  await cancel.waitFor();
+  await page.route('**/api/studio/cancel', route => {
+    assert.deepEqual(route.request().postDataJSON(), { id: active.id });
+    attempts++;
+    return route.fulfill({ json: true });
+  });
+  await page.route('**/api/studio/jobs', async route => {
+    if (++reads === 1) { await pending; return route.fulfill({ json: { items: [active], busy: true, queued: 1 } }); }
+    if (unavailable) return route.fulfill({ status: 503, json: { error: '队列暂不可读取' } });
+    return route.fulfill({ json: { items: [{ ...active, state: 'cancelled' }], busy: false, queued: 0 } });
+  });
+  const requested = page.waitForRequest(request => request.url().endsWith('/api/studio/jobs'));
+  await button(page, '刷新').click();
+  const stale = await requested;
+  try {
+    await cancel.click();
+    await page.locator('#queue.is-offline').waitFor();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual({ attempts, locked: await cancel.isDisabled() }, { attempts: 1, locked: true });
+    await page.getByText('已请求取消任务。', { exact: true }).waitFor();
+  } finally { release(); }
+  await (await stale.response()).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await cancel.isDisabled(), true);
+  unavailable = false;
+  await button(page, '刷新').click();
+  await row.getByText('已取消', { exact: true }).waitFor();
+  assert.equal(await cancel.count(), 0);
+  assert.equal(attempts, 1);
+});
+
 test('the app launcher stays available while the template catalog is offline', async t => {
   const app = { id: 'fixture-app', name: '已安装的工作室', url: '/apps/fixture-app/', description: '', permissions: [] };
   const template = { id: 'outpaint', name: '图片扩展', detail: '扩展边缘' };
