@@ -21,6 +21,7 @@ import Foundation
             throw NativeFailure(message: "unsupported SeedVR2 test residency")
         }
         let root = URL(fileURLWithPath: CommandLine.arguments[2])
+        let localVideo = URL(fileURLWithPath: CommandLine.arguments[1])
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let studio = StudioState(directory: root)
         func check(_ condition: Bool, _ message: String) throws {
@@ -89,6 +90,7 @@ import Foundation
             relayStudio.draft.modelPaths[relay.id] = root.path
             let still = StudioAsset(path: sourceImage.path, name: "odd", width: 127, height: 95)
             var movie = clip
+            movie.path = localVideo.path
             movie.frames = 600
             relayStudio.draft.assets = [still, movie]
             try check(relayStudio.activateNativeUpscaling(.relayVSR, kind: "image"), "RelayVSR image entry unavailable")
@@ -104,7 +106,6 @@ import Foundation
                       relayV2.execution.residency == "streamed",
                       "RelayVSR SDK request discarded source timing or streaming")
 
-            let localVideo = URL(fileURLWithPath: CommandLine.arguments[1])
             let legacyVideos = (0..<relayStudio.imageImportLimit).map { _ in
                 StudioAsset(path: movie.path, name: movie.name, width: movie.width, height: movie.height, kind: "video")
             }
@@ -130,6 +131,67 @@ import Foundation
             try check(relayStudio.draft.activeAssets == [source] && FileManager.default.fileExists(atPath: source.path),
                       "Undo did not restore the previous video and its staged media")
             print("PASS RelayVSR video input selection, replacement, failure recovery and streaming request")
+
+            var missing = source
+            let unavailable = root.appendingPathComponent("unavailable.mp4")
+            missing.path = unavailable.path
+            relayStudio.draft.assets = [missing]
+            relayStudio.draft.initImageID = missing.id
+            for useDirectory in [false, true] {
+                if useDirectory { try FileManager.default.createDirectory(at: unavailable, withIntermediateDirectories: false) }
+                do {
+                    _ = try relayStudio.draft.request(output: root.appendingPathComponent("blocked.mp4"))
+                    throw NativeFailure(message: "RelayVSR accepted a missing source or a directory as its video")
+                } catch let error as NativeFailure {
+                    try check(error.message.contains("请重新添加可读取的文件") && error.message.contains(missing.name),
+                              error.message)
+                }
+            }
+            print("PASS RelayVSR rejects missing and non-file input before enqueueing")
+
+            guard let selectedInput = selectedRequest.inputs?.first else {
+                throw NativeFailure(message: "Missing selected video input")
+            }
+            let relayHistory = StudioState(directory: root.appendingPathComponent("relay-history"))
+            let requestHistory = NativeJob(id: UUID(), createdAt: Date(), request: selectedRequest,
+                state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1,
+                modelPath: root.path)
+            try check(relayHistory.reuse(requestHistory) &&
+                      relayHistory.draft.activeAssets.first?.width == source.width &&
+                      relayHistory.draft.activeAssets.first?.height == source.height,
+                      "RelayVSR history lost its source dimensions from the recorded 2× request")
+            try relayHistory.draft.validate()
+            var apiRequest = selectedRequest
+            apiRequest.width = 0
+            apiRequest.height = 0
+            var metadata: [String: Any] = ["schema_version": 1, "model": apiRequest.model, "operation": "video.upscale",
+                "output": apiRequest.output, "width": source.width * 2, "height": source.height * 2, "frames": 25, "fps": 29.97]
+            var job = NativeJob(id: UUID(), createdAt: Date(), request: apiRequest,
+                state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1,
+                resultJSON: String(decoding: try JSONSerialization.data(withJSONObject: metadata), as: UTF8.self),
+                modelPath: root.path)
+            try check(relayHistory.reuse(job) &&
+                      relayHistory.draft.activeAssets.first?.path == selectedInput.path &&
+                      relayHistory.draft.activeAssets.first?.width == source.width &&
+                      relayHistory.draft.activeAssets.first?.height == source.height &&
+                      relayHistory.draft.activeAssets.first?.frames == 25 && relayHistory.draft.activeAssets.first?.fps == 30,
+                      "RelayVSR CLI history did not restore source dimensions and timing from the matching receipt")
+            try relayHistory.draft.validate()
+            metadata["output"] = "different-output.mp4"
+            job.resultJSON = String(decoding: try JSONSerialization.data(withJSONObject: metadata), as: UTF8.self)
+            try check(relayHistory.reuse(job) && relayHistory.draft.activeAssets.first?.width == 0,
+                      "RelayVSR reused geometry from an unrelated output receipt")
+            job.inputAssets = [source]
+            try check(job.reusableInputAssets == [source] && relayHistory.reuse(job) &&
+                      relayHistory.draft.activeAssets == [source],
+                      "Video snapshot did not preserve the submitted asset identity and metadata")
+            var wrongKind = source
+            wrongKind.kind = "image"
+            job.inputAssets = [wrongKind]
+            try check(job.reusableInputAssets == nil, "A different media kind was attached to the video request")
+            job.inputAssets = [missing]
+            try check(job.reusableInputAssets == nil, "A different path was attached to the video request")
+            print("PASS RelayVSR historical video geometry, timing, receipt identity and snapshot binding")
         }
         if let modelPath = ProcessInfo.processInfo.environment["TURBOCIDER_RELAYVSR_TEST_MODEL"] {
             let modelURL = URL(fileURLWithPath: modelPath)
@@ -249,15 +311,21 @@ import Foundation
                   "source frame count/FPS were not applied to the draft")
         try check(video.inputs?.first?.kind == "video" && video.inputs?.first?.role == "source", "video source role/kind mismatch")
         try check(NativeRequestV2(legacy: video).outputs[0].kind == "video", "schema-2 video output kind mismatch")
+        let source = studio.draft.activeAssets[0]
         let videoHistory = NativeJob(id: UUID(), createdAt: Date(), request: video,
             state: "succeeded", phase: "complete", completed: 1, total: 1, elapsed: 1,
+            resultJSON: String(decoding: try JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "model": video.model, "operation": "video.upscale", "output": video.output,
+                "source_width": source.width, "source_height": source.height
+            ]), as: UTF8.self),
             modelPath: root.path)
         historyStudio.reuse(videoHistory)
         try check(historyStudio.draft.activeAssets.first?.mediaKind == "video" &&
                   historyStudio.draft.activeAssets.first?.frames == video.frames &&
-                  historyStudio.draft.activeAssets.first?.fps == video.fps,
-                  "old/API video history lost its source kind/frame/FPS metadata during reuse")
-        let source = studio.draft.activeAssets[0]
+                  historyStudio.draft.activeAssets.first?.fps == video.fps &&
+                  historyStudio.draft.activeAssets.first?.width == source.width &&
+                  historyStudio.draft.activeAssets.first?.height == source.height,
+                  "old/API SeedVR2 history lost source dimensions or timing during reuse")
         try check(FileManager.default.fileExists(atPath: source.path) && source.width == 512 && source.height == 512,
                   "video source was not staged with oriented dimensions")
         var alternate = source

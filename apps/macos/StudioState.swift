@@ -980,6 +980,14 @@ struct StudioDraft: Codable, Sendable {
         return InstallationInspection.inspect(modelID: modelID, root: root, originalWeightsOnly: true).issues.isEmpty
     }
 
+    private func validateInputFile(_ asset: StudioAsset) throws {
+        let url = URL(fileURLWithPath: asset.path).resolvingSymlinksInPath()
+        guard !asset.path.isEmpty, FileManager.default.isReadableFile(atPath: url.path),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            throw NativeFailure(message: "素材不可用：\(asset.name)。请重新添加可读取的文件。")
+        }
+    }
+
     func validate(model: StudioModel, systemJSON: String? = nil) throws {
         guard !modelPath.isEmpty else { throw NativeFailure(message: "请先在模型中心选择模型文件夹。") }
         guard isNativeUpscale || !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NativeFailure(message: "请输入描述画面或修改方式的提示词。") }
@@ -989,6 +997,7 @@ struct StudioDraft: Codable, Sendable {
                   let source = activeAssets.first, source.mediaKind == kind else {
                 throw NativeFailure(message: "请选择一份用于 RelayVSR 2× 超分的源媒体。")
             }
+            try validateInputFile(source)
             guard (1...2048).contains(source.width), (1...2048).contains(source.height) else {
                 throw NativeFailure(message: "RelayVSR 2× 支持宽高各不超过 2048 像素的源媒体。")
             }
@@ -1184,7 +1193,7 @@ struct StudioDraft: Codable, Sendable {
             guard lora.strength.isFinite, (-8...8).contains(lora.strength) else { throw NativeFailure(message: "LoRA 强度需为 -8–8。") }
             guard ["transformer", "text_encoder", "refiner"].contains(lora.role) else { throw NativeFailure(message: "不支持的 LoRA 角色。") }
         }
-        for asset in activeAssets where !FileManager.default.fileExists(atPath: asset.path) { throw NativeFailure(message: "找不到素材：\(asset.name)。请重新添加。") }
+        for asset in activeAssets { try validateInputFile(asset) }
         if modelID == "qwen-image-2.1" && promptEnhance {
             guard operation == "image.generate" || (operation == "image.edit" && promptEnhanceEditExperimental) else {
                 throw NativeFailure(message: "PE-I2I 需要显式开启实验性 FP32 视觉；编辑质量尚未通过验收。")
@@ -3060,6 +3069,54 @@ final class StudioState: ObservableObject {
         return true
     }
 
+    private struct VideoHistoryReceipt: Decodable {
+        let schema_version: Int
+        let model: String
+        let operation: String
+        let output: String
+        var width: Int?
+        var height: Int?
+        var source_width: Int?
+        var source_height: Int?
+        var frames: Int?
+        var fps: Double?
+    }
+
+    private func recoveredVideoSource(_ job: NativeJob) -> (width: Int, height: Int, frames: Int?, fps: Int?) {
+        let request = job.request
+        let receipt = job.resultJSON.flatMap { json -> VideoHistoryReceipt? in
+            guard let value = try? JSONDecoder().decode(VideoHistoryReceipt.self, from: Data(json.utf8)),
+                  value.schema_version == 1, value.model == request.model, value.operation == request.operation,
+                  value.output == request.output else { return nil }
+            return value
+        }
+        var dimensions = (0, 0)
+        if request.operation == "video.upscale" {
+            switch UpscaleModelChoice(rawValue: request.model) {
+            case .relayVSR:
+                // RelayVSR produces exactly 2× the oriented source size.
+                let candidates = [(receipt?.width ?? 0, receipt?.height ?? 0), (request.width, request.height)]
+                if let (width, height) = candidates.first(where: { width, height in
+                    (2...4096).contains(width) && (2...4096).contains(height) && width % 2 == 0 && height % 2 == 0
+                }) {
+                    dimensions = (width / 2, height / 2)
+                }
+            case .seedvr2:
+                if let width = receipt?.source_width, let height = receipt?.source_height,
+                   width > 0, height > 0, Double(width) * Double(height) <= 80_000_000 {
+                    dimensions = (width, height)
+                }
+            default: break
+            }
+        }
+        let frames = [request.frames, receipt?.frames ?? 0].first { $0 > 0 }
+        let recordedFPS = receipt?.fps.flatMap { rate in
+            (1...120).contains(rate) ? Int(rate.rounded()) : nil
+        }
+        let fps = request.fps.flatMap { $0 > 0 ? $0 : nil } ?? recordedFPS
+        return (dimensions.0, dimensions.1, frames, fps)
+    }
+
     @discardableResult func reuse(_ job: NativeJob, preservingCurrentDraft: Bool = true, imageUpscaleSource: String? = nil) -> Bool {
         guard !imageInputsBusy else { message = "请等待素材导入完成。"; return false }
         if preservingCurrentDraft {
@@ -3147,8 +3204,16 @@ final class StudioState: ObservableObject {
         }
         // A snapshot is all-or-nothing: mismatched paths/order must not attach
         // another input's original baseline. Older histories retain the fallback.
-        draft.assets = job.reusableInputAssets ?? (request.inputs ?? []).map { input in
+        let savedAssets = job.reusableInputAssets
+        let videoSource = savedAssets == nil && (request.inputs ?? []).contains { $0.kind == "video" }
+            ? recoveredVideoSource(job) : nil
+        draft.assets = savedAssets ?? (request.inputs ?? []).map { input in
             let url = URL(fileURLWithPath: input.path)
+            if input.kind == "video", let videoSource {
+                return StudioAsset(path: input.path, name: url.lastPathComponent,
+                                   width: videoSource.width, height: videoSource.height, kind: input.kind,
+                                   frames: videoSource.frames, fps: videoSource.fps)
+            }
             let source = CGImageSourceCreateWithURL(url as CFURL, nil)
             let info = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
             let width = info?[kCGImagePropertyPixelWidth] as? Int ?? 0
@@ -3156,9 +3221,7 @@ final class StudioState: ObservableObject {
             let rotated = (info?[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
             return StudioAsset(path: input.path, name: url.lastPathComponent,
                                width: rotated ? height : width, height: rotated ? width : height,
-                               kind: input.kind,
-                               frames: input.kind == "video" ? request.frames : nil,
-                               fps: input.kind == "video" ? request.fps : nil)
+                               kind: input.kind)
         }
         draft.loras = (request.loras ?? []).map { StudioLoRA(path: $0.path, strength: $0.strength, role: $0.role) }
         draft.modelLoRAs[request.model] = draft.loras

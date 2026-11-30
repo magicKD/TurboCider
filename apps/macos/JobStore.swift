@@ -119,7 +119,8 @@ struct NativeJob: Codable, Identifiable, Sendable {
         }
         guard zip(inputs, assets).allSatisfy({ input, asset in
             let original = asset.originalImage
-            return input.kind == "image" && input.path == asset.path &&
+            return (input.kind == "image" || input.kind == "video") &&
+                input.kind == asset.mediaKind && input.path == asset.path &&
                 valid(asset.width, asset.height) && valid(original.width, original.height) &&
                 URL(fileURLWithPath: asset.path).path == asset.path &&
                 URL(fileURLWithPath: original.path).path == original.path
