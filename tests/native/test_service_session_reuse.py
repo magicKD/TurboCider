@@ -322,6 +322,32 @@ class ServiceSessionReuseTests(unittest.TestCase):
         self.assertFalse(self.rpc({"action": "service_status"})["session_open"])
         self.assert_clean_shutdown()
 
+    def test_restart_preserves_jobs_alongside_finder_copy_and_unrelated_json(self):
+        model_path = self.root / "absent-model"
+        original = self.submit_and_wait(model_path, self.request())
+        self.assert_clean_shutdown()
+        store = self.root / "jobs"
+        job_file = store / (original["id"] + ".json")
+        job_bytes = job_file.read_bytes()
+        copy = store / (original["id"] + " copy.json")
+        copy.write_bytes(job_bytes)
+        self.start_service()
+        self.assertEqual(self.rpc({"action": "service_status"})["history_count"], 1)
+        self.assertEqual(self.rpc({"action": "status", "id": original["id"]}), original)
+        self.stop_service()
+
+        unrelated = store / "notes.json"
+        note_bytes = b'{"purpose":"comparison notes"}\n'
+        unrelated.write_bytes(note_bytes)
+        self.start_service()
+        self.assertEqual(self.rpc({"action": "service_status"})["history_count"], 1)
+        self.assertEqual(self.rpc({"action": "status", "id": original["id"]}), original)
+        self.assertEqual(job_file.read_bytes(), job_bytes)
+        self.assertEqual(copy.read_bytes(), job_bytes)
+        self.assertEqual(unrelated.read_bytes(), note_bytes)
+        next_job = self.submit_and_wait(model_path, self.request())
+        self.assertNotEqual(next_job["id"], original["id"])
+
     def test_failed_queued_cancel_can_retry_and_persist(self):
         model_path = self.root / "absent-model"
         self.hold_worker(model_path)

@@ -531,7 +531,9 @@ public:
               "cannot configure LTX conditioning cache");
         NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(directory.c_str()) error:nil];
         for (NSString *name in names) {
-            if (![name.pathExtension isEqual:@"json"]) continue;
+            // Service job records have UUID basenames. Backups and notes can coexist with them.
+            if (![name.pathExtension isEqual:@"json"] ||
+                ![[NSUUID alloc] initWithUUIDString:name.stringByDeletingPathExtension]) continue;
             NSMutableDictionary *value = read_job_record(name);
             if (!value) continue;
             const auto id = field(value, @"id");
