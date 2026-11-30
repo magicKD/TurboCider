@@ -165,9 +165,16 @@ struct LibraryDownloader: Sendable {
             }
         }
         var cached: Int64 = 0, missing: Int64 = 0
+        var missingBlobs: [String: Set<Int64>] = [:]
         for file in selected {
             try Task.checkCancellation()
-            if try cachedBlob(file) != nil { cached += file.size } else { missing += file.size }
+            if try cachedBlob(file) != nil {
+                cached += file.size
+                continue
+            }
+            // Files with the same digest and size reuse the first downloaded blob.
+            if let digest = file.sha256?.lowercased(), !missingBlobs[digest, default: []].insert(file.size).inserted { continue }
+            missing += file.size
         }
         return LibraryDownloadPlan(snapshot: snapshot, files: selected, reusedComponents: request.components,
                                    downloadBytes: missing, cachedBytes: cached, additionalSnapshots: additional.isEmpty ? nil : additional)

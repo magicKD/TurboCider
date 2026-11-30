@@ -335,6 +335,15 @@ private final class ProgressProbe: @unchecked Sendable {
             try check(error.message.contains("conflicting selected source"), "Wrong ambiguous source error")
         }
         let fluxRequest = LibraryDownloadRequest(modelID: "flux2-klein-4b", repository: "test/flux", provider: .huggingface)
+        let coldFlux = try await downloader.plan(fluxRequest)
+        let linkedWeights = coldFlux.files.filter { $0.path.hasSuffix(".safetensors") }
+        try check(linkedWeights.count == 3 && linkedWeights.allSatisfy { $0.sha256 != nil } &&
+                  Set(linkedWeights.compactMap(\.sha256)).count == 1 && coldFlux.cachedBytes == 0,
+                  "The cold FLUX fixture did not contain three paths that share one missing blob")
+        let additionalLinks = linkedWeights.dropFirst().reduce(Int64(0)) { $0 + $1.size }
+        let expectedDownload = coldFlux.snapshot.totalBytes - additionalLinks
+        try check(coldFlux.downloadBytes == expectedDownload,
+                  "Cold plan counted linked copies as separate downloads: \(coldFlux.downloadBytes) bytes versus \(expectedDownload)")
         let fluxInstall = try await downloader.install(fluxRequest)
         let fluxRoot = URL(fileURLWithPath: fluxInstall.path)
         let inspection = InstallationInspection.inspect(modelID: fluxRequest.modelID, root: fluxRoot)
@@ -344,7 +353,8 @@ private final class ProgressProbe: @unchecked Sendable {
             try checkBlobLink(fluxRoot.appendingPathComponent("\(component)/model.safetensors"))
         }
         let cachedFlux = try await downloader.plan(fluxRequest)
-        try check(cachedFlux.downloadBytes == 0 && cachedFlux.cachedBytes > 0, "FLUX snapshot was not fully reusable")
+        try check(cachedFlux.downloadBytes == 0 && cachedFlux.cachedBytes == coldFlux.snapshot.totalBytes,
+                  "FLUX snapshot was not fully reusable across all linked paths")
         let repeatedFlux = try await downloader.install(fluxRequest)
         let repeatedRoot = URL(fileURLWithPath: repeatedFlux.path)
         try check(InstallationInspection.inspect(modelID: fluxRequest.modelID, root: repeatedRoot).status == "files_present",
@@ -352,6 +362,7 @@ private final class ProgressProbe: @unchecked Sendable {
         for component in ["transformer", "text_encoder", "vae"] {
             try checkBlobLink(repeatedRoot.appendingPathComponent("\(component)/model.safetensors"))
         }
+        print("PASS: cold plan budgets one download for linked FLUX files (\(expectedDownload) bytes) and reports all cached paths")
         let delegate = HubTransferDelegate()
         let response = HTTPURLResponse(url: URL(string: "https://huggingface.co/file")!, statusCode: 302, httpVersion: nil, headerFields: nil)!
         var redirected = URLRequest(url: URL(string: "https://cdn.example/file")!)
