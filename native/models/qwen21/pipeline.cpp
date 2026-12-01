@@ -40,6 +40,7 @@
 #include "../../backends/ane_backend.hpp"
 #include "../../backends/ane_calibration_mlx.hpp"
 #include "../../backends/ane_smoothquant_mlx.hpp"
+#include "../../backends/convrot_lora_fused_b.hpp"
 #include "runtime_ffn_graphs.hpp"
 #include "../../platform/apple/platform.hpp"
 #include <mlx/random.h>
@@ -498,6 +499,11 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
     // A staged request must not overlap the previous resident runtime graph
     // and its host slots with prompt/vision encoding or memory admission.
     const bool staged = r.residency == "component_staged";
+    const auto *lora_fp32_factors_flag = std::getenv("TURBOCIDER_QWEN21_CONVROT_LORA_FP32_FACTORS");
+    require(binary_option_or_unset(lora_fp32_factors_flag), "Qwen ConvRot FP32 LoRA factors require 0 or 1");
+    const bool prepare_lora_fp32_factors = option_enabled(lora_fp32_factors_flag) &&
+        staged && turbo && dit_convrot_w8a8 && !r.loras.empty() && standard_gpu_lora_route(r) &&
+        !b_epilogue && !bf16_operand_ranks && !prepare_only && !vae_decode_only;
     if (!runtime_requested || staged) { runtime_ffn_.reset(); runtime_manifest_.clear(); }
     if (!qkv_requested || staged) { runtime_qkv_.reset(); qkv_manifest_.clear(); }
     const char *encoder_weights_flag=std::getenv("TURBOCIDER_QWEN21_ENCODER_RETAIN_WEIGHTS");
@@ -1416,6 +1422,12 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
     } else if(!retain_encoder_weights) {
         prepare_transformer(r,event,cancelled,fused_lora_ane || runtime_requested,fused_qkv,lora_fp16);
     }
+    size_t lora_fp32_factor_bytes = 0;
+    if (prepare_lora_fp32_factors && !lora_fp16) {
+        checkpoint(cancelled);
+        lora_fp32_factor_bytes = transformer_.prepare_runtime_lora_fp32_factors();
+        checkpoint(cancelled);
+    }
     // Transactional bank load replaces the complete Weights dictionary, so
     // snapshot the requested math recipe AFTER loading, including cold runs.
     if(transformer_.qwen_affine_shared_down()!=shared_down) {
@@ -1954,6 +1966,12 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
     if(retain_encoder_runtime)result.selection+="; explicit bounded encoder executor retention";
     if(retain_encoder_weights)result.selection+="; explicit admitted encoder source retention; no weight copy/precision change";
     if(compile_encoder_gpu)result.selection+="; experimental compiled Qwen3-VL GPU blocks with dynamic original source arrays, FP32 norm and unchanged mRoPE/DeepStack order; original-dtype native GQA attention";
+    if (lora_fp32_factor_bytes)
+        result.selection += "; experimental prepared ConvRot FP32 LoRA factors, bytes=" +
+            std::to_string(lora_fp32_factor_bytes);
+    if (dit_convrot_w8a8 && turbo && !r.loras.empty() && standard_gpu_lora_route(r) && !prepare_only &&
+        !vae_decode_only && dense_gpu::convrot_lora_fused_b_enabled())
+        result.selection += "; ConvRot rank32 wide LoRA fused B enabled for eligible gate/up projections";
     if(share_lora_ranks)result.selection+="; experimental operation-local shared gate/up LoRA input ranks";
     result.student_ffn_reuse_enabled=student_ffn_reuse;
     result.student_ffn_requested_layers=student_ffn_reuse?student_reuse_layers:0;

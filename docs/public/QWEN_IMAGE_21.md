@@ -105,6 +105,12 @@ before final VAE decoding. The encoder and checkpoint guards admit this route.
 The text-only streamed weight-cache setting is retained in the draft for later
 text generation but is omitted from staged editing requests.
 
+On M5 Pro with MLX's default NAX/TF32 settings, full rank-32 LoRA corrections
+for eligible wide ConvRot `gate_up` projections use the fused B Metal kernel by
+default. The kernel keeps the original rank, scale, and BF16 output rounding
+order. Set `TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B=0` before starting the
+runtime to use the original separate projection and addition for this path.
+
 Memory admission uses the actual selected checkpoint file sizes and overlapping
 phases, retaining the canvas/reference allowances and 4 GiB system reserve.
 It does not charge staged INT8 editing for all three components being resident

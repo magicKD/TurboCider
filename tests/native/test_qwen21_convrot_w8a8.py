@@ -35,15 +35,24 @@ class OriginalConvrotW8A8Tests(unittest.TestCase):
                 "-framework", "Foundation", "-framework", "Metal",
                 "-Wl,-rpath," + str(native), "-Wl,-rpath," + str(mlx / "lib"),
                 "-o", str(binary)], cwd=ROOT, check=True)
+            env = os.environ.copy()
+            fused_b = "TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B"
+            env.pop(fused_b, None)
             result = subprocess.run([str(binary), str(Path(directory) / "synthetic-lora.safetensors")],
-                                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                                    cwd=ROOT, capture_output=True, text=True, timeout=120, env=env)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn("qwen_convrot_lora=PASS", result.stdout)
+            self.assertIn("qwen_convrot_prepared_lora=PASS rank=32 exact_bytes=true", result.stdout)
             if "SKIP M5 TensorOps unavailable" in result.stdout:
                 self.skipTest("M5 TensorOps unavailable; raw/packed ConvRot LoRA regression passed")
             self.assertIn("PASS ConvRot original-code W8A8", result.stdout)
             self.assertIn("shared_weights=PASS", result.stdout)
             self.assertIn("shared_a8_cases=", result.stdout)
+            self.assertRegex(result.stdout, r"qwen_convrot_fused_b=(PASS cases=13 exact_bytes=true|SKIP unqualified MLX route)")
+            env[fused_b] = "0"
+            disabled = subprocess.run([str(binary)], cwd=ROOT, capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(disabled.returncode, 0, disabled.stderr + disabled.stdout)
+            self.assertIn("qwen_convrot_fused_b=SKIP explicitly disabled", disabled.stdout)
             print(result.stdout.strip())
 
 

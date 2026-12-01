@@ -75,6 +75,7 @@ class Weights {
         std::shared_ptr<const streaming::SourceLease> source_lease;
         std::string source_logical_id, source_role;
         float source_strength = 0.f;
+        std::optional<Tensor> down_fp32, up_fp32;
     };
     std::unordered_map<std::string, Tensor> values_;
     std::unordered_map<std::string, std::vector<RuntimeLoRA>> runtime_loras_;
@@ -199,6 +200,9 @@ class Weights {
     bool convrot(const std::string &) const;
     bool nvfp4(const std::string &) const;
     bool has_runtime_loras() const { return !runtime_loras_.empty(); }
+    // For full ConvRot projections using ordinary FP32 rank arithmetic.
+    // Keep the source factors and their lease metadata available for snapshots.
+    size_t prepare_runtime_lora_fp32_factors();
     RuntimeLoRASnapshot runtime_lora_snapshot() const;
     Tensor project(const Tensor &, const std::string &) const;
     std::vector<Tensor> project_many(const Tensor &,

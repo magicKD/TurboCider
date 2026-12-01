@@ -1,7 +1,9 @@
 #include "../../native/third_party/cider/w8a8_primitive.h"
 #include <mlx/mlx.h>
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
+#include "../../native/backends/convrot_lora_fused_b.hpp"
 #include "../../native/backends/mlx.hpp"
+#include "../../native/platform/apple/platform.hpp"
 #include "turbocider/turbocider.h"
 #endif
 #include <algorithm>
@@ -584,6 +586,163 @@ void qwen_lora_cases(const std::filesystem::path &adapter, bool has_w8a8) {
           "physical packed width accepted as LoRA width, or invalid binding remained visible");
     std::cout<<"qwen_convrot_lora=PASS raw=true packed=true w8a8="<<(has_w8a8?"true":"false")<<'\n';
 }
+
+void qwen_prepared_lora_cases(const std::filesystem::path &adapter, bool has_w8a8) {
+    using namespace tc;
+    configure_streams();
+    constexpr int rows = 65, input_width = 512, width = 64, rank = 32;
+    const std::string query = "transformer_blocks.0.attn.to_q";
+    const std::string mlp = "transformer_blocks.0.img_mlp.";
+    const std::string fused = mlp + "gate_up";
+    const std::array<std::string, 3> targets{query, mlp + "gate_layer", mlp + "proj"};
+    const auto [query_codes, query_scales] = weights(width, input_width);
+    const auto [fused_codes, fused_scales] = weights(2 * width, input_width);
+    const auto tag = mx::zeros({1}, mx::uint8);
+    Weights source;
+    source.bind_arrays({query + ".weight", query + ".weight_scale", query + ".comfy_quant",
+                        fused + ".weight", fused + ".weight_scale", fused + ".comfy_quant", fused + ".bias"},
+                       {query_codes, query_scales, tag, fused_codes, fused_scales, tag,
+                        mx::full({2 * width}, .125f, mx::bfloat16)});
+    if (has_w8a8) source.set_convrot_w8a8(true);
+    else source.pack_convrot_q8(128, mx::float32);
+    const auto x = mx::reshape(input(rows, input_width, mx::bfloat16, false), {1, rows, input_width});
+    const auto base = source.project(x, fused);
+    mx::eval(base);
+
+    const auto rank_reference = [&](const Tensor &down) {
+        return mx::matmul(mx::astype(x, mx::float32), mx::transpose(mx::astype(down, mx::float32)));
+    };
+    std::vector<LoRAAsset> stack;
+    std::vector<Tensor> reference_ranks;
+    for (int ordinal = 0; ordinal < 2; ++ordinal) {
+        std::unordered_map<std::string, Tensor> factors;
+        for (int target = 0; target < int(targets.size()); ++target) {
+            const auto down = mx::astype(mx::reshape(
+                mx::sin(mx::arange(rank * input_width, mx::float32) * (.011f + .002f * target) + float(ordinal))
+                    * .25f, {rank, input_width}), mx::bfloat16);
+            const auto up = mx::astype(mx::reshape(
+                mx::cos(mx::arange(width * rank, mx::float32) * (.013f + .002f * target) + float(ordinal))
+                    * .25f, {width, rank}), mx::bfloat16);
+            factors.emplace(targets[target] + ".lora_A.weight", down);
+            factors.emplace(targets[target] + ".lora_B.weight", up);
+            factors.emplace(targets[target] + ".alpha", Tensor(float(12 + target), mx::float32));
+            if (target == 0) reference_ranks.push_back(rank_reference(down));
+        }
+        const auto path = adapter.string() + ".rank32-" + std::to_string(ordinal) + ".safetensors";
+        mx::save_safetensors(path, factors);
+        stack.push_back({path, ordinal == 0 ? .75f : -.375f, "transformer"});
+    }
+    std::atomic<bool> cancelled{false};
+    check(source.apply_loras(stack, "transformer", [](const std::string&, int, int) {}, cancelled, true, true)
+              == stack.size() * targets.size(),
+          "rank-32 BF16 fixture did not bind both stacked adapters and both fused gate/up ranges");
+    const auto project = [&](const Weights &weights) {
+        return std::vector{weights.project(x, query), weights.project(x, fused),
+                           weights.project_slice(slice_axis(x, -1, 256, input_width), fused,
+                                                 width / 2, 3 * width / 2, 256, input_width, true)};
+    };
+    const auto ranks = source.lora_input_ranks(x, query, 0, input_width);
+    check(ranks.size() == reference_ranks.size(), "rank-32 BF16 query did not retain both LoRA ranks");
+    for (size_t i = 0; i < ranks.size(); ++i)
+        check(same_bytes(ranks[i], reference_ranks[i]),
+              "rank-32 BF16 legacy adapter did not use the original unrotated activation in FP32");
+    const auto baseline = project(source);
+    mx::eval(baseline);
+    check(!same_bytes(base, baseline[1]), "rank-32 BF16 gate/up correction did not affect the output");
+
+    const auto master = source.at(fused + ".weight").id();
+    const auto original_bytes = source.bytes();
+    const auto prepared_bytes = source.prepare_runtime_lora_fp32_factors();
+    const size_t expected_bytes = stack.size() * targets.size() * rank * (input_width + width) * sizeof(float);
+    check(prepared_bytes == expected_bytes && source.bytes() == original_bytes + prepared_bytes,
+          "prepared adapter byte accounting does not cover each FP32 down and up factor");
+    const auto actual = project(source);
+    mx::eval(actual);
+    for (size_t i = 0; i < actual.size(); ++i)
+        check(same_bytes(actual[i], baseline[i]), "prepared FP32 factors changed a full or sliced projection");
+    const auto prepared_ranks = source.lora_input_ranks(x, query, 0, input_width);
+    for (size_t i = 0; i < prepared_ranks.size(); ++i)
+        check(same_bytes(prepared_ranks[i], ranks[i]), "FP32 factor preparation changed an original-basis rank");
+    for (const auto &binding : source.runtime_lora_snapshot().bindings)
+        for (const auto &term : binding.ordered_terms)
+            check(term.down_dtype == mx::bfloat16 && term.up_dtype == mx::bfloat16,
+                  "FP32 factor preparation replaced compact adapter source metadata");
+    check(source.at(fused + ".weight").id() == master, "FP32 factor preparation replaced the ConvRot base");
+    check(source.prepare_runtime_lora_fp32_factors() == prepared_bytes &&
+              source.bytes() == original_bytes + prepared_bytes,
+          "preparing the same runtime LoRA twice allocated duplicate FP32 factors");
+    std::cout << "qwen_convrot_prepared_lora=PASS rank=32 exact_bytes=true w8a8="
+              << (has_w8a8 ? "true" : "false") << '\n';
+}
+
+void qwen_fused_b_cases() {
+    const auto *fused = std::getenv("TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B");
+    if (fused && std::string_view(fused) == "0") {
+        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(), "explicit fused B opt-out was ignored");
+        std::cout << "qwen_convrot_fused_b=SKIP explicitly disabled\n";
+        return;
+    }
+    const auto *tf32 = std::getenv("MLX_ENABLE_TF32");
+    if ((tf32 && std::string_view(tf32) != "1") || std::getenv("MLX_METAL_GPU_ARCH") ||
+        tc::device_info().gpu != "Apple M5 Pro") {
+        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(), "fused B was enabled outside its qualified MLX route");
+        std::cout << "qwen_convrot_fused_b=SKIP unqualified MLX route\n";
+        return;
+    }
+    check(tc::dense_gpu::convrot_lora_fused_b_enabled(), "M5 TF32 fused B path must default on");
+    const auto reference = [](const array &ranks, const array &up, float scale, const array &base) {
+        const auto product = mx::matmul(ranks, mx::transpose(mx::astype(up, mx::float32)));
+        const auto scaled = product * array(scale, mx::float32);
+        return mx::astype(mx::astype(base, mx::float32) + scaled, mx::bfloat16);
+    };
+    constexpr float scale = -.731f;
+    const auto compiled_reference = mx::compile([&](const std::vector<array> &args) {
+        return std::vector{reference(args[0], args[1], scale, args[2])};
+    });
+    const auto compiled_fused = mx::compile([](const std::vector<array> &args) {
+        return std::vector{tc::dense_gpu::convrot_lora_fused_b(args[0], args[1], scale, args[2])};
+    });
+    const auto factor = [](int rows, int columns, float frequency, mx::Dtype dtype) {
+        const auto sequence = mx::arange(rows * columns, mx::float32);
+        return mx::astype(mx::reshape(mx::sin(sequence * frequency) * .25f, {rows, columns}), dtype);
+    };
+    int cases = 0;
+    for (const auto shape : {std::array{16, 32}, std::array{17, 65}, std::array{64, 257},
+                              std::array{65, 128}, std::array{1024, 24576}, std::array{1537, 128}}) {
+        const auto [rows, columns] = shape;
+        const auto ranks = mx::reshape(factor(rows, 32, .013f, mx::float32), {1, rows, 32});
+        const auto base = mx::reshape(factor(rows, columns, .023f, mx::bfloat16), {1, rows, columns});
+        for (const auto format : {mx::bfloat16, mx::float32}) {
+            const auto up = factor(columns, 32, .019f, format);
+            mx::eval(ranks, base, up);
+            const auto expected = compiled_reference({ranks, up, base})[0];
+            const auto actual = compiled_fused({ranks, up, base})[0];
+            check(same_bytes(expected, actual), "compiled rank-32 fused B changed production MLX output bytes");
+            ++cases;
+        }
+    }
+
+    // This multiplication rounds to exactly 1 in FP32. Contracting with -1
+    // instead leaves an exactly representable BF16 residue of 2^-30.
+    constexpr int rows = 16, columns = 64, rank = 32;
+    constexpr float sensitive_scale = 1.f - 0x1p-10f + 0x1p-20f;
+    std::vector<float> rank_values(rows * rank), up_values(columns * rank);
+    for (int row = 0; row < rows; ++row) rank_values[row * rank] = 1.f + 0x1p-10f;
+    for (int column = 0; column < columns; ++column) up_values[column * rank] = 1.f;
+    const auto ranks = array(rank_values.data(), {1, rows, rank}, mx::float32);
+    const auto up = mx::astype(array(up_values.data(), {columns, rank}, mx::float32), mx::bfloat16);
+    const auto base = mx::full({1, rows, columns}, -1.f, mx::bfloat16);
+    const auto zero = mx::zeros(base.shape(), base.dtype());
+    const auto compiled_sensitive = mx::compile([&](const std::vector<array> &args) {
+        return std::vector{reference(args[0], args[1], sensitive_scale, args[2])};
+    });
+    check(same_bytes(reference(ranks, up, sensitive_scale, base), zero) &&
+              same_bytes(compiled_sensitive({ranks, up, base})[0], zero),
+          "fused B cancellation fixture did not exercise FP32 rounding in the MLX control");
+    check(same_bytes(tc::dense_gpu::convrot_lora_fused_b(ranks, up, sensitive_scale, base), zero),
+          "fused B contracted scale/add and changed the BF16 result at cancellation");
+    std::cout << "qwen_convrot_fused_b=PASS cases=" << cases + 1 << " exact_bytes=true\n";
+}
 #endif
 int main(int argc,char** argv) { try {
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
@@ -595,12 +754,16 @@ int main(int argc,char** argv) { try {
 #endif
     const bool has_w8a8=cider::convrot_w8a8_available();
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
-    if(argc==2) qwen_lora_cases(argv[1],has_w8a8);
+    if(argc==2) {
+        qwen_lora_cases(argv[1],has_w8a8);
+        qwen_prepared_lora_cases(argv[1],has_w8a8);
+    }
 #endif
     if(!has_w8a8){std::cout<<"SKIP M5 TensorOps unavailable\n";return 0;}
     mx::set_default_device(mx::Device::gpu);primitive_cases();typed_output_cases();shared_a8_cases();
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
     shared_weights_cases(argc==2 ? std::filesystem::path(argv[1]) : std::filesystem::path{});
+    qwen_fused_b_cases();
 #endif
     std::cout<<"PASS ConvRot original-code W8A8 CPU oracle, dtype/range, padding, compiled and GPU receipts\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;} }
