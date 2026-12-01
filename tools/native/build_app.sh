@@ -43,7 +43,7 @@ STATE+=(apps/macos/SeedVR2ResourceAdvice.swift)
 STATE+=(apps/macos/SeedVR2Workflow.swift)
 STATE+=(apps/macos/HistorySelection.swift apps/macos/ImageUpscaler.swift)
 STATE+=(apps/macos/ModelHubPresentation.swift)
-STATE+=(apps/macos/MiniAppPackage.swift apps/macos/PeopleStudioMaterials.swift apps/macos/MiniAppRuntime.swift apps/macos/LANWebServer.swift apps/macos/WebStudioRuntime.swift)
+STATE+=(apps/macos/MiniAppPackage.swift apps/macos/PeopleStudioMaterials.swift apps/macos/PoseStudioAssets.swift apps/macos/MiniAppRuntime.swift apps/macos/LANWebServer.swift apps/macos/WebStudioRuntime.swift)
 STATE+=(apps/macos/EditingCanvasSizing.swift apps/macos/ItemProviderDataLoader.swift apps/macos/PlaygroundState.swift)
 VIDEO_VIEWS=(apps/macos/VideoUpscaleComparison.swift apps/macos/UpscaleComparisonDivider.swift)
 APP_VIEWS=(
@@ -66,8 +66,8 @@ build_model_library_helper() {
 }
 APP_TARGETS="${TURBOCIDER_APP_TARGETS:-all}"
 case "$APP_TARGETS" in
- all|seedvr2|upscale-presentation|tiny-vae|prunavaed|desktop-media|mini-apps|lan-web) ;;
- *) printf 'TURBOCIDER_APP_TARGETS must be all, seedvr2, upscale-presentation, tiny-vae, prunavaed, desktop-media, mini-apps or lan-web\n' >&2; exit 2 ;;
+ all|seedvr2|upscale-presentation|tiny-vae|prunavaed|desktop-media|mini-apps|pose-studio|lan-web) ;;
+ *) printf 'TURBOCIDER_APP_TARGETS must be all, seedvr2, upscale-presentation, tiny-vae, prunavaed, desktop-media, mini-apps, pose-studio or lan-web\n' >&2; exit 2 ;;
 esac
 if [[ "$APP_TARGETS" == lan-web ]]; then
  build_model_library_helper
@@ -78,6 +78,11 @@ fi
 if [[ "$APP_TARGETS" == mini-apps ]]; then
  build_app_integration_test turbocider-mini-app-tests apps/macos/MiniAppWebHost.swift tests/integration/MiniAppTests.swift
  printf 'Built mini-app package, host and WebKit tests\n'
+ exit 0
+fi
+if [[ "$APP_TARGETS" == pose-studio ]]; then
+ build_app_integration_test turbocider-pose-studio-tests apps/macos/MiniAppWebHost.swift tests/integration/PoseStudioTests.swift
+ printf 'Built Pose Studio asset, host and WebKit tests\n'
  exit 0
 fi
 if [[ "$APP_TARGETS" == prunavaed ]]; then

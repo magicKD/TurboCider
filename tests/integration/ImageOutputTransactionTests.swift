@@ -106,6 +106,24 @@ import CryptoKit
             do { try transaction.publish() } catch { rejected = true }
             try check(rejected, "Double publication accepted")
         }
+        do {
+            var export = request
+            export.output = root.appendingPathComponent("resized.png").path
+            export.width = 128; export.height = 192
+            var transaction: ImageOutputTransaction? = try ImageOutputTransaction(request: export)
+            try png.write(to: transaction!.stagedURL)
+            let rendered = try transaction!.resize(result(transaction!), from: request)
+            let receipt = try transaction!.prepare(rendered)
+            transaction!.retainForRecovery()
+            transaction = nil
+            try ImageOutputTransaction.recover(request: export, result: receipt)
+            let data = try JSONSerialization.jsonObject(with: receipt) as! [String: Any]
+            let url = URL(fileURLWithPath: export.output)
+            let image = CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            try check(data["render_width"] as? Int == 64 && data["render_height"] as? Int == 64 &&
+                      data["width"] as? Int == 128 && data["height"] as? Int == 192 &&
+                      image?.width == 128 && image?.height == 192, "Resized output and interrupted publication geometry must match the receipt")
+        }
         try original.write(to: output)
         do {
             let transaction = try ImageOutputTransaction(request: request)

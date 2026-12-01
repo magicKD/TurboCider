@@ -1,5 +1,12 @@
 # Third-party notices
 
+The built-in Pose Studio bundles the browser renderer and controls from
+`AHEKOT/ComfyUI_VNCCS_Utils` at revision
+`fffc6ed4be5ee4e221f0cc2bce1dedcc062e0c89`, and three.js 0.160.0, both under MIT.
+See the [Pose Studio notices](../assets/mini-apps/pose-studio/NOTICE.txt) for the
+license files included with the mini-app. The optional MakeHuman asset uses
+CC0 and is downloaded separately.
+
 The native image tiny autoencoder (`native/components/vae/tiny.cpp`) is a C++/MLX
 port of madebyollin/taesd, commit fdbae2df989db95761f482efb8977e1182fb68d2,
 Copyright (c) 2023 Ollin Boer Bohan, MIT. It implements TAEF1 (Z-Image) and

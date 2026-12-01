@@ -21,6 +21,19 @@ protocol PinnedVAEAsset: Sendable, Encodable {
     var hubFile: HubFile { get }
 }
 
+extension PinnedVAEAsset {
+    func installedPath(in installations: [LibraryInstallation]) -> String? {
+        for item in installations.reversed() where item.modelID == installationModelID && item.revision == revision {
+            let file = URL(fileURLWithPath: item.path).appendingPathComponent(filename)
+            if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, let bytes = values.fileSize, bytes == size {
+                return file.path
+            }
+        }
+        return nil
+    }
+}
+
 struct PrunaVAEAsset: PinnedVAEAsset {
     static let model = PrunaVAEAsset()
     let id = "prunavaed"

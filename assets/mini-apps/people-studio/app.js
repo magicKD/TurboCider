@@ -39,6 +39,7 @@
   const materialErrors = new Map();
   let galleryRevision = 0;
 
+  const adultModeKey = 'peopleAdultMode';
   const st = {
     tab: 'pose',
     q: '',
@@ -53,7 +54,7 @@
     ang: LS('ang') || {},
     list: [],
     n: 0,
-    adult: LS('adult') === true,
+    adult: LS(adultModeKey) === true,
   };
 
   const ok = it => it && (st.adult || !it.a);
@@ -64,7 +65,7 @@
     const title = media.name || '本机图片';
     const angles = ['pose', 'depth', 'dyn'].includes(type) ? [{ ...image, zh: '原图', en: 'original' }] : undefined;
     return { ...image, id: 'local-' + media.id, ti: title, zh: title, en: title, cat: '本机导入',
-      angles, tcMediaID: media.id, local: true };
+      angles, tcMediaID: media.id, local: true, poseStudio: media.poseStudio === true };
   }
 
   function addLocalItem(type, media) {
@@ -1671,12 +1672,12 @@
   }
 
   addEventListener('storage', e => {
-    if (!['fav', 'rec', 'recT', 'adult', 'sel'].includes(e.key)) return;
+    if (!['fav', 'rec', 'recT', adultModeKey, 'sel'].includes(e.key)) return;
     st.fav = new Set(LS('fav') || []);
     st.rec = LS('rec') || [];
     st.recT = LS('recT') || {};
     st.sel = LS('sel') || [];
-    if (e.key === 'adult' && st.adult !== (LS('adult') === true)) ageSet(LS('adult') === true);
+    if (e.key === adultModeKey && st.adult !== (LS(adultModeKey) === true)) ageSet(LS(adultModeKey) === true);
     counts();
     needKeys([...st.fav, ...st.rec, ...st.sel])
       .then(() => {
@@ -2307,7 +2308,7 @@
   // ---------- Adult Content Switch & Privacy Modal ----------
   function ageSet(on, animate) {
     st.adult = on;
-    SV('adult', on);
+    SV(adultModeKey, on);
     if (on) SV('ageOk', true);
     document.body.classList.toggle('adult', on);
     $('#adultSw').setAttribute('aria-checked', on);

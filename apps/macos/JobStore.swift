@@ -57,6 +57,7 @@ struct MiniAppJobOrigin: Codable, Sendable, Equatable {
     var references: [UUID]
     var dependencies: [UUID]? = nil
     var deviceID: UUID? = nil
+    var exportSize: EditingCanvasDimensions? = nil
 }
 
 struct WebJobOrigin: Codable, Sendable {
@@ -140,6 +141,12 @@ struct NativeJob: Codable, Identifiable, Sendable {
         }
     }
     var hasOutput: Bool { state == "succeeded" && outputDeleted != true }
+    var imagePublicationRequest: NativeRequest {
+        guard let size = miniAppOrigin?.exportSize else { return request }
+        var published = request
+        published.width = size.width; published.height = size.height
+        return published
+    }
     var outputMediaKind: StudioMediaKind { StudioMediaKind(path: request.output) }
     var upscaleComparisonSource: String? {
         let kind = outputMediaKind.rawValue
@@ -451,7 +458,7 @@ final class NativeJobStore: ObservableObject {
     private func recoverFinalizingImage(at index: Int) {
         do {
             guard let result = jobs[index].resultJSON else { throw NativeFailure(message: "Missing image finalization receipt") }
-            try ImageOutputTransaction.recover(request: jobs[index].request, result: Data(result.utf8))
+            try ImageOutputTransaction.recover(request: jobs[index].imagePublicationRequest, result: Data(result.utf8))
             jobs[index].state = "succeeded"; jobs[index].phase = "complete"; jobs[index].error = nil
         } catch {
             jobs[index].state = "failed"; jobs[index].error = error.localizedDescription
@@ -1226,8 +1233,9 @@ final class NativeJobStore: ObservableObject {
             busy = workerCleanupPending; activeID = nil; ltxTask = nil; publicWorkerTask = nil; imageValidationTask = nil
             livePreview = nil; activePreviewOutput = nil; livePreviewWorkflowID = nil
         }
+        let exportSize = queuedJob?.miniAppOrigin?.exportSize
         let imageTransaction = NativeRequestV2(legacy: request).operation.hasPrefix("image.")
-            ? try ImageOutputTransaction(request: request) : nil
+            ? try ImageOutputTransaction(request: queuedJob?.imagePublicationRequest ?? request) : nil
         var generationRequest = request
         var stagedStreamingRequest = streamingRequest
         if let imageTransaction {
@@ -1479,7 +1487,8 @@ final class NativeJobStore: ObservableObject {
                 let unverified = result
                 let artifact = publicWorkerArtifact
                 let work = Task.detached {
-                    try imageTransaction.prepare(unverified, expectedSHA256: artifact?.sha256, expectedBytes: artifact?.size)
+                    let publishable = exportSize == nil ? unverified : try imageTransaction.resize(unverified, from: request)
+                    return try imageTransaction.prepare(publishable, expectedSHA256: artifact?.sha256, expectedBytes: artifact?.size)
                 }
                 imageValidationTask = work
                 result = try await withTaskCancellationHandler {

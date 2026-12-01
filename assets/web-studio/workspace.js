@@ -1827,19 +1827,19 @@
     setChildren($('app-admin'), [admin ? buildFileInput('安装 .tcapp', '.tcapp', async ([file]) => {
       await upload(file, 'app', base + 'host/upload'); await renderApps(); toast('应用已安装。');
     }) : null]);
+    const peopleStudio = apps.find(app => app.id === 'org.turbocider.people-studio');
     setChildren($('app-list'), apps.map(app => {
-      if (app.official) return posewearShowcase(app);
+      if (app === peopleStudio) return posewearShowcase(app);
       const card = node('article', null, 'card tile');
       card.dataset.appId = app.id;
       const foot = actions();
-      foot.append(link('打开应用 ↗', app.url, 'button'));
-      if (admin) foot.append(button('移除', action(() => removeApp(app.id))));
+      foot.append(link(app.official ? `打开 ${app.name} ↗` : '打开应用 ↗', app.url, 'button'));
+      if (admin && !app.official) foot.append(button('移除', action(() => removeApp(app.id))));
       card.append(icon('apps'), node('h3', app.name), node('p', app.description),
         node('small', app.permissions.join('、')), foot);
       return card;
     }));
-    const official = apps.find(app => app.official);
-    void renderAppTemplates(official ? official.url + 'samples/' : null, isCurrent);
+    void renderAppTemplates(peopleStudio ? peopleStudio.url + 'samples/' : null, isCurrent);
   }
 
   function formatBytes(bytes) {

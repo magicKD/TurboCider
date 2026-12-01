@@ -746,20 +746,10 @@ enum LibraryTool {
         }
     }
     func tinyVAEPath(_ asset: TinyVAEAsset) -> String? {
-        pinnedVAEPath(asset)
+        asset.installedPath(in: installations)
     }
     var prunaVAEPath: String? {
-        pinnedVAEPath(PrunaVAEAsset.model)
-    }
-    private func pinnedVAEPath(_ asset: some PinnedVAEAsset) -> String? {
-        for item in installations.reversed() where item.modelID == asset.installationModelID && item.revision == asset.revision {
-            let file = URL(fileURLWithPath: item.path).appendingPathComponent(asset.filename)
-            if let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-               values.isRegularFile == true, let size = values.fileSize, size == asset.size {
-                return file.path
-            }
-        }
-        return nil
+        PrunaVAEAsset.model.installedPath(in: installations)
     }
     func downloadPrunaVAE(studio: StudioState) {
         perform(downloading: true) { [self] in

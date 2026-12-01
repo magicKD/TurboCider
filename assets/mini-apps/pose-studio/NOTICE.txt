@@ -1,0 +1,8 @@
+The vendored pose_studio/ and shared/custom_select.mjs sources are from
+AHEKOT/ComfyUI_VNCCS_Utils, revision fffc6ed4be5ee4e221f0cc2bce1dedcc062e0c89.
+Their MIT notice is preserved in VNCCS-LICENSE.txt. The bundled three.js modules
+are version 0.160.0 and retain their notice in vendor/three/LICENSE.txt.
+
+The optional mannequin is the upstream MakeHuman mesh, rig, skin weights and
+morph targets. Its CC0 license is included in MAKEHUMAN-CC0.md. TurboCider
+downloads the pinned asset separately when requested.

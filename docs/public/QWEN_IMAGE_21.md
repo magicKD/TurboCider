@@ -77,12 +77,15 @@ the approximate DiT computation cache described below.
 People Studio uses a shared 262,144-pixel reference budget for the authored
 eight-step Turbo schedule. The resized references fit the 32-pixel grid and
 preserve each source's aspect as closely as the grid allows. The reference
-budget is independent of the output canvas, which targets 512×512 pixels
-and permits rectangular canvases up to 393,216 pixels.
+budget is independent of the output canvas. People Studio defaults to 384×768
+and offers up to 768×1536 for that aspect ratio.
 
 Set `qwen21_reference_pixel_budget` in schema v1 or under `parameters` in
 schema v2. Use an explicit Turbo variant with `allow_approximation: true`.
-`residency: "streamed"` uses the ConvRot GPU layer stream. Its exact BF16
+Use `residency: "component_staged"` with ordinary GPU inference-time LoRA.
+This route supports up to 1,179,648 canvas pixels with the shared reference budget,
+subject to the installed-memory preflight. `residency: "streamed"` uses the
+ConvRot GPU layer stream with a 393,216-pixel canvas limit. Its exact BF16
 prefix KV stays compact and request-local. At a layer boundary, memory
 pressure can move the bank to an unnamed temporary file. Steady denoise then
 reads one layer at a time. For profiling, set

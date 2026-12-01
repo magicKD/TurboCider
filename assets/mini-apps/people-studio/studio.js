@@ -13,6 +13,11 @@
   const toast = A.toast;
   const desktop = window.PeopleStudioNative;
   const modelPicker = desktop?.setupModelPicker();
+  const adultEnabled = () => !!desktop && A.st.adult === true;
+  const authored = ref => A.ITEMS[ref.k]?.poseStudio === true;
+  const poseAnchor = refs => desktop ? refs[desktop.poseAnchorIndex(refs, A.ITEMS)] : refs.find(authored);
+  const hasWardrobe = state => !!(state.garments.length || state.wardrobeText);
+  const wardrobeText = (value, en) => `${en ? 'Outfit description' : '服饰描述'}\n${value}`;
 
   // ---------- Image Generation Providers ----------
   const { providers, generateImage, testConnection, nice } = window.PoseWearImageProviders;
@@ -84,6 +89,7 @@
     mode: preferredMode || 'gen',
     persons: [],
     garments: [],
+    wardrobeText: '',
     poses: [],
     exprs: [],
     extraRefs: [],
@@ -103,16 +109,65 @@
 
   const g0 = LS('wbSel') || {};
   if (desktop) {
-    $('#wbTwoStage').checked = !!LS('wbTwoStage');
-    $('#wbTwoStage').onchange = event => { SV('wbTwoStage', event.target.checked); updateStart(); };
+    $('#wbTwoStage').checked = LS('wbTwoStage') !== false;
+    $('#wbTwoStage').onchange = event => {
+      SV('wbTwoStage', event.target.checked); updateStart(); void renderRequiredAssets();
+    };
+    $('#wbFastStage').checked = LS('wbFastStage') !== false;
+    $('#wbFastStage').onchange = event => SV('wbFastStage', event.target.checked);
+    $('#wbSizeField').hidden = false;
+    $('#wbSizeHint').hidden = false;
   }
+  restoreCanvas();
   const savedDraft = LS('wbDraft');
   if (savedDraft) {
     $('#wbExtra').value = savedDraft.extra;
     $('#wbN').value = savedDraft.count;
-    $('#wbAR').value = savedDraft.ratio;
+    restoreCanvas(savedDraft);
+    W.wardrobeText = cleanDescription(savedDraft.wardrobeText);
     W.dirty = savedDraft.prompt != null;
     if (W.dirty) $('#wbPrompt').value = savedDraft.prompt;
+  }
+
+  function cleanDescription(value) {
+    return typeof value === 'string' ? value.trim().slice(0, 1000) : '';
+  }
+
+  function restoreCanvas(draft = {}, prefix = 'wb') {
+    const ratio = $(`#${prefix}AR`);
+    const fallback = prefix === 'wb' ? (desktop ? '1:2' : 'auto') : '1:1';
+    ratio.value = [...ratio.options].some(option => option.value === draft.ratio) ? draft.ratio : fallback;
+    const size = $(`#${prefix}Size`);
+    size.value = [...size.options].some(option => option.value === draft.size?.preset) ? draft.size.preset : '1';
+    $(`#${prefix}Width`).value = draft.size?.width ?? 384;
+    $(`#${prefix}Height`).value = draft.size?.height ?? 768;
+  }
+
+  function sizePreference(prefix = 'wb') {
+    return { preset: $(`#${prefix}Size`).value, width: $(`#${prefix}Width`).valueAsNumber, height: $(`#${prefix}Height`).valueAsNumber };
+  }
+
+  function renderSize(prefix = 'wb') {
+    if (!desktop) return '';
+    const size = sizePreference(prefix);
+    const custom = size.preset === 'custom';
+    const ratio = $(`#${prefix}AR`);
+    const inputs = [$(`#${prefix}Width`), $(`#${prefix}Height`)];
+    $(`#${prefix}CustomSize`).hidden = !custom;
+    ratio.disabled = custom;
+    const hint = $(`#${prefix}SizeHint`);
+    for (const input of inputs) { input.disabled = !custom; input.removeAttribute('aria-invalid'); }
+    hint.classList.remove('invalid');
+    try {
+      const canvas = desktop.canvasSize(ratio.value, size.preset, size.width, size.height);
+      hint.textContent = canvas.matchReferenceAspect ? '按参考图比例计算输出尺寸' : `${canvas.width} × ${canvas.height} 像素`;
+      return '';
+    } catch (error) {
+      for (const input of inputs) input.setAttribute('aria-invalid', 'true');
+      hint.textContent = error.message;
+      hint.classList.add('invalid');
+      return error.message;
+    }
   }
 
   function saveDraft() {
@@ -121,6 +176,8 @@
       extra: $('#wbExtra').value,
       count: $('#wbN').value,
       ratio: $('#wbAR').value,
+      wardrobeText: W.wardrobeText,
+      ...(desktop ? { size: sizePreference() } : {}),
     });
   }
 
@@ -194,7 +251,8 @@
 
   const isGen = () => W.mode === 'gen';
   const hasPerson = () => W.persons.length > 0;
-  const allSelectedCount = () => W.persons.length + W.garments.length + W.poses.length + W.exprs.length + W.extraRefs.length;
+  const allSelectedCount = () => W.persons.length + W.garments.length + W.poses.length + W.exprs.length + W.extraRefs.length +
+    Number(!!W.wardrobeText);
 
   // ---------- Prompt Composition ----------
   // Line art and depth maps represent the same pose only when sharing the same camera angle.
@@ -202,7 +260,7 @@
     const groups = [];
     for (const ref of poses) {
       const item = A.ITEMS[ref.k];
-      const mate = A.poseCounterpart(item, ref.ai ?? item.ai);
+      const mate = item && !item.poseStudio && A.poseCounterpart(item, ref.ai ?? item.ai);
       const partner = mate && groups.find(group => {
         const first = group[0];
         return group.length === 1 && first.k === mate.item.k && (first.ai ?? mate.item.ai) === mate.angle;
@@ -216,6 +274,7 @@
   function poseDesc(ref, en) {
     const it = A.ITEMS[ref.k];
     if (!it) return '';
+    if (it.poseStudio) return en ? 'custom 3D pose and camera angle' : '自定义 3D 姿势与机位';
     const angle = it.angles[ref.ai ?? it.ai];
     const isTwoPerson = /2人|双人/.test(it.line);
     if (en) {
@@ -229,7 +288,8 @@
   function poseInstructions(groups, poseNumbers, en, sheet) {
     const roleOf = ref => {
       const depth = A.ITEMS[ref.k].type === 'depth';
-      const kind = en ? (depth ? 'depth map' : 'pose sketch') : (depth ? '深度图' : '姿势线稿');
+      const kind = authored(ref) ? (en ? '3D mannequin' : '3D 人偶')
+        : en ? (depth ? 'depth map' : 'pose sketch') : (depth ? '深度图' : '姿势线稿');
       return en ? `${poseNumbers.get(ref)} (${kind})` : `${poseNumbers.get(ref)}（${kind}）`;
     };
     const details = groups.map((group, idx) => {
@@ -243,8 +303,11 @@
     const prefix = en
       ? (sheet ? `Pose: draw ${groups.length} panels in one image, one per pose, with the same subject and outfit, even spacing and no text. ` : 'Pose: ')
       : (sheet ? `姿势：在同一张图中画 ${groups.length} 格，每格对应一个姿势，人物与服装保持一致，均匀留白，不写文字。` : '姿势：');
-    const types = new Set(groups.flat().map(ref => A.ITEMS[ref.k].type));
+    const types = new Set(groups.flat().map(ref => authored(ref) ? 'poseStudio' : A.ITEMS[ref.k].type));
     const guides = [];
+    if (types.has('poseStudio')) {
+      guides.push(en ? 'Transfer the pose and framing from the 3D mannequin. Preserve the reference person’s face, hair and identity.' : '以 3D 人偶为姿势和取景参考，保留人物的面部、发型和身份。');
+    }
     if (types.has('pose')) {
       guides.push(en ? 'Use the sketch for body posture, weight and limb placement. Omit its guide lines.' : '按线稿还原身体姿态、重心和四肢位置，省略辅助线。');
     }
@@ -258,6 +321,7 @@
     const en = state.pl === 'en';
     const P = state.persons.length;
     const G = state.garments.length;
+    const text = state.wardrobeText;
     const ps = poseSet || state.poses;
     const groups = poseGroups(ps);
     const np = groups.length;
@@ -279,9 +343,12 @@
 
     const E = state.exprs.length;
     const exprItem = E ? A.ITEMS[state.exprs[0].k] : null;
+    const poseNumbers = new Map();
+    const anchor = poseAnchor(ps);
+    if (anchor) poseNumbers.set(anchor, rangeLabel(1));
     const rP = rangeLabel(P);
     const rG = rangeLabel(G);
-    const poseNumbers = new Map(ps.map(ref => [ref, rangeLabel(1)]));
+    for (const ref of ps) if (ref !== anchor) poseNumbers.set(ref, rangeLabel(1));
     const rE = rangeLabel(E);
 
     const materials = state.extraRefs.map(ref => {
@@ -291,7 +358,7 @@
       return en ? `${role} (${rangeLabel(1)}): ${desc}` : `${role}（${rangeLabel(1)}）：${desc}`;
     });
 
-    if (!(P || G || np || E)) {
+    if (!(P || G || text || np || E)) {
       if (state.mode === 'gen' && state.char === 'custom' && state.charTxt.trim()) materials.unshift(state.charTxt.trim());
       if (!materials.length) return extra;
       if (state.dirtyStyle) materials.push(style[en ? 2 : 3]);
@@ -299,7 +366,7 @@
       return materials.join('\n');
     }
 
-    const tryon = P && G && state.mode === 'tryon';
+    const tryon = P && hasWardrobe(state) && state.mode === 'tryon';
     const keepBackground = tryon && state.keepBg && !state.extraRefs.some(ref => ['scene', 'light'].includes(A.ITEMS[ref.k].type));
     const hasHairRef = state.extraRefs.some(ref => A.ITEMS[ref.k].type === 'hair');
     const lines = [];
@@ -308,7 +375,7 @@
       lines.push(
         P
           ? `Fashion ${tryon ? 'virtual try-on' : 'image generation'} using reference images. ${rP} ${P > 1 ? 'show' : 'shows'} the person (same individual)${G ? `; ${rG} ${G > 1 ? 'show' : 'shows'} the outfit${G > 1 ? ' pieces (top and bottom)' : ''} on an invisible mannequin` : ''}.`
-          : `Fashion image generation from reference images.${G ? ` ${rG} ${G > 1 ? 'show' : 'shows'} the outfit on an invisible mannequin.` : ''}`
+          : `Fashion image generation${G || np || E || materials.length ? ' from reference images' : ''}.${G ? ` ${rG} ${G > 1 ? 'show' : 'shows'} the outfit on an invisible mannequin.` : ''}`
       );
       lines.push(
         P
@@ -321,6 +388,7 @@
           : '';
         lines.push(`Outfit: dress the subject in the complete outfit from ${rG}, reproducing every garment faithfully — cut, color, fabric, pattern, layering, shoes and accessories${garmentText}. Replace the original clothing entirely. Never draw the mannequin or a blank body.`);
       }
+      if (text) lines.push(wardrobeText(text, true));
       if (np) lines.push(poseInstructions(groups, poseNumbers, true, sheet));
       else if (P) lines.push('Pose: keep the original pose, framing and camera angle.');
       if (E && exprItem) {
@@ -333,7 +401,7 @@
       lines.push(
         P
           ? `时尚${tryon ? '虚拟试穿' : '生图'}，使用参考图。${rP}是人物照片（同一人）${G ? `；${rG}是放在隐形人台上的服装${G > 1 ? '（上装与下装）' : ''}` : ''}。`
-          : `根据参考图进行时尚生图。${G ? `${rG}是放在隐形人台上的服装。` : ''}`
+          : `${G || np || E || materials.length ? '根据参考图进行时尚生图。' : '时尚生图。'}${G ? `${rG}是放在隐形人台上的服装。` : ''}`
       );
       lines.push(
         P
@@ -346,6 +414,7 @@
           : '';
         lines.push(`服装：为人物换上${rG}中的整套服装，准确还原版型、颜色、面料、图案、叠穿、鞋袜与配饰${garmentText}。完全替换原有衣物，不要画出人台或空白身体。`);
       }
+      if (text) lines.push(wardrobeText(text, false));
       if (np) lines.push(poseInstructions(groups, poseNumbers, false, sheet));
       else if (P) lines.push('姿势：保持原照片的姿势、构图和拍摄角度。');
       if (E && exprItem) {
@@ -365,6 +434,61 @@
     }
   }
 
+  function characterDescription(state) {
+    const preset = CHARS.find(choice => choice[0] === state.char) || CHARS[0];
+    return (state.char === 'custom' && state.charTxt.trim()) || preset[state.pl === 'en' ? 2 : 3];
+  }
+
+  function stagePrompts(set, state) {
+    const en = state.pl === 'en';
+    const groups = poseGroups(set);
+    const anchored = !!poseAnchor(set);
+    const withPerson = state.persons.length > 0;
+    let pose = anchored && groups.length === 1
+      ? (en ? 'Replace the pose of <image 2> with the pose of <image 1>. Keep the character and outfit of <image 2>.' :
+        '将 <image 2> 中人物的姿势替换为 <image 1> 的姿势，保留 <image 2> 的人物与服饰。')
+      : (en ? 'Apply the reference pose and camera framing. Keep the same person and outfit.' : '按参考图调整姿势和取景，保留同一人物与服饰。');
+    if (groups.length > 1 && state.bm === 'sheet') pose += en ? ` Use ${groups.length} panels, one for each reference pose.` : `每个姿势各一格，共 ${groups.length} 格。`;
+    if (state.keepBg && !state.extraRefs.some(ref => ['scene', 'light'].includes(A.ITEMS[ref.k]?.type))) {
+      pose += en ? ' Keep the setting and lighting.' : '保留背景和光线。';
+    }
+    const extra = state.extra ?? $('#wbExtra').value.trim();
+    if (extra) pose += `\n${extra}`;
+
+    const wardrobe = [];
+    if (!withPerson) {
+      const detail = characterDescription(state);
+      wardrobe.push(en ? `Create a full-body studio photograph of ${detail}.` : `生成全身影棚人像，人物为${detail}。`);
+    }
+    if (state.wardrobeText) {
+      wardrobe.push(en ? 'Dress the person in the outfit described below.' : '为人物穿上以下描述的服饰。', wardrobeText(state.wardrobeText, en));
+    } else if (state.garments.length) {
+      wardrobe.push(en ? 'Dress the person in the reference garments. Match their cut, colors, fabrics and details.' :
+        '为人物换上参考图中的服装，准确还原版型、颜色、面料和细节。');
+    } else if (withPerson) {
+      wardrobe.push(en ? 'Refine the texture and detail of the reference photo. Keep its outfit.' : '修整参考照片的质感和细节，保留原服饰。');
+    }
+    if (withPerson) wardrobe.push(en ? 'Keep the same face and body proportions.' : '保留同一人物的面部和身材比例。');
+    if (state.style !== 'keep') {
+      wardrobe.push((STYLES.find(choice => choice[0] === state.style) || STYLES[0])[en ? 2 : 3]);
+    }
+    return { wardrobe: wardrobe.join('\n'), pose };
+  }
+
+  function renderStageOptions(sets, enabled) {
+    $('#wbStagePrompts').hidden = !enabled;
+    $('#wbPrompt').hidden = enabled;
+    $('#wbCopyP').hidden = enabled;
+    $('#wbReP').hidden = enabled;
+    $('#wbFastStageField').hidden = !enabled;
+    $('#wbExtra').placeholder = enabled ? '补充姿势或场景要求（可选），例如：海边日落、手拿咖啡…' :
+      '补充要求（可选），例如：海边日落、半身构图、手拿咖啡…';
+    if (!enabled) return;
+    const prompts = stagePrompts(sets[0], W);
+    $('#wbWardrobePrompt').textContent = prompts.wardrobe;
+    $('#wbPosePrompt').textContent = prompts.pose;
+  }
+
   // ---------- Board & Slot Rendering ----------
   const typeButton = (type, attr) => `<button type="button" ${attr}="${type}">${boardLabels[type]}</button>`;
   $('#wbOtherTypes').innerHTML = otherTypes.map(type => typeButton(type, 'data-pick')).join('');
@@ -376,11 +500,13 @@
     const type = it?.type || slot;
     const name = it ? A.title(it) : ref.name || '自定义图片';
     const angle = it?.angles?.[ref.ai ?? it.ai];
-    const sub = it ? `<span>${boardLabels[type]}</span> · ${esc(it.no || it.id)}` : '本地上传';
-    const views = angle
+    const sub = it?.poseStudio ? '<span class="tc-pose-kind">姿势工作室 · 3D</span>'
+      : it ? `<span>${boardLabels[type]}</span> · ${esc(it.no || it.id)}` : '本地上传';
+    const views = angle && it.angles.length > 1
       ? `<select data-ang="${index}" data-slot="${slot}" aria-label="角度">${it.angles.map((a, i) => `<option value="${i}" ${a === angle ? 'selected' : ''}>${esc(a.zh)}</option>`).join('')}</select>`
       : '';
-    return `<div class="pick ${slot}" data-type="${type}"><img src="${esc(thumbnail(ref, it))}" alt=""${it?.ref ? ` referrerpolicy="${esc(it.ref)}"` : ''}><div><b>${esc(name)}</b><small>${sub}</small></div>${views}<button type="button" class="rmx" data-rm="${slot}" data-i="${index}" aria-label="移除" title="移除">×</button></div>`;
+    const edit = it?.poseStudio ? `<button class="lnk" type="button" data-edit-pose="${index}" aria-label="修改 3D 姿势">修改</button>` : '';
+    return `<div class="pick ${slot}" data-type="${type}"><img src="${esc(thumbnail(ref, it))}" alt=""${it?.ref ? ` referrerpolicy="${esc(it.ref)}"` : ''}><div><b>${esc(name)}</b><small>${sub}</small></div>${views}${edit}<button type="button" class="rmx" data-rm="${slot}" data-i="${index}" aria-label="移除" title="移除">×</button></div>`;
   }
 
   function renderOther() {
@@ -420,7 +546,7 @@
     const sent = $('#wbSentD');
     if (sent) sent.hidden = !showResult || !W.results[W.ri]?.prompt;
     const exportBtn = $('#wbExportBoard');
-    if (exportBtn) exportBtn.hidden = showResult || !allSelectedCount();
+    if (exportBtn) exportBtn.hidden = showResult || !chosenBoardRefs().length;
   }
 
   function chosenBoardRefs() {
@@ -437,20 +563,23 @@
     const hasOut = W.results.length > 0;
     const output = hasOut && W.view === 'result';
     const chosen = chosenBoardRefs();
-    const example = !chosen.length;
+    const example = !chosen.length && !W.wardrobeText;
     syncCanvasView();
-    $('#wbCanvasTitle').textContent = output ? '生成结果' : example && exampleRefs.length ? '搭配示例' : '参考画板';
     const ratio = $('#wbAR').value;
     const result = W.results[W.ri];
+    const title = result?.character ? '人物预览' : result?.stageRole === 'wardrobe' ? '第 1 步 · 服饰预览' :
+      result?.stageRole === 'pose' ? (result.approved ? '第 2 步 · 成图' : '第 2 步 · 姿势预览') : '生成结果';
+    $('#wbCanvasTitle').textContent = output ? title : example && exampleRefs.length ? '搭配示例' : '参考画板';
     const raster = result?.width && result.height ? `${result.width}×${result.height}` : '';
+    const rendered = result?.renderWidth && result.renderHeight ? `由 ${result.renderWidth}×${result.renderHeight} 缩放` : '';
     const referenceSize = result?.referencePixels ? `参考图 ${result.referencePixels.toLocaleString()} 像素` : '';
-    $('#wbCanvasRatio').textContent = output ? [raster, referenceSize].filter(Boolean).join(' · ') : (ratio === 'auto' ? '' : ratio);
+    $('#wbCanvasRatio').textContent = output ? [raster, rendered, referenceSize].filter(Boolean).join(' · ') : (ratio === 'auto' || sizePreference().preset === 'custom' ? '' : ratio);
     if (output) return;
 
     const refs = example ? exampleRefs.map(it => [it.type, libItem(it)]) : chosen;
     const cards = $('#wbBoardCards');
     cards.classList.toggle('sample', example);
-    cards.classList.toggle('many', refs.length > 3);
+    cards.classList.toggle('many', refs.length + Number(!!W.wardrobeText) > 3);
     cards.innerHTML = refs
       .map(([type, ref], idx) => {
         const item = A.ITEMS[ref.k];
@@ -463,6 +592,8 @@
         return `<button class="board-card" data-pick="${material}" data-type="${material}"${item ? ` data-pk-key="${esc(item.k)}"` : ''} title="${esc(label)}">${idxBadge}<img src="${esc(source)}" alt="${esc(label)}"${item?.ref ? ` referrerpolicy="${esc(item.ref)}"` : ''}>${angBadge}<span>${boardLabels[material]}</span></button>`;
       })
       .join('');
+    if (W.wardrobeText) cards.insertAdjacentHTML('beforeend', `<button class="board-card tc-written-ref" type="button" data-edit-wardrobe>
+      <b>服饰描述</b><p>${esc(W.wardrobeText)}</p></button>`);
 
     const showActions = example && refs.length > 0;
     if ($('#wbBoardActions')) $('#wbBoardActions').hidden = !showActions;
@@ -537,6 +668,7 @@
     const snap = {
       persons: W.persons.slice(),
       garments: W.garments.slice(),
+      wardrobeText: W.wardrobeText,
       poses: W.poses.slice(),
       exprs: W.exprs.slice(),
       extraRefs: W.extraRefs.slice(),
@@ -546,6 +678,7 @@
     };
     W.persons = [];
     W.garments = [];
+    W.wardrobeText = '';
     W.poses = [];
     W.exprs = [];
     W.extraRefs = [];
@@ -557,6 +690,7 @@
     toast('已清空素材', () => {
       W.persons = snap.persons;
       W.garments = snap.garments;
+      W.wardrobeText = snap.wardrobeText;
       W.poses = snap.poses;
       W.exprs = snap.exprs;
       W.extraRefs = snap.extraRefs;
@@ -591,6 +725,8 @@
       (W.dirty && $('#wbPrompt').value.trim()) ||
       (isGen() && W.char === 'custom' && W.charTxt.trim());
     const { sets, count, splitStages } = batchLayout(W);
+    const sizeProblem = renderSize();
+    renderStageOptions(sets, splitStages);
     const outputs = sets.length * count;
     const estimate = $('#wbEst');
     const text = `将生成 ${outputs} 张`;
@@ -607,11 +743,12 @@
     const limit = $('#wbBatchLimit');
     if (limit.textContent !== limitMessage) limit.textContent = limitMessage;
     limit.hidden = !limitMessage;
-    const problem = limitMessage || (ready ? '' : '请先选择素材或输入提示词。');
+    const problem = limitMessage || sizeProblem || (ready ? '' : '请先选择素材或输入提示词。');
     const button = $('#wbGo');
     if (!W.busy) {
       button.disabled = !!problem;
       button.title = problem;
+      button.textContent = splitStages ? '生成第 1 步' : '生成';
     }
     return problem;
   }
@@ -624,8 +761,39 @@
     if (mode === 'tryon' && W.style === 'studio' && !W.dirtyStyle) W.style = 'keep';
   }
 
+  let resourcesRevision = 0;
+  const downloadingAssets = new Set();
+  async function renderRequiredAssets() {
+    const revision = ++resourcesRevision;
+    const required = new Set();
+    if (poseAnchor(W.poses)) required.add('adapter');
+    if (adultEnabled() && (!W.poses.length || $('#wbTwoStage').checked)) required.add('adultAdapter');
+    const container = $('#wbRequiredAssets');
+    container.hidden = !required.size;
+    for (const row of container.querySelectorAll('[data-wb-resource]')) row.hidden = !required.has(row.dataset.wbResource);
+    if (!required.size) return;
+    try {
+      const state = await desktop.assets();
+      if (revision !== resourcesRevision) return;
+      for (const asset of required) {
+        const row = $(`[data-wb-resource="${asset}"]`);
+        const info = state.assets[asset];
+        const button = row.querySelector('button');
+        button.hidden = info?.phase === 'ready';
+        button.disabled = !state.canManage || downloadingAssets.has(asset);
+        if (!downloadingAssets.has(asset)) row.querySelector('small').textContent = info?.phase === 'ready' ? '已安装' :
+          info?.error || (!state.canManage ? '请在 Mac 或有管理权限的网页中下载。' : '尚未下载，生成时会提示下载。');
+      }
+    } catch (error) {
+      if (revision === resourcesRevision && required.size) toast(error.message);
+    }
+  }
+
   function render() {
-    if (autoMode) W.mode = hasPerson() && W.garments.length ? 'tryon' : 'gen';
+    $('#wbCreatePerson').hidden = !desktop;
+    $('#wbCreatePerson').disabled = W.persons.length >= 3 || !!W.busy;
+    $('#wbCreatePose').hidden = !desktop;
+    if (autoMode) W.mode = hasPerson() && hasWardrobe(W) ? 'tryon' : 'gen';
     const G = isGen();
     $$('[data-mode]').forEach(b => {
       b.classList.toggle('on', b.dataset.mode === W.mode);
@@ -640,9 +808,10 @@
     $('#wbChars').innerHTML = CHARS.map(c => `<button class="chip ${W.char === c[0] ? 'on' : ''}" data-char="${c[0]}">${c[1]}</button>`).join('');
     $('#wbCharTxt').hidden = W.char !== 'custom';
     $('#wbCharTxt').value = W.charTxt;
-    $('#wbG').innerHTML = W.garments.length
-      ? W.garments.map((g, i) => pickRow(g, 'costume', i)).join('')
-      : '<button class="empty0" data-pick="costume"><span><b>选择服装</b></span></button>';
+    $('#wbG').innerHTML = W.garments.length ? W.garments.map((g, i) => pickRow(g, 'costume', i)).join('') : W.wardrobeText ?
+      `<div class="tc-wardrobe-text"><b>服饰描述</b><button type="button" class="lnk" data-edit-wardrobe>修改</button>
+      <button type="button" class="rmx" id="wbRemoveWardrobe" aria-label="移除服饰描述">×</button><p>${esc(W.wardrobeText)}</p></div>` : '';
+    $('#wbG').hidden = !hasWardrobe(W);
     $('#wbPo').innerHTML = W.poses.length
       ? W.poses.map((p, i) => pickRow(p, 'pose', i)).join('')
       : '<button class="empty0" data-pick="pose"><span><b>选择姿势</b></span></button>';
@@ -651,7 +820,7 @@
     if ($('#wbClearAll')) $('#wbClearAll').hidden = !allSelectedCount();
     $('#wbBatch').hidden = poseGroups(W.poses).length < 2;
     $$('[data-bm]').forEach(b => b.classList.toggle('on', b.dataset.bm === W.bm));
-    $('#wbAllAng').hidden = W.poses.length !== 1 || !A.ITEMS[(W.poses[0] || {}).k];
+    $('#wbAllAng').hidden = W.poses.length !== 1 || (A.ITEMS[W.poses[0]?.k]?.angles?.length ?? 0) <= 1;
     $('#wbStyles').innerHTML = STYLES.map(s => `<button class="chip ${W.style === s[0] ? 'on' : ''}" data-style="${s[0]}">${s[1]}</button>`).join('');
     $('#wbKeepBg').checked = W.keepBg;
     $('#wbKeepBg').closest('label').hidden = G || !hasPerson();
@@ -663,15 +832,16 @@
     $('#wbDot2').className = 'dot' + (ok ? ' on' : '');
     $('#wbProv2').textContent = desktop ? desktop.model : ok ? PROV[cfg.prov].name : '未配置 API';
 
-    const sizes = [W.persons.length, W.garments.length, W.poses.length];
+    const sizes = [W.persons.length, Number(hasWardrobe(W)), W.poses.length];
     for (const step of $$('.primary-materials .step')) {
       const size = sizes[Number(step.dataset.s) - 1];
       step.classList.toggle('done', size > 0);
-      step.querySelector('.pick-more').hidden = !size || (step.dataset.s === '1' && size >= 3);
+      const picker = step.querySelector('.pick-more');
+      if (picker) picker.hidden = !size || (step.dataset.s === '1' && size >= 3);
     }
 
-    $('#wbTwoStage').closest('label').hidden = !desktop || !W.persons.length || !W.garments.length || !W.poses.length;
-    if (!W.busy) $('#wbGo').textContent = '生成';
+    $('#wbTwoStage').closest('label').hidden = !desktop || !W.poses.length;
+    $('#wbStageHelp').textContent = '先做人物与服饰，确认预览后再调整姿势。';
     updateStart();
     paintBoard();
     SV('wbSel', {
@@ -685,12 +855,24 @@
       const snapshot = group => group.filter(ref => ref.tcMediaID && !ref.k)
         .map(ref => ({ tcMediaID: ref.tcMediaID, w: ref.w, h: ref.h, name: ref.name }));
       SV('wbLocalDraft', { persons: snapshot(W.persons), garments: snapshot(W.garments) });
+      void renderRequiredAssets();
     }
     reprompt();
   }
 
   // ---------- Uploads & Slot Events ----------
   const libPortrait = ref => ({ kind: 'portrait', k: ref.k, url: A.ITEMS[ref.k].m });
+
+  function useWardrobeImages() {
+    if (!W.wardrobeText) return;
+    W.wardrobeText = '';
+    saveDraft();
+  }
+
+  function clearWardrobeImages() {
+    for (const ref of W.garments) if (ref.blob) URL.revokeObjectURL(ref.url);
+    W.garments = [];
+  }
 
   function addPortrait(it) {
     if (W.persons.length >= 3) return toast('最多 3 张人物照片');
@@ -730,6 +912,7 @@
           break;
         }
         group.push(ref);
+        if (!portrait) useWardrobeImages();
       } catch (error) {
         if (current()) toast(desktop ? error.message : portrait ? '无法读取这张图片' : '无法读取服装图');
       }
@@ -745,13 +928,15 @@
     const type = $('#wbLocalRole').value;
     const slot = C.studioSlot(type);
     const limit = { portrait: 3, garment: 2, pose: 6, expr: 1, extra: 10 }[slot];
+    const wardrobe = W.garments;
     for (const file of [...fileList]) {
       try {
         const media = await desktop.importImage(file, file.name);
         const k = A.addLocalItem(type, media);
         const group = { portrait: W.persons, garment: W.garments, pose: W.poses, expr: W.exprs, extra: W.extraRefs }[slot];
-        if (group.length < limit && allSelectedCount() < 10) {
+        if ((slot !== 'garment' || group === wardrobe) && group.length < limit && chosenBoardRefs().length < 10) {
           group.push(slot === 'portrait' ? libPortrait({ k }) : libItem({ k }));
+          if (slot === 'garment') useWardrobeImages();
           render();
         } else {
           toast('已加入本机图库。请移除当前工作台参考图后选择。');
@@ -791,9 +976,137 @@
     }
   });
 
+  async function openPoseEditor(index) {
+    if (!desktop) return;
+    if (W.busy) return toast('请先完成或取消当前生成，再编辑姿势。');
+    if (index === undefined && W.poses.length >= 6) return toast('最多选择 6 张姿势参考图');
+    try {
+      if (!(await desktop.assets()).editorAvailable) throw new Error('请更新 TurboCider 以使用姿势工作室。');
+      await desktop.flush();
+      const target = new URL('pose-editor/index.html', location.href);
+      const item = A.ITEMS[W.poses[index]?.k];
+      if (item?.poseStudio) target.searchParams.set('reference', item.tcMediaID);
+      location.assign(target.href);
+    } catch (error) { toast(error.message); }
+  }
+
+  async function acceptPoseEditorResult() {
+    const target = new URL(location.href);
+    const id = target.searchParams.get('pose-result');
+    if (!id || !desktop) return;
+    try {
+      const { image } = await window.TurboCider.call('pose.project.reference', { id });
+      const k = A.addLocalItem('pose', { ...image, poseStudio: true });
+      if (!W.poses.some(ref => ref.k === k)) {
+        const oldID = target.searchParams.get('pose-replace');
+        const replace = oldID ? W.poses.findIndex(ref => A.ITEMS[ref.k]?.tcMediaID === oldID) : -1;
+        if (replace >= 0) W.poses.splice(replace, 1, { kind: 'lib', k, ai: 0 });
+        else if (W.poses.length < 6) W.poses.push({ kind: 'lib', k, ai: 0 });
+        else throw new Error('工作台已有 6 张姿势，新姿势已保存在本机素材。');
+      }
+      render();
+      await desktop.flush();
+      toast('已应用 3D 姿势');
+    } catch (error) { toast(error.message); }
+    target.searchParams.delete('pose-result');
+    target.searchParams.delete('pose-replace');
+    history.replaceState(history.state, '', target.href);
+  }
+
+  const composer = $('#wbComposer');
+  const composerPrompt = $('#wbComposerPrompt');
+  const composerCanvas = $('#wbComposerCanvas');
+  const composerApply = $('#wbComposerApply');
+  $('#wbComposerAR').replaceChildren(...Array.from($('#wbAR').options).filter(option => option.value !== 'auto').map(option => option.cloneNode(true)));
+  $('#wbComposerSize').replaceChildren(...Array.from($('#wbSize').options, option => option.cloneNode(true)));
+  composerCanvas.addEventListener('input', () => { composerApply.disabled = !!renderSize('wbComposer'); });
+  composerCanvas.addEventListener('change', () => { composerApply.disabled = !!renderSize('wbComposer'); });
+  let lastPersonPrompt = '';
+  let lastWardrobeText = '';
+
+  async function renderComposerAdapter() {
+    const notice = $('#wbComposerAdapterNotice');
+    notice.hidden = true;
+    if (composer.dataset.kind !== 'person' || !adultEnabled()) return;
+    try {
+      const state = await desktop.assets();
+      if (!composer.open || composer.dataset.kind !== 'person' || !adultEnabled() || state.assets.adultAdapter?.phase === 'ready') return;
+      notice.textContent = state.canManage ? '18+ LoRA 尚未下载，生成前会下载约 152 MiB。' : '请在 Mac 或有管理权限的网页中下载 18+ LoRA。';
+      notice.hidden = false;
+    } catch { /* The generation route still reports missing resources and host errors. */ }
+  }
+
+  function openComposer(kind) {
+    if (W.busy) return toast('完成当前生成后即可继续创作。');
+    const person = kind === 'person';
+    if (person && W.persons.length >= 3) return;
+    composer.dataset.kind = kind;
+    $('#wbComposerTitle').textContent = person ? '创作人物' : '创作服饰';
+    $('#wbComposerLabel').textContent = person ? '人物描述' : '服饰描述';
+    composerPrompt.placeholder = person ? '例如：短发的成年男性，穿白衬衫，自然光全身照' : '例如：深绿色羊毛西装、米白衬衫、深棕色皮鞋';
+    composerPrompt.value = person ? lastPersonPrompt : W.wardrobeText || lastWardrobeText;
+    composerCanvas.hidden = composerCanvas.disabled = !person;
+    composerApply.textContent = person ? '生成人物预览' : '使用服饰描述';
+    if (person) restoreCanvas(LS('wbPersonCanvas') || { ratio: $('#wbAR').value, size: sizePreference() }, 'wbComposer');
+    composerApply.disabled = person && !!renderSize('wbComposer');
+    composer.showModal();
+    composerPrompt.focus();
+    void renderComposerAdapter();
+  }
+
+  $('#wbCreatePerson').onclick = () => openComposer('person');
+  $('#wbCreateGarment').onclick = () => openComposer('wardrobe');
+  $('#wbComposerCancel').onclick = () => composer.close();
+  $('#wbComposerForm').onsubmit = event => {
+    event.preventDefault();
+    const prompt = cleanDescription(composerPrompt.value);
+    if (!prompt || W.busy) return;
+    if (composer.dataset.kind === 'wardrobe') {
+      clearWardrobeImages();
+      lastWardrobeText = W.wardrobeText = prompt;
+      W.view = 'board';
+      saveDraft();
+      render();
+      composer.close();
+      return;
+    }
+    if (renderSize('wbComposer')) return;
+    const ar = $('#wbComposerAR').value, size = sizePreference('wbComposer');
+    const canvas = desktop.canvasSize(ar, size.preset, size.width, size.height);
+    lastPersonPrompt = prompt;
+    SV('wbPersonCanvas', { ratio: ar, size });
+    composer.close();
+    void run({ character: { workflow: 'people.character', mode: 'gen', ar, size, canvas,
+      jobs: [{ set: [], prompt, original: prompt, label: '创作人物' }], persons: [], garments: [], exprs: [], extraRefs: [] } });
+  };
+
+  $('#wbCreatePose').onclick = () => openPoseEditor();
+
   $('#studio').addEventListener('click', e => {
     const t = e.target;
     let b;
+    if (t.closest('[data-edit-wardrobe]')) return openComposer('wardrobe');
+    if (t.closest('#wbRemoveWardrobe')) {
+      W.wardrobeText = '';
+      saveDraft();
+      render();
+      $('#wbCreateGarment').focus();
+      return;
+    }
+    if ((b = t.closest('[data-edit-pose]'))) return void openPoseEditor(Number(b.dataset.editPose));
+    if ((b = t.closest('[data-download-asset]'))) {
+      const asset = b.dataset.downloadAsset;
+      if (!desktop || downloadingAssets.has(asset) || (asset === 'adultAdapter' && !adultEnabled())) return;
+      downloadingAssets.add(asset);
+      b.disabled = true;
+      const status = b.closest('.tc-resource-row').querySelector('small');
+      void desktop.installAsset(asset, undefined, message => { status.textContent = message; })
+        .catch(error => toast(error.message)).finally(() => {
+          downloadingAssets.delete(asset);
+          void renderRequiredAssets();
+        });
+      return;
+    }
     if ((b = t.closest('[data-rm]'))) {
       const refs = { pose: W.poses, expr: W.exprs, costume: W.garments, other: W.extraRefs }[b.dataset.rm];
       const index = Number(b.dataset.i);
@@ -832,7 +1145,13 @@
       refs[Number(index)].ai = Number(sel.value);
       render();
       $(`#studio [data-slot="${slot}"][data-ang="${index}"]`).focus({ preventScroll: true });
-    } else if (e.target.id === 'wbN' || e.target.id === 'wbAR') {
+    } else if (['wbN', 'wbAR', 'wbSize'].includes(e.target.id)) {
+      if (e.target.id === 'wbSize' && e.target.value === 'custom' && !savedDraft?.size?.width && !e.target.dataset.customized) {
+        const canvas = desktop.canvasSize($('#wbAR').value);
+        $('#wbWidth').value = canvas.width ?? 384;
+        $('#wbHeight').value = canvas.height ?? 768;
+        e.target.dataset.customized = '1';
+      }
       saveDraft();
       render();
     } else if (e.target.id === 'wbKeepBg') {
@@ -843,6 +1162,7 @@
   });
 
   $('#wbCharTxt').oninput = e => { W.charTxt = e.target.value; SV('wbCharTxt', W.charTxt); reprompt(); updateStart(); };
+  $('#wbWidth').oninput = $('#wbHeight').oninput = () => { saveDraft(); updateStart(); };
   $('#wbAllAng').onclick = () => {
     const p = W.poses[0];
     const it = A.ITEMS[p.k];
@@ -902,7 +1222,7 @@
     pkFav = false;
     pkCat = '';
     openDialog($('#pk'), $('#pkQ'), opener);
-    showPickerType(type, null, initialKey);
+    showPickerType(desktop && type === 'pose' && !initialKey ? 'depth' : type, null, initialKey);
   }
 
   function pickerPoseTitle() {
@@ -1159,6 +1479,7 @@
         return toast('最多 2 张服装参考图');
       } else {
         refs.push(libItem(item));
+        if (garmentTypes.includes(pkType)) useWardrobeImages();
       }
     }
     card.classList.toggle('on', on);
@@ -1432,6 +1753,8 @@
     panel.hidden = !on;
     go.classList.toggle('run', on);
     go.disabled = on;
+    $('#wbAgain').disabled = on;
+    $('#wbUse').disabled = on;
     clearInterval(tick);
     if (!on) { render(); return; }
     go.textContent = '生成中…';
@@ -1452,54 +1775,58 @@
     const groups = poseGroups(state.poses);
     const separated = !opts.quick && groups.length > 1 && state.bm === 'each';
     const count = Number(opts.n || $('#wbN').value) || 1;
-    const splitStages = !!desktop && !opts.quick && $('#wbTwoStage').checked &&
-      !!state.persons.length && !!state.garments.length && !!state.poses.length;
+    const splitStages = !!desktop && !opts.quick && $('#wbTwoStage').checked && !!state.poses.length;
     return { sets: separated ? groups : [state.poses], count, splitStages };
   }
 
   function jobBatch(opts) {
     const state = opts.selection ? selectionState(opts.selection, opts.lang) : { ...W };
-    const mode = state.persons.length && state.garments.length ? state.mode : 'gen';
+    const mode = state.persons.length && hasWardrobe(state) ? state.mode : 'gen';
     const persons = state.persons.map(p => ({ ...p }));
     const garments = state.garments.map(g => ({ ...g }));
     const exprs = state.exprs.map(e => ({ ...e }));
     const poses = state.poses.map(p => ({ ...p }));
     const { sets, count, splitStages } = batchLayout({ ...state, poses }, opts);
-    const custom = opts.prompt ?? (!opts.selection && W.dirty ? $('#wbPrompt').value.trim() : null);
+    const custom = splitStages ? null : opts.prompt ?? (!opts.selection && W.dirty ? $('#wbPrompt').value.trim() : null);
     const ar = opts.ar || $('#wbAR').value;
+    const size = opts.quick ? { preset: '1' } : sizePreference();
+    const canvas = desktop?.canvasSize(ar, size.preset, size.width, size.height);
+    const extra = state.extra ?? $('#wbExtra').value.trim();
+    const clothingLine = state.wardrobeText && wardrobeText(state.wardrobeText, state.pl === 'en');
 
     const jobs = [];
     for (const set of sets) {
-      const original = custom || compose(set, state);
-      const soft = garments.length > 0 && $('#wbNeutral').checked && !isAdultJob(garments, [...set, ...exprs, ...state.extraRefs]);
+      const stages = splitStages ? stagePrompts(set, { ...state, extra }) : null;
+      const original = stages?.wardrobe || (custom ?
+        (clothingLine && !custom.includes(clothingLine) ? `${custom}\n${clothingLine}` : custom) : compose(set, state));
+      const soft = !splitStages && !adultEnabled() && garments.length > 0 && $('#wbNeutral').checked && !isAdultJob(garments, [...set, ...exprs, ...state.extraRefs]);
       const prompt = soft ? neutralize(original, state.pl) : original;
       const label = poseGroups(set)
         .map(([ref]) => {
           const item = A.ITEMS[ref.k];
           const view = item.angles[ref.ai ?? item.ai];
-          return `${item.zh} · ${view?.zh || '原图'}`;
+          return item.poseStudio ? '姿势工作室 · 3D 姿势' : `${item.zh} · ${view?.zh || '原图'}`;
         })
         .join(' / ');
-      let stages;
-      if (splitStages && !custom) {
-        const pose = compose(set, { ...state, mode: 'gen', garments: [] });
-        const garment = compose([], { ...state, mode: 'tryon', persons: [persons[0]], exprs: [],
-          extraRefs: [], keepBg: true, extra: '' });
-        stages = { pose, garment: soft ? neutralize(garment, state.pl) : garment };
-      }
-      for (let i = 0; i < count; i++) jobs.push({ set, prompt, original, soft, label, stages });
+      for (let i = 0; i < count; i++) jobs.push({ set, prompt, original, soft, label, stages, position: jobs.length });
     }
     return {
       jobs,
       persons,
       garments,
+      wardrobeText: state.wardrobeText,
       exprs,
       extraRefs: state.extraRefs.map(ref => ({ ...ref })),
       mode,
       ar,
+      size,
+      canvas,
+      extra,
       lang: state.pl,
       bm: state.bm,
-      customStagedPrompt: splitStages && !!custom,
+      staged: splitStages,
+      hasPoseAdapter: !!poseAnchor(poses),
+      fastDecode: splitStages && $('#wbFastStage').checked,
     };
   }
 
@@ -1508,6 +1835,7 @@
     return {
       persons: batch.persons.map((p, i) => ({ k: p.k, w: p.w, h: p.h, ...(i ? { blob: imgs[i] } : {}) })),
       garments: batch.garments.map(g => (g.kind === 'file' ? { name: g.name, blob: g.blob } : ref(g))),
+      wardrobeText: batch.wardrobeText,
       poses: job.set.map(ref),
       exprs: batch.exprs.map(ref),
       extraRefs: batch.extraRefs.map(ref),
@@ -1517,21 +1845,178 @@
     };
   }
 
+  const reviewOptions = {
+    person: { title: '人物预览', confirm: '使用此人物', secondary: '取消' },
+    wardrobe: { title: '第 1 步 · 确认服饰', confirm: '确认并换姿势', secondary: '结束在此' },
+    pose: { title: '第 2 步 · 确认成图', confirm: '确认成图', secondary: '返回服饰' },
+  };
+
+  async function reviewResult(kind, count, signal) {
+    const panel = $('#wbStageReview');
+    const next = $('#wbContinueStage');
+    const finish = $('#wbFinishHere');
+    const redo = $('#wbRedoStage');
+    const settings = reviewOptions[kind];
+    await $('#wbAfter').decode().catch(() => {});
+    signal.throwIfAborted();
+    $('#wbBusy').hidden = true;
+    $('#wbGo').textContent = '等待确认';
+    clearInterval(tick);
+    panel.dataset.kind = kind;
+    $('#wbReviewTitle').textContent = settings.title;
+    $('#wbReviewSummary').textContent = count > 1 ? `本步共 ${count} 张` : '';
+    $('#wbReviewSummary').hidden = count <= 1;
+    next.textContent = settings.confirm;
+    finish.textContent = settings.secondary;
+    redo.textContent = count > 1 ? '重新生成本步' : '重新生成';
+    panel.hidden = false;
+    let cancel;
+    try {
+      return await new Promise((resolve, reject) => {
+        next.onclick = () => resolve('confirm');
+        finish.onclick = () => resolve('secondary');
+        redo.onclick = () => resolve('redo');
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        next.focus({ preventScroll: true });
+      });
+    } finally {
+      panel.hidden = true;
+      next.onclick = finish.onclick = redo.onclick = null;
+      signal.removeEventListener('abort', cancel);
+    }
+  }
+
+  async function runStaged(batch, signal, outcome) {
+    let part = batch.phase ? batch : { ...batch, phase: 1 };
+    try {
+      for (;;) {
+        const first = part.phase === 1;
+        const kind = first ? 'wardrobe' : 'pose';
+        const step = `第 ${part.phase} 步`;
+        const wardrobe = part.wardrobe || [];
+        const ready = [...(part.ready || [])];
+        const showCurrent = record => {
+          ready.sort((a, b) => a.job.position - b.job.position);
+          W.results = [...wardrobe, ...ready].map(item => item.record);
+          show(record ? W.results.indexOf(record) : W.results.length - 1);
+          $('#wbBusy').classList.add('with-preview');
+        };
+        done = 0;
+        total = part.jobs.length;
+        $('#wbBusy').classList.toggle('with-preview', W.view === 'result' && W.results.length > 0);
+        if (total) {
+          busy(true);
+          stage(`${step} · 正在准备素材…`);
+        }
+        const queued = total ? await desktop.submit(part, A.ITEMS, signal, stage) : [];
+        const failed = [];
+        let started = false;
+        await Promise.all(queued.map(async (initial, index) => {
+          const job = part.jobs[index];
+          try {
+            const result = await desktop.wait(initial, signal, task => {
+              if (task.state === 'queued') {
+                if (!started) stage(`${step} · 等待本机 GPU…`);
+                return;
+              }
+              started = true;
+              stage(task.phase === 'denoise' ? `${step} · ${task.completed} / ${task.total} 步` : `${step} · 本机模型正在处理图片…`);
+            });
+            const record = desktop.record(result);
+            desktop.remember(record);
+            ready.push({ job, output: result.output, record });
+            showCurrent(record);
+          } catch (error) {
+            if (signal.aborted) return;
+            error.sent = job.stages[kind];
+            outcome.errs.push(error);
+            failed.push(job);
+          } finally { done++; }
+        }));
+        signal.throwIfAborted();
+        if (failed.length) {
+          retryBatch = { ...part, jobs: failed, ready };
+          errBox(outcome.errs[0], `${step} · ${failed.length} 张失败`, part.garments.length > 0);
+          return;
+        }
+        showCurrent();
+        const decision = await reviewResult(kind, ready.length, signal);
+        if (decision === 'redo') {
+          part = { ...part, jobs: ready.map(item => item.job), ready: [] };
+        } else if (first && decision === 'confirm') {
+          const jobs = ready.map(({ job, output, record }) => ({ ...job, parent: output, parentInputs: record.inputs }));
+          part = { ...part, phase: 2, jobs, wardrobe: ready, ready: [] };
+        } else if (!first && decision === 'secondary') {
+          part = { ...part, phase: 1, jobs: [], wardrobe: [], ready: wardrobe };
+        } else {
+          const records = ready.map(item => item.record);
+          desktop.keepResults(records);
+          outcome.got.push(...records);
+          show(W.results.length - 1);
+          toast(first ? '已保留服饰预览' : records.length === 1 ? '已确认成图' : `已确认 ${records.length} 张成图`);
+          return;
+        }
+      }
+    } catch (error) {
+      retryBatch = signal.aborted ? null : part;
+      throw error;
+    } finally {
+      $('#wbBusy').classList.remove('with-preview');
+    }
+  }
+
+  async function runCharacter(batch, signal, outcome) {
+    const prior = { results: W.results, ri: W.ri, view: W.view };
+    let attempt = batch;
+    try {
+      for (;;) {
+        busy(true);
+        stage('正在准备生成人物…');
+        const [queued] = await desktop.submit(attempt, A.ITEMS, signal, stage);
+        const job = await desktop.wait(queued, signal, task => stage(task.state === 'queued' ? '等待本机 GPU…' : '正在生成人物…'));
+        const record = desktop.record(job);
+        desktop.remember(record);
+        W.results = [record];
+        show(0);
+        const decision = await reviewResult('person', 1, signal);
+        if (decision === 'redo') {
+          attempt = { ...attempt };
+          $('#wbBusy').classList.add('with-preview');
+          continue;
+        }
+        if (decision === 'confirm') {
+          desktop.keepResults([record]);
+          outcome.got.push(record);
+          const image = job.output;
+          if (W.persons.length < 3) {
+            W.persons.push({ tcMediaID: image.id, url: image.url, w: image.width, h: image.height, name: '创作人物' });
+            prior.view = 'board';
+            toast('已加入人物参考');
+          } else toast('人物已保存到生成记录。工作台最多使用 3 张人物照片。');
+        }
+        return;
+      }
+    } catch (error) {
+      if (!signal.aborted) retryBatch = attempt;
+      throw error;
+    } finally {
+      Object.assign(W, prior);
+      if (W.view === 'result') show(W.ri);
+      $('#wbBusy').classList.remove('with-preview');
+    }
+  }
+
   async function run(opts = {}) {
     const outcome = { got: [], errs: [], warns: [], unsaved: 0, cancelled: false };
     if (W.busy) { outcome.errs.push(Error('已有生成任务正在进行')); return outcome; }
-    if (!opts.quick && !opts.retry) {
+    if (!opts.quick && !opts.retry && !opts.character) {
       const problem = updateStart();
       if (problem) return toast(problem);
     }
-    const batch = opts.retry || jobBatch(opts);
-    if (batch.customStagedPrompt) {
-      const error = Error('分两步编辑使用分别编号的自动提示词。请恢复自动提示词，或关闭分两步编辑后提交自定义指令。');
-      outcome.errs.push(error);
-      errBox(error, '', true);
-      return outcome;
-    }
-    if (!batch.jobs[0].original.trim()) { outcome.errs.push(Error('选择素材或输入提示词')); return outcome; }
+    const batch = opts.retry || opts.character || jobBatch(opts);
+    const original = batch.jobs[0]?.original ?? batch.ready?.[0]?.job.original;
+    if (!original?.trim()) { outcome.errs.push(Error('选择素材或输入提示词')); return outcome; }
     if (!configured()) { toast('请先配置你的 API'); cfgOpen(); outcome.nokey = true; return outcome; }
     const invalid = desktop ? null : configError(cfg);
     if (invalid) { outcome.errs.push(Error(invalid)); cfgOpen(); msg(invalid, 1); return outcome; }
@@ -1540,6 +2025,7 @@
     const controller = new AbortController();
     const signal = controller.signal;
     W.busy = controller;
+    if (batch.staged && !opts.retry) W.cmp = false;
     modelPicker?.setBusy(true);
     if (!opts.quick) retryBatch = null;
     $('#wbErr').hidden = true;
@@ -1637,7 +2123,13 @@
     };
 
     try {
-      if (desktop) nativeJobs = await desktop.submit(batch, A.ITEMS, signal);
+      if (batch.staged || batch.workflow === 'people.character') {
+        if (batch.staged) await runStaged(batch, signal, outcome);
+        else await runCharacter(batch, signal, outcome);
+        if (outcome.got.length) { hist(); window.HIS?.refresh(); }
+        return outcome;
+      }
+      if (desktop) nativeJobs = await desktop.submit(batch, A.ITEMS, signal, stage);
       await Promise.all(Array.from({ length: Math.min(2, batch.jobs.length) }, worker));
       outcome.cancelled = signal.aborted;
       if (outcome.unsaved) warnings.add('生成完成，部分图片未能存入生成记录，请先下载。');
@@ -1659,9 +2151,11 @@
       }
     } catch (error) {
       outcome.cancelled = signal.aborted;
-      if (!signal.aborted) {
+      if (signal.aborted) {
+        if (!opts.quick) toast('已取消生成');
+      } else {
         outcome.errs.push(error);
-        if (!opts.quick) { retryBatch = batch; errBox(error, '', batch.garments.length > 0); }
+        if (!opts.quick) { retryBatch ||= batch; errBox(error, '', batch.garments.length > 0); }
       }
     } finally {
       W.busy = null;
@@ -1773,11 +2267,10 @@
     $('#wbCmpT').hidden = !hasBefore;
     $('#wbCmpT').textContent = W.cmp ? '关闭对比' : '前后对比';
     paintBoard();
-    $('#wbErr').hidden = true;
     setX(50);
     $('#wbZip').hidden = W.results.length < 2;
 
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (!W.busy && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       $('#wbAfter').animate(
         [{ opacity: 0, transform: 'scale(1.03)', filter: 'blur(8px)' }, { opacity: 1, transform: 'none', filter: 'none' }],
         { duration: 620, easing: 'cubic-bezier(.16,1,.3,1)' }
@@ -1797,7 +2290,10 @@
 
     $('#wbMeta').textContent = meta || ((PROV[r.prov] || { name: r.prov }).name + ' · ' + r.model + (r.label ? ' · ' + r.label : ''));
     $('#wbRes').innerHTML = W.results
-      .map((x, j) => `<button data-ri="${j}" class="${j === i ? 'on' : ''}"><img src="${U(x.after)}" alt="结果 ${j + 1}"></button>`)
+      .map((x, j) => {
+        const step = x.stageRole === 'wardrobe' ? '服饰' : x.stageRole === 'pose' ? '姿势' : '';
+        return `<button data-ri="${j}" class="${j === i ? 'on' : ''}" aria-pressed="${j === i}"><img src="${U(x.after)}" alt="${step || '结果'} ${j + 1}">${step ? `<span aria-hidden="true">${step}</span>` : ''}</button>`;
+      })
       .join('');
     const rect = $('#wbStage').getBoundingClientRect();
     if (rect.bottom < 0 || rect.top > innerHeight) {
@@ -1988,7 +2484,7 @@
         await A.needKeys(refs.map(ref => ref.k));
         const groups = groupLibraryRefs(refs);
         if (!W.persons.length) W.persons = groups.portrait.slice(0, 3).map(libPortrait);
-        if (!W.garments.length) W.garments = groups.garment.slice(0, 2);
+        if (!W.wardrobeText && !W.garments.length) W.garments = groups.garment.slice(0, 2);
         if (desktop) {
           const local = LS('wbLocalDraft');
           const restore = async ref => {
@@ -1996,6 +2492,7 @@
             catch { return null; }
           };
           for (const group of ['persons', 'garments']) {
+            if (group === 'garments' && W.wardrobeText) continue;
             const locals = (await Promise.all((local?.[group] || []).map(restore))).filter(Boolean);
             W[group] = [...W[group], ...locals].slice(0, group === 'persons' ? 3 : 2);
           }
@@ -2003,6 +2500,7 @@
         if (!W.poses.length) W.poses = groups.pose.slice(0, 6);
         if (!W.exprs.length) W.exprs = groups.expr.slice(0, 1);
         if (!W.extraRefs.length) W.extraRefs = groups.extra;
+        await acceptPoseEditorResult();
         hist();
       })().catch(error => {
         initPromise = null;
@@ -2029,6 +2527,7 @@
       pl: lang ? (lang === 'zh' ? 'zh' : 'en') : W.pl,
       persons,
       garments,
+      wardrobeText: '',
       poses: groups.pose.slice(0, 6),
       exprs: groups.expr.slice(0, 1),
       extraRefs: groups.extra,
@@ -2045,6 +2544,7 @@
     const state = selectionState(sel);
     W.extraRefs = state.extraRefs;
     W.garments = state.garments;
+    W.wardrobeText = state.garments.length ? '' : cleanDescription(draft?.wardrobeText);
     W.poses = state.poses;
     W.exprs = state.exprs;
     if (state.persons.length || draft) W.persons = state.persons;
@@ -2056,7 +2556,7 @@
       SV('wbPl', W.pl);
       SV('wbBm', W.bm);
       $('#wbN').value = draft.count;
-      $('#wbAR').value = draft.ratio;
+      restoreCanvas(draft);
       $('#wbExtra').value = extraText || '';
     } else {
       appendExtra(extraText);
@@ -2089,7 +2589,10 @@
       ...(sel.expr || []),
       ...(sel.extra || []),
     ]);
-    if (refs.garment.length) W.garments = refs.garment.slice(0, 2);
+    if (refs.garment.length) {
+      W.garments = refs.garment.slice(0, 2);
+      useWardrobeImages();
+    }
     if (refs.expr.length) W.exprs = refs.expr.slice(0, 1);
     for (const it of refs.pose) {
       if (W.poses.some(p => p.k === it.k)) continue;
@@ -2123,6 +2626,7 @@
       toast('已加入表情参考（只取神态）');
     } else if (garmentTypes.includes(it.type)) {
       W.garments = [libItem(it)];
+      useWardrobeImages();
       toast('已选为试穿服装');
     } else {
       if (!W.extraRefs.some(r => r.k === it.k && r.ai === it.ai)) W.extraRefs.push(libItem(it));
@@ -2193,6 +2697,7 @@
 
     if (version !== importVersion) return null;
     W.garments = selectedGarments.map(ref => ref.blob ? { ...ref, url: URL.createObjectURL(ref.blob) } : ref);
+    W.wardrobeText = W.garments.length ? '' : cleanDescription(inputs?.wardrobeText);
     W.poses = groups.pose;
     W.exprs = groups.expr;
     W.extraRefs = groups.extra;
@@ -2201,12 +2706,16 @@
     W.mode = r.mode || 'tryon';
     W.pl = inputs?.lang || W.pl;
     W.bm = inputs?.bm || 'each';
-    $('#wbAR').value = inputs?.ar || 'auto';
+    restoreCanvas({ ratio: inputs?.ar, size: inputs?.size });
     $('#wbN').value = '1';
-    $('#wbExtra').value = '';
+    $('#wbExtra').value = inputs?.extra || '';
     $('#wbNeutral').checked = !!r.neutral;
     $('#wbPrompt').value = r.orig || r.prompt || '';
-    W.dirty = !!$('#wbPrompt').value;
+    W.dirty = !!$('#wbPrompt').value && !r.stage && inputs?.nude !== true;
+    if (r.stage) {
+      $('#wbTwoStage').checked = true;
+      SV('wbTwoStage', true);
+    }
     SV('wbMode', W.mode);
     SV('wbPl', W.pl);
     SV('wbBm', W.bm);

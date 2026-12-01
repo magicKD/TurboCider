@@ -31,6 +31,7 @@ struct MiniAppManifest: Codable, Equatable, Sendable {
 struct MiniAppPackage: Identifiable, Sendable {
     static let sdkVersion = 1
     static let officialID = "org.turbocider.people-studio"
+    static let poseStudioID = "org.turbocider.pose-studio"
     static let maxExpandedBytes = 64 * 1024 * 1024
     private static let maxFileCount = 1024
     static let mimeTypes: [String: String] = [
@@ -46,6 +47,9 @@ struct MiniAppPackage: Identifiable, Sendable {
     let builtIn: Bool
     let archiveData: Data?
     var id: String { manifest.id }
+    var isPeopleStudio: Bool { builtIn && id == Self.officialID }
+    var isPoseStudio: Bool { builtIn && id == Self.poseStudioID }
+    var icon: String { isPoseStudio ? "figure.stand" : isPeopleStudio ? "person.crop.rectangle" : "app" }
 
     init(source: URL, builtIn: Bool = false) throws {
         let access = source.startAccessingSecurityScopedResource()
@@ -78,7 +82,8 @@ struct MiniAppPackage: Identifiable, Sendable {
               (manifest.description?.count ?? 0) <= 240,
               Set(manifest.permissions).count == manifest.permissions.count,
               Self.validPath(manifest.entry), (manifest.entry as NSString).pathExtension == "html", entries[manifest.entry] != nil,
-              builtIn ? manifest.id == Self.officialID : !manifest.id.hasPrefix("org.turbocider.") && manifest.id != "org.turbocider" else {
+              builtIn ? [Self.officialID, Self.poseStudioID].contains(manifest.id) :
+                !manifest.id.hasPrefix("org.turbocider.") && manifest.id != "org.turbocider" else {
             throw Self.invalid("应用清单的 ID、版本、权限或入口无效。")
         }
         var hasher = SHA256()

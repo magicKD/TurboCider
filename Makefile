@@ -408,3 +408,12 @@ test-mini-apps:
 		"$(PYTHON)" tools/mini-apps/pack.py examples/mini-apps/image-sample "$$work/image-sample.tcapp"; \
 		"$${TURBOCIDER_BUILD_OUTPUT_DIR:-$${TURBOCIDER_NATIVE_OUT:-build/native}}/turbocider-mini-app-tests" \
 			assets/mini-apps/people-studio "$$work/image-sample.tcapp"
+
+.PHONY: test-pose-studio test-pose-studio-ui
+test-pose-studio:
+	@TURBOCIDER_APP_TARGETS=pose-studio bash tools/native/build_app.sh
+	@"$${TURBOCIDER_BUILD_OUTPUT_DIR:-$${TURBOCIDER_NATIVE_OUT:-build/native}}/turbocider-pose-studio-tests" \
+		assets/mini-apps/pose-studio assets/mini-apps/people-studio
+
+test-pose-studio-ui:
+	@node --test tests/integration/pose_studio_browser.cjs

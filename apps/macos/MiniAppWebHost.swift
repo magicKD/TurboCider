@@ -19,14 +19,22 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     private weak var runtime: MiniAppRuntime?
     private weak var activeView: WKWebView?
     private var storageScript: WKUserScript?
-    private var materialTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var resourceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private static let channel = "turbocider"
-    private static let policy = [
-        "default-src 'none'", "script-src tcapp:", "style-src tcapp: 'unsafe-inline'",
-        "img-src tcapp: blob: data:", "font-src tcapp:", "connect-src tcapp:",
-        "media-src tcapp: blob:", "frame-src 'none'", "form-action 'none'",
-        "worker-src 'none'", "object-src 'none'", "base-uri 'none'"
-    ].joined(separator: "; ")
+    func contentPolicy(path: String) -> String {
+        let origin = "tcapp://\(package.id)/"
+        let mounted = package.isPeopleStudio && path.hasPrefix(PoseStudioAssets.editorPrefix)
+        let prefix = mounted ? PoseStudioAssets.editorPrefix : ""
+        let workerPaths = PoseStudioAssets.workerScripts.map { prefix + $0 }
+        let workers = package.isPoseStudio || mounted ? workerPaths.map { origin + $0 }.joined(separator: " ") : "'none'"
+        let connections = (package.isPoseStudio || mounted) && workerPaths.contains(path) ? origin + prefix + PoseStudioAssets.rigPath : "tcapp:"
+        return [
+            "default-src 'none'", "script-src tcapp:", "style-src tcapp: 'unsafe-inline'",
+            "img-src tcapp: blob: data:", "font-src tcapp:", "connect-src \(connections)",
+            "media-src tcapp: blob:", "frame-src 'none'", "form-action 'none'",
+            "worker-src \(workers)", "object-src 'none'", "base-uri 'none'"
+        ].joined(separator: "; ")
+    }
     private static let blockNetwork = """
     [
       {"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},
@@ -164,8 +172,8 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     }
 
     func disconnect(_ webView: WKWebView) {
-        materialTasks.values.forEach { $0.cancel() }
-        materialTasks.removeAll()
+        resourceTasks.values.forEach { $0.cancel() }
+        resourceTasks.removeAll()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.channel)
         webView.stopLoading()
         webView.uiDelegate = nil
@@ -211,14 +219,27 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
             task.didFailWithError(URLError(.unsupportedURL)); return
         }
         let path = String(url.path.dropFirst())
-        if path.hasPrefix("_materials/"), package.builtIn, let runtime {
+        let mounted = package.isPeopleStudio && path.hasPrefix(PoseStudioAssets.editorPrefix)
+        let resourcePath = mounted ? String(path.dropFirst(PoseStudioAssets.editorPrefix.count)) : path
+        let rig = (package.isPoseStudio || mounted) && resourcePath == PoseStudioAssets.rigPath
+        if (path.hasPrefix("_materials/") && package.isPeopleStudio || rig), let runtime {
             let key = ObjectIdentifier(task as AnyObject)
-            let token = String(path.dropFirst("_materials/".count))
             let package = self.package
-            materialTasks[key] = Task { [weak self] in
-                let resource = try? await runtime.materialResource(token, app: package)
-                guard let self, self.materialTasks.removeValue(forKey: key) != nil, !Task.isCancelled else { return }
-                self.serve(task, url: url, body: resource?.data, mime: resource?.mime)
+            resourceTasks[key] = Task { [weak self] in
+                let body: Data?
+                let mime: String?
+                if rig {
+                    let file = try? await runtime.poseStudioRig(app: package)
+                    body = file.flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+                    mime = "application/octet-stream"
+                } else {
+                    let token = String(path.dropFirst("_materials/".count))
+                    let resource = try? await runtime.materialResource(token, app: package)
+                    body = resource?.data
+                    mime = resource?.mime
+                }
+                guard let self, self.resourceTasks.removeValue(forKey: key) != nil, !Task.isCancelled else { return }
+                self.serve(task, url: url, body: body, mime: mime)
             }
             return
         }
@@ -228,8 +249,9 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
            let (file, type) = try? runtime?.mediaFile(id, package: package) {
             body = try? Data(contentsOf: file, options: .mappedIfSafe)
             mime = type
-        } else if MiniAppPackage.validPath(path) {
-            body = package.files[path]
+        } else if MiniAppPackage.validPath(resourcePath) {
+            let resources = mounted ? runtime?.package(MiniAppPackage.poseStudioID) : package
+            body = resources?.files[resourcePath]
             mime = MiniAppPackage.mimeTypes[(path as NSString).pathExtension.lowercased()]
         }
         serve(task, url: url, body: body, mime: mime)
@@ -237,7 +259,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
 
     private func serve(_ task: any WKURLSchemeTask, url: URL, body: Data?, mime: String?) {
         let contentType = mime ?? "text/plain"
-        let headers = ["Content-Type": contentType, "Content-Security-Policy": Self.policy,
+        let headers = ["Content-Type": contentType, "Content-Security-Policy": contentPolicy(path: String(url.path.dropFirst())),
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
             "Access-Control-Allow-Origin": "*"]
         guard let response = HTTPURLResponse(url: url, statusCode: body != nil ? 200 : 404, httpVersion: "HTTP/1.1", headerFields: headers) else {
@@ -249,7 +271,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
-        materialTasks.removeValue(forKey: ObjectIdentifier(task as AnyObject))?.cancel()
+        resourceTasks.removeValue(forKey: ObjectIdentifier(task as AnyObject))?.cancel()
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
@@ -294,7 +316,7 @@ struct ApplicationsView<NativeTools: View>: View {
             if let selected, let package = runtime.package(selected) {
                 HStack {
                     back { self.selected = nil }
-                    Label(package.manifest.name, systemImage: package.builtIn ? "person.crop.rectangle" : "app")
+                    Label(package.manifest.name, systemImage: package.icon)
                         .font(.headline)
                     Spacer()
                     if package.builtIn {
@@ -338,7 +360,7 @@ struct ApplicationsView<NativeTools: View>: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16)], alignment: .leading, spacing: 16) {
                     ForEach(runtime.packages) { package in
                         tile(title: package.manifest.name, detail: package.manifest.description ?? "版本 \(package.manifest.version)",
-                             icon: package.builtIn ? "person.crop.rectangle" : "app", subtitle: package.builtIn ? "官方" : "社区") {
+                             icon: package.icon, subtitle: package.builtIn ? "官方" : "社区") {
                             selected = package.id
                         }.contextMenu {
                             if !package.builtIn { Button("卸载应用…", role: .destructive) { uninstall(package) } }

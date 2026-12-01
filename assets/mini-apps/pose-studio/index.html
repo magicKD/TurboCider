@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>姿势工作室</title>
+  <!-- turbocider-web-host -->
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="studio.css">
+  <script type="module" src="studio.mjs"></script>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="brand">
+      <a class="tc-web-back" href="/#apps" aria-label="返回 TurboCider 应用页" title="返回 TurboCider 应用页" hidden>←</a>
+      <button class="quiet" id="return-to-people" type="button" hidden>返回人物工作室</button>
+      <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div><h1>姿势工作室</h1><p>3D 人偶与镜头</p></div>
+    </div>
+    <div class="header-actions">
+      <select id="appearance" aria-label="外观" title="切换外观">
+        <option value="system">跟随系统</option>
+        <option value="light">浅色</option>
+        <option value="dark">深色</option>
+      </select>
+      <button type="button" class="quiet" id="open-project">打开姿势</button>
+      <button type="button" class="quiet needs-rig" id="save-project" disabled>保存姿势</button>
+      <button type="button" class="primary needs-rig" id="apply-project" hidden disabled>保存并返回</button>
+      <button type="button" class="primary needs-rig" id="export-png" disabled>导出 PNG</button>
+    </div>
+  </header>
+
+  <section class="workspace" aria-label="姿势工作室">
+    <main class="stage" aria-label="人偶视口">
+      <div class="view" id="view" data-ready="false">
+        <canvas id="rig-canvas" aria-label="交互式 3D 人偶"></canvas>
+        <div class="view-tools needs-rig-group" aria-label="视口工具">
+          <div class="segments" aria-label="编辑工具">
+            <button class="tool needs-rig" type="button" data-tool="ik" aria-pressed="true" title="拖动手脚控制点" disabled>拖摆</button>
+            <button class="tool needs-rig" type="button" data-tool="fk" aria-pressed="false" title="选择关节并旋转" disabled>关节</button>
+          </div>
+          <div class="segments" aria-label="历史">
+            <button class="tool square" type="button" id="undo" aria-label="撤销" title="撤销 (⌘Z)" disabled>↶</button>
+            <button class="tool square" type="button" id="redo" aria-label="重做" title="重做 (⇧⌘Z)" disabled>↷</button>
+          </div>
+          <button class="tool needs-rig" type="button" id="capture-preview" aria-pressed="false" disabled>出图预览</button>
+        </div>
+        <div class="view-caption" aria-live="polite">
+          <span class="status-dot"></span><span id="view-mode">观察相机</span>
+        </div>
+
+        <div class="empty-view" id="empty-view">
+          <div class="empty-card">
+            <div class="orbit-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+            <h2>载入你的人偶</h2>
+            <p id="rig-message">下载一次 MakeHuman 人偶资产，之后就能离线摆姿势、设计镜头和导出。</p>
+            <button class="primary" type="button" id="rig-action" disabled>下载人偶 · 36 MiB</button>
+            <progress id="rig-progress" hidden max="100" value="0" aria-label="人偶下载进度"></progress>
+          </div>
+        </div>
+        <div id="preview-layer" class="preview-layer" hidden>
+          <img id="preview-image" alt="出图相机捕获预览">
+        </div>
+        <div class="view-footer">
+          <span id="selection-label">人偶</span>
+          <span id="view-hint">拖动手脚摆姿势 · 右键环绕 · 滚轮缩放</span>
+        </div>
+      </div>
+
+      <div class="preset-tray">
+        <span class="tray-label">姿势预设</span>
+        <div class="preset-list" aria-label="姿势预设">
+          <button class="needs-rig preset" type="button" data-pose="neutral" aria-pressed="true" disabled>自然站立</button>
+          <button class="needs-rig preset" type="button" data-pose="wave" aria-pressed="false" disabled>挥手</button>
+          <button class="needs-rig preset" type="button" data-pose="stride" aria-pressed="false" disabled>迈步</button>
+          <button class="needs-rig preset" type="button" data-pose="seat" aria-pressed="false" disabled>坐姿</button>
+        </div>
+      </div>
+    </main>
+
+    <aside class="inspector" aria-label="设置">
+      <div class="tab-list" role="tablist" aria-label="设置分类">
+        <button type="button" role="tab" class="tab" id="tab-body" aria-selected="true" aria-controls="panel-body" data-tab="body">人偶</button>
+        <button type="button" role="tab" class="tab" id="tab-camera" aria-selected="false" aria-controls="panel-camera" data-tab="camera" tabindex="-1">镜头</button>
+        <button type="button" role="tab" class="tab" id="tab-generate" aria-selected="false" aria-controls="panel-generate" data-tab="generate" tabindex="-1">生成</button>
+      </div>
+
+      <section class="panel" id="panel-body" role="tabpanel" aria-labelledby="tab-body">
+        <div class="section">
+          <div class="section-title"><h2>体型</h2><button class="text-button needs-rig" type="button" id="reset-shape" disabled>重置</button></div>
+          <div id="shape-fields" class="sliders"></div>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><h2>关节旋转</h2></div>
+          <label class="stacked">关节
+            <select class="needs-rig" id="joint" disabled><option value="">选择关节</option></select>
+          </label>
+          <div id="joint-fields" class="sliders"></div>
+        </div>
+
+        <div class="section hands">
+          <div class="section-title"><h2>手势</h2></div>
+          <label class="stacked">左手 <select class="needs-rig" id="left-hand" disabled><option value="">选择手势</option></select></label>
+          <label class="stacked">右手 <select class="needs-rig" id="right-hand" disabled><option value="">选择手势</option></select></label>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-camera" role="tabpanel" aria-labelledby="tab-camera" hidden>
+        <div class="section">
+          <div class="section-title"><h2>出图相机</h2></div>
+          <div class="camera-views" aria-label="换一个视角">
+            <button class="needs-rig" type="button" data-yaw="0" disabled>正面</button>
+            <button class="needs-rig" type="button" data-yaw="45" disabled>斜侧</button>
+            <button class="needs-rig" type="button" data-yaw="90" disabled>侧面</button>
+          </div>
+          <div id="camera-fields" class="sliders"></div>
+          <div class="split-buttons">
+            <button class="needs-rig" type="button" id="fit-camera" disabled>自动取景</button>
+            <button class="needs-rig" type="button" id="align-camera" disabled>采用观察视角</button>
+          </div>
+          <label class="toggle"><input class="needs-rig" id="show-frame" type="checkbox" checked disabled> 显示取景框</label>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><h2>灯光</h2></div>
+          <label class="stacked">光型
+            <select class="needs-rig" id="lighting" disabled>
+              <option value="studio">柔光棚</option>
+              <option value="flat">均匀光</option>
+              <option value="side">侧光</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><h2>PNG 设置</h2></div>
+          <div class="two-fields">
+            <label class="stacked">画幅
+              <select id="aspect"><option value="1:1">1∶1</option><option value="2:3">2∶3</option><option value="3:2">3∶2</option></select>
+            </label>
+            <label class="stacked">长边
+              <select id="resolution"><option value="512">512 px</option><option value="1024" selected>1024 px</option><option value="1536">1536 px</option><option value="2048">2048 px</option></select>
+            </label>
+          </div>
+          <label class="toggle"><input id="transparent" type="checkbox"> 透明背景</label>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-generate" role="tabpanel" aria-labelledby="tab-generate" hidden>
+        <div class="section">
+          <div class="section-title"><h2>应用到角色</h2><button class="text-button" type="button" id="refresh-engine">刷新</button></div>
+          <p class="panel-copy">保留参考角色的外观，把当前人偶的姿势应用到角色图。</p>
+          <button type="button" id="pick-character" class="character-drop">
+            <img id="character-image" alt="角色参考图" hidden>
+            <span id="character-label">选择角色图片</span>
+          </button>
+          <div class="generation-field">
+            <div class="generation-size-header">
+              <span id="generation-size-label">生成画幅</span>
+              <button type="button" id="fit-generation" class="text-button needs-rig" disabled>自动取景</button>
+            </div>
+            <div class="generation-sizes" id="generation-sizes" role="group" aria-labelledby="generation-size-label"></div>
+          </div>
+          <label class="stacked optional-prompt">补充要求
+            <textarea id="prompt" rows="2" maxlength="500" placeholder="例如保留原服装与背景"></textarea>
+          </label>
+          <div class="component-row"><span>Qwen Image 2.1 Turbo INT8</span><span id="engine-status" class="indicator">检查中</span></div>
+          <div class="component-row"><span>PoseStudio V3</span><span id="adapter-status" class="indicator">未安装</span></div>
+          <button type="button" class="secondary" id="adapter-action" disabled>下载 V3 · 152 MiB</button>
+          <progress id="adapter-progress" hidden max="100" value="0" aria-label="V3 下载进度"></progress>
+          <p class="panel-copy inline-note" id="generate-hint">Turbo 原生 8 步。</p>
+          <button type="button" class="primary wide" id="generate" disabled>生成角色图</button>
+        </div>
+        <div id="job-panel" class="section" hidden aria-live="polite">
+          <div class="section-title"><h2>结果</h2><button type="button" class="text-button" id="cancel-job" hidden>取消任务</button></div>
+          <progress id="job-progress" max="100" value="0" aria-label="生成进度"></progress>
+          <p id="job-phase" class="panel-copy"></p>
+          <img id="job-image" class="result-image" alt="应用姿势后的角色图" hidden>
+          <button id="save-result" type="button" class="secondary" hidden>保存结果</button>
+        </div>
+      </section>
+    </aside>
+  </section>
+  <footer class="status-bar">
+    <span id="asset-badge">人偶资产未安装</span><span id="dimensions">PNG · 1024 × 1024</span>
+    <span id="status" role="status" aria-live="polite"></span>
+  </footer>
+  <input id="project-file" type="file" accept=".json,application/json" hidden>
+  <input id="character-file" type="file" accept="image/*" hidden>
+</body>
+</html>

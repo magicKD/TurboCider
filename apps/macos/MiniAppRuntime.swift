@@ -29,6 +29,8 @@ struct MiniAppReference: Codable, Sendable {
 }
 
 struct MiniAppShot: Codable, Sendable {
+    static let maximumPeopleCanvasPixels = 768 * 1536
+    private static let maximumStreamedCanvasPixels = 768 * 512
     struct Adapter: Codable, Sendable {
         let id: String
         let strength: Double?
@@ -38,20 +40,29 @@ struct MiniAppShot: Codable, Sendable {
     let width: Int?
     let height: Int?
     let matchReferenceAspect: Bool?
+    let canvasScale: Double?
     let referencePixelBudget: Int?
     let seed: Int?
     let adapters: [Adapter]?
     let label: String?
     let context: String?
+    let fastDecode: Bool?
 
     func native(model: String, variant: String?, steps: Int, output: URL,
                 assets: [StudioAsset], loras: [NativeLoRA], supportsWeightStreaming: Bool = false,
-                workbenchModel: Bool = false) throws -> NativeRequest {
+                workbenchModel: Bool = false, peopleCanvas: Bool = false) throws -> NativeRequest {
         let qwen = model == Qwen21Installation.modelID
-        let matched = matchReferenceAspect == true && !(qwen && !loras.isEmpty) ? matchedCanvas(assets) : nil
+        let canMatch = matchReferenceAspect == true && (!(qwen && !loras.isEmpty) ||
+            (peopleCanvas && variant == Qwen21Installation.turboID))
+        let scale = canvasScale ?? 1
+        guard canvasScale == nil || (peopleCanvas && matchReferenceAspect == true && [1, 1.5, 2].contains(scale)) else {
+            throw MiniAppRuntime.Failure("invalidRequest", "自动尺寸仅支持 1×、1.5× 或 2×。")
+        }
+        let matched = canMatch ? matchedCanvas(assets, scale: scale) : nil
         let width = self.width ?? matched?.width ?? 512, height = self.height ?? matched?.height ?? 512
-        let minimumDimension = matchReferenceAspect == true ? 64 : 256
-        let maximumPixels = referencePixelBudget == nil ? 1_048_576 : 768 * 512
+        let minimumDimension = matchReferenceAspect == true || peopleCanvas ? 64 : 256
+        let maximumPixels = peopleCanvas ? Self.maximumPeopleCanvasPixels :
+            (referencePixelBudget == nil ? 1_048_576 : Self.maximumStreamedCanvasPixels)
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, prompt.utf8.count <= 12_000, !prompt.contains("\0"),
               references.count == assets.count, references.count <= 10, (label?.count ?? 0) <= 160, (context?.utf8.count ?? 0) <= 8_192,
@@ -76,7 +87,10 @@ struct MiniAppShot: Codable, Sendable {
         request.inputs = assets.map { NativeInput(kind: "image", role: "reference", path: $0.path) }
         request.width = width; request.height = height; request.steps = steps
         request.seed = seed ?? Int.random(in: 0...Int(Int32.max))
-        request.residency = referencePixelBudget != nil && supportsWeightStreaming && loras.isEmpty ? "streamed" : "component_staged"
+        let streamingCanvas = width * height <= Self.maximumStreamedCanvasPixels &&
+            (!assets.isEmpty || (width <= 512 && height <= 512))
+        request.residency = referencePixelBudget != nil && supportsWeightStreaming && loras.isEmpty && streamingCanvas
+            ? "streamed" : "component_staged"
         if qwen {
             if !workbenchModel || variant != Qwen21Installation.modelID { request.allow_approximation = true }
             request.qwen21_reference_pixel_budget = assets.isEmpty ? nil : referencePixelBudget
@@ -89,16 +103,15 @@ struct MiniAppShot: Codable, Sendable {
         return request
     }
 
-    private func matchedCanvas(_ assets: [StudioAsset]) -> EditingCanvasDimensions? {
+    private func matchedCanvas(_ assets: [StudioAsset], scale: Double) -> EditingCanvasDimensions? {
         let index = references.firstIndex { $0.role == .person } ??
             references.firstIndex { $0.role == .pose || $0.role == .depth } ?? 0
-        guard assets.indices.contains(index) else { return nil }
-        let source = assets[index].originalImage
-        guard source.width > 0, source.height > 0 else { return nil }
-        let dimensions = EditingCanvasDimensions(width: source.width, height: source.height)
-        let area = Double(source.width) * Double(source.height)
-        let scale = min(2048 / Double(max(source.width, source.height)), sqrt(Double(512 * 512) / area))
-        let fitted = EditingCanvasSizing.alignedDimensions(dimensions, scale: scale, multiple: 32, shrinkOnly: false)
+        let source = assets.indices.contains(index) ? assets[index].originalImage : nil
+        let width = source?.width ?? 512, height = source?.height ?? 512
+        guard width > 0, height > 0 else { return nil }
+        let dimensions = EditingCanvasDimensions(width: width, height: height)
+        let fittedScale = min(2048 / Double(max(width, height)), 512 * scale / sqrt(Double(width) * Double(height)))
+        let fitted = EditingCanvasSizing.alignedDimensions(dimensions, scale: fittedScale, multiple: 32, shrinkOnly: false)
         return EditingCanvasDimensions(width: max(64, fitted.width), height: max(64, fitted.height))
     }
 }
@@ -132,6 +145,8 @@ final class MiniAppRuntime: ObservableObject {
         let engine: String?
         let workbenchInstallationID: String?
         let qwenOptimizationOverride: QwenOptimizationOverride?
+        let adultMode: Bool?
+        let requireConvRot: Bool?
         let shots: [MiniAppShot]
     }
     private struct QwenOptimizationOverride: Codable {
@@ -169,6 +184,7 @@ final class MiniAppRuntime: ObservableObject {
         let requestID: UUID
         let requestDigest: String
         let jobs: [NativeJob]
+        let peopleAdultMode: Bool?
         let created: Date
     }
     private struct IDRequest: Decodable { let id: UUID }
@@ -182,6 +198,7 @@ final class MiniAppRuntime: ObservableObject {
     @Published var message: String?
     private let root: URL
     private let peopleMaterials: PeopleStudioMaterials
+    private let poseAssets: PoseStudioAssets
     private var appsFolder: URL { root.appendingPathComponent("packages", isDirectory: true) }
     let store: NativeJobStore
     let studio: StudioState
@@ -195,15 +212,21 @@ final class MiniAppRuntime: ObservableObject {
     private var modelPreference: URL { root.appendingPathComponent("people-workbench-model.json") }
     private static let maxCommunityPackages = 32
 
-    init(store: NativeJobStore, studio: StudioState, builtIn: URL?, materials: PeopleStudioMaterials? = nil) {
+    init(store: NativeJobStore, studio: StudioState, builtIn: URL?, materials: PeopleStudioMaterials? = nil,
+         poseStudio: URL? = nil, poseAssets: PoseStudioAssets? = nil) {
         self.store = store
         self.studio = studio
         let miniAppRoot = store.directory.appendingPathComponent("mini-apps", isDirectory: true)
         self.root = miniAppRoot
         self.peopleMaterials = materials ?? PeopleStudioMaterials(root: miniAppRoot.appendingPathComponent("people-materials", isDirectory: true))
-        if let builtIn {
-            do { packages.append(try MiniAppPackage(source: builtIn, builtIn: true)) }
-            catch { message = "无法载入人物工作室。\(error.localizedDescription)" }
+        self.poseAssets = poseAssets ?? PoseStudioAssets(directory: miniAppRoot.appendingPathComponent("pose-studio-assets", isDirectory: true))
+        for (url, id, title) in [(builtIn, MiniAppPackage.officialID, "人物工作室"), (poseStudio, MiniAppPackage.poseStudioID, "姿势工作室")] {
+            guard let url else { continue }
+            do {
+                let app = try MiniAppPackage(source: url, builtIn: true)
+                guard app.id == id else { throw MiniAppPackage.invalid("内置应用 ID 与资源目录不匹配。") }
+                packages.append(app)
+            } catch { message = "无法载入\(title)。\(error.localizedDescription)" }
         }
         if let files = try? FileManager.default.contentsOfDirectory(at: appsFolder, includingPropertiesForKeys: nil) {
             var loaded = 0
@@ -257,7 +280,8 @@ final class MiniAppRuntime: ObservableObject {
         return [preferred, studio.draft.modelPaths[model]].compactMap { $0 } + registered
     }
 
-    private func installation(_ engine: String, workbenchInstallationID: String? = nil) throws -> (URL, model: String, variant: String?, steps: Int) {
+    private func installation(_ engine: String, workbenchInstallationID: String? = nil, poseStudio: Bool = false)
+        throws -> (URL, model: String, variant: String?, steps: Int) {
         let model: String
         let variant: String?
         let steps: Int
@@ -281,6 +305,10 @@ final class MiniAppRuntime: ObservableObject {
         let primary = variant == Qwen21Installation.turboID ? workbenchPreference.turboPath : nil
         let path = try candidateModelPaths(model, preferred: primary).first { path in
             guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else { return false }
+            if poseStudio && engine == Qwen21Installation.turboID {
+                return Self.workbenchQwenEngine(path) == engine &&
+                    Qwen21Installation.checkpointName(at: path) == "qwen_image_2.1_turbo_int8_convrot.safetensors"
+            }
             if model == Qwen21Installation.modelID {
                 guard Qwen21Installation.checkpointName(at: path) != nil else { return false }
                 return Qwen21Installation.isTurbo(at: path) == (variant == Qwen21Installation.turboID)
@@ -288,6 +316,9 @@ final class MiniAppRuntime: ObservableObject {
             return true
         }
         guard let path else {
+            if poseStudio && engine == Qwen21Installation.turboID {
+                throw Failure("modelMissing", "请在模型中心安装或登记完整的 Qwen Image 2.1 Turbo INT8 ConvRot。")
+            }
             let hint = engine == Qwen21Installation.turboID ? "也可以在人物工作室选择本机 Turbo 模型目录。" : ""
             throw Failure("modelMissing", "请先在「模型」中安装 \(engine)。" + hint)
         }
@@ -424,8 +455,9 @@ final class MiniAppRuntime: ObservableObject {
 
     private func resultAsset(id: UUID, scope: Scope) -> StudioAsset? {
         guard let job = store.jobs.first(where: { $0.id == id && scope.owns($0.miniAppOrigin) }), job.hasOutput else { return nil }
-        let output = URL(fileURLWithPath: job.request.output)
-        return StudioAsset(path: output.path, name: output.lastPathComponent, width: job.request.width, height: job.request.height)
+        let request = job.imagePublicationRequest
+        let output = URL(fileURLWithPath: request.output)
+        return StudioAsset(path: output.path, name: output.lastPathComponent, width: request.width, height: request.height)
     }
 
     private func asset(id: UUID, scope: Scope) throws -> StudioAsset {
@@ -509,6 +541,102 @@ final class MiniAppRuntime: ObservableObject {
         guard self.package(package.id)?.digest == package.digest else {
             throw Failure("appChanged", "应用包已变更，请重新打开。")
         }
+    }
+
+    func poseStudioRig(app: MiniAppPackage) async throws -> URL {
+        try requireCurrent(app)
+        guard app.isPoseStudio || (app.isPeopleStudio && package(MiniAppPackage.poseStudioID) != nil) else {
+            throw Failure("permissionDenied", "此资源由内置姿势工作室使用。")
+        }
+        guard let file = await poseAssets.rigFile() else { throw Failure("mediaNotFound", "请先下载人偶资产。") }
+        return file
+    }
+
+    private func poseAssetCall(_ method: String, payload: [String: Any], app: MiniAppPackage,
+                               scope: Scope, canManage: Bool) async throws -> Any {
+        guard app.isPoseStudio || app.isPeopleStudio else { throw Failure("permissionDenied", "此资源供内置工作室使用。") }
+        if method == "pose.assets.status" {
+            let statuses = await poseAssets.status().filter { app.isPeopleStudio || $0.key != "adultAdapter" }
+            let state = try JSONSerialization.jsonObject(with: JSONEncoder().encode(statuses))
+            var result: [String: Any] = ["assets": state, "canManage": canManage, "adapterID": PoseStudioAssets.adapterID]
+            if app.isPeopleStudio {
+                result["adultAdapterID"] = PoseStudioAssets.adultAdapterID
+                result["editorAvailable"] = package(MiniAppPackage.poseStudioID) != nil
+            }
+            return result
+        }
+        guard method == "pose.assets.download" || method == "pose.assets.cancel" else {
+            throw Failure("unknownMethod", "应用 SDK 没有此方法。")
+        }
+        guard canManage else { throw Failure("permissionDenied", "请在 Mac 或已授权的网页管理端下载资源。") }
+        guard let name = payload["asset"] as? String, let asset = PoseStudioAssets.Asset(rawValue: name) else {
+            throw Failure("invalidRequest", "资源名称无效。")
+        }
+        if asset == .adultAdapter {
+            guard app.isPeopleStudio, method == "pose.assets.cancel" || adultMode(in: scope) else {
+                throw Failure("permissionDenied", "请先在人物工作室打开 18+。")
+            }
+        }
+        if method == "pose.assets.download" { await poseAssets.start(asset) }
+        else { await poseAssets.cancel(asset) }
+        return true
+    }
+
+    private func adultMode(in scope: Scope) -> Bool {
+        (try? storage(StorageRequest(key: "peopleAdultMode", value: nil), scope: scope, write: false)) as? String == "true"
+    }
+
+    private func linkedPoseProject(_ method: String, payload: [String: Any], app: MiniAppPackage, scope: Scope) throws -> Any {
+        guard app.isPeopleStudio, package(MiniAppPackage.poseStudioID) != nil else {
+            throw Failure("permissionDenied", "请从人物工作室的姿势栏打开编辑器。")
+        }
+        let id = try decode(IDRequest.self, payload).id
+        let image = try asset(id: id, scope: scope)
+        let directory = dataDirectory(scope).appendingPathComponent("pose-projects", isDirectory: true)
+        let file = directory.appendingPathComponent(id.uuidString + ".json")
+        let limit = 128 * 1024
+        if method == "pose.project.saveReference" {
+            try authorize(.importMedia, app)
+            guard try records(scope)[id] != nil, URL(fileURLWithPath: image.path).pathExtension.lowercased() == "png",
+                  let project = payload["project"] as? String, project.utf8.count <= limit,
+                  let content = try JSONSerialization.jsonObject(with: Data(project.utf8)) as? [String: Any],
+                  content["kind"] as? String == "turbocider.pose-studio", content["schemaVersion"] as? Int == 1,
+                  content["pose"] is [String: Any] else {
+                throw Failure("invalidRequest", "保存姿势需要属于当前工作台的 PNG 和有效的人偶工程。")
+            }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data(project.utf8).write(to: file, options: .atomic)
+            return descriptor(image, id: id, scope: scope)
+        }
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, (1...limit).contains(size),
+              let project = try? String(contentsOf: file, encoding: .utf8) else {
+            throw Failure("mediaNotFound", "这张参考图没有可编辑的人偶工程。")
+        }
+        return ["image": descriptor(image, id: id, scope: scope), "project": project]
+    }
+
+    private func openPoseProject(app: MiniAppPackage, device: UUID?) async throws -> Any {
+        guard (app.isPoseStudio || (app.isPeopleStudio && package(MiniAppPackage.poseStudioID) != nil)), device == nil else {
+            throw Failure("permissionDenied", "请使用当前设备的姿势文件选择器。")
+        }
+        try authorize(.importMedia, app)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.title = "打开姿势"
+        guard try await runPanel(panel), let source = panel.url else { return NSNull() }
+        let file = source.resolvingSymlinksInPath()
+        let meta = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard meta.isRegularFile == true, let size = meta.fileSize, size > 0, size <= 512 * 1024 else {
+            throw Failure("invalidRequest", "请选择不超过 512 KiB 的姿势 JSON。")
+        }
+        let reader = try FileHandle(forReadingFrom: file)
+        defer { try? reader.close() }
+        guard let data = try reader.read(upToCount: 512 * 1024 + 1), data.count <= 512 * 1024,
+              let text = String(data: data, encoding: .utf8) else {
+            throw Failure("invalidRequest", "无法读取姿势 JSON。")
+        }
+        return ["name": source.lastPathComponent, "text": text]
     }
 
     private func runPanel(_ panel: NSSavePanel) async throws -> Bool {
@@ -600,6 +728,10 @@ final class MiniAppRuntime: ObservableObject {
             "prompt": job.request.prompt, "referenceIDs": origin.references.map(\.uuidString),
             "dependencies": (origin.dependencies ?? []).map(\.uuidString)]
         if let context = origin.context { info["context"] = context }
+        if origin.exportSize != nil {
+            info["renderWidth"] = job.request.width
+            info["renderHeight"] = job.request.height
+        }
         if let budget = job.request.qwen21_reference_pixel_budget {
             info["referencePixelBudget"] = budget
             if let data = job.resultJSON?.data(using: .utf8),
@@ -669,15 +801,22 @@ final class MiniAppRuntime: ObservableObject {
             throw Failure("permissionDenied", "请使用此浏览器的文件操作，或在 Mac 上管理模型与素材库。")
         }
         if ["adapters.list", "workflow.plan"].contains(method), payload["workbenchInstallationID"] != nil,
-           !app.builtIn || device != nil {
+           !app.isPeopleStudio || device != nil {
             throw Failure("permissionDenied", "请在 Mac 上的人物工作室中选择模型。")
         }
         if method == "models.qwenOptimization" || (method == "workflow.plan" && payload["qwenOptimizationOverride"] != nil) {
-            guard app.builtIn, device == nil else {
+            guard app.isPeopleStudio, device == nil else {
                 throw Failure("permissionDenied", "请在 Mac 上的人物工作室中配置本机 Qwen。")
             }
         }
         if method.hasPrefix("materials.") { return try await materialCall(method, payload: payload, app: app, scope: scope) }
+        if method.hasPrefix("pose.assets.") {
+            return try await poseAssetCall(method, payload: payload, app: app, scope: scope, canManage: device == nil || managesHost)
+        }
+        if ["pose.project.saveReference", "pose.project.reference"].contains(method) {
+            return try linkedPoseProject(method, payload: payload, app: app, scope: scope)
+        }
+        if method == "pose.project.open" { return try await openPoseProject(app: app, device: device) }
         switch method {
         case "handshake":
             return ["sdkVersion": MiniAppPackage.sdkVersion, "appID": app.id, "appVersion": app.manifest.version,
@@ -718,11 +857,12 @@ final class MiniAppRuntime: ObservableObject {
             return try await save(data, name: name)
         case "models.list":
             try authorize(.generate, app)
+            let convRot = app.isPoseStudio || (app.isPeopleStudio && payload["requireConvRot"] as? Bool == true)
             return [Qwen21Installation.turboID, Qwen21Installation.modelID, "flux2-klein-4b", "z-image-turbo"].map {
-                ["id": $0, "installed": (try? installation($0)) != nil] as [String: Any]
+                ["id": $0, "installed": (try? installation($0, poseStudio: convRot)) != nil] as [String: Any]
             }
         case "models.workbenchChoices", "models.selectWorkbench", "models.chooseTurbo":
-            guard app.builtIn, device == nil else { throw Failure("permissionDenied", "请在 Mac 上的人物工作室中选择模型。") }
+            guard app.isPeopleStudio, device == nil else { throw Failure("permissionDenied", "请在 Mac 上的人物工作室中选择模型。") }
             if method == "models.chooseTurbo" { return try await chooseTurboModel() }
             if method == "models.selectWorkbench" {
                 guard let id = payload["id"] as? String else { throw Failure("invalidRequest", "缺少要选择的模型。") }
@@ -751,7 +891,8 @@ final class MiniAppRuntime: ObservableObject {
         case "adapters.list":
             try authorize(.adapters, app)
             let selection = try installation(payload["engine"] as? String ?? Qwen21Installation.turboID,
-                                             workbenchInstallationID: payload["workbenchInstallationID"] as? String)
+                                             workbenchInstallationID: payload["workbenchInstallationID"] as? String,
+                                             poseStudio: app.isPoseStudio)
             return try compatibleAdapters(model: selection.model, path: selection.0).map {
                 ["id": $0.id, "name": $0.name, "strength": $0.defaultStrength ?? 1.0] as [String: Any]
             }
@@ -803,6 +944,31 @@ final class MiniAppRuntime: ObservableObject {
         return true
     }
 
+    private func validatePeopleAdapters(_ input: PrepareRequest, scope: Scope) throws -> Bool? {
+        let poseShots = input.shots.map { shot in shot.references.contains { $0.role == .pose || $0.role == .depth } }
+        let needsAdultPreference = poseShots.contains(false)
+        let adult = needsAdultPreference && adultMode(in: scope)
+        if needsAdultPreference, (input.adultMode == true) != adult {
+            throw Failure("adultModeChanged", "18+ 设置已变更，请重新生成。")
+        }
+        for (shot, pose) in zip(input.shots, poseShots) {
+            let adapters = (shot.adapters ?? []).map(\.id)
+            guard adapters.count <= 1 else { throw Failure("invalidAdapter", "人物工作室每次生成最多使用一个 LoRA。") }
+            if pose {
+                guard adapters == [PoseStudioAssets.adapterID] else {
+                    throw Failure("poseAdapterRequired", "姿势任务需要使用 PoseStudio V3 LoRA。")
+                }
+            } else if adult {
+                guard adapters == [PoseStudioAssets.adultAdapterID] else {
+                    throw Failure("adultAdapterRequired", "已开启 18+，请使用 18+ LoRA。")
+                }
+            } else if !adapters.isEmpty {
+                throw Failure("invalidAdapter", "关闭 18+ 时，人物与服饰任务使用基础模型。")
+            }
+        }
+        return needsAdultPreference ? adult : nil
+    }
+
     private func prepare(_ input: PrepareRequest, app: MiniAppPackage, scope: Scope) async throws -> [String: Any] {
         guard (1...12).contains(input.shots.count), MiniAppPackage.validPath(input.workflow),
               !input.workflow.contains("/"), input.workflow.utf8.count <= 80,
@@ -822,7 +988,17 @@ final class MiniAppRuntime: ObservableObject {
             return preview(app: app, scope: scope, requestID: input.requestID, requestDigest: requestDigest,
                            jobs: submitted, estimates: submitted.map { _ in [:] })
         }
-        let selection = try installation(input.engine ?? Qwen21Installation.turboID, workbenchInstallationID: input.workbenchInstallationID)
+        let peopleAdultMode = app.isPeopleStudio ? try validatePeopleAdapters(input, scope: scope) : nil
+        let requestsAdapters = input.shots.contains { !($0.adapters ?? []).isEmpty }
+        let managed = app.isPeopleStudio && (input.requireConvRot == true || requestsAdapters)
+        let selection = try installation(input.engine ?? Qwen21Installation.turboID,
+                                         workbenchInstallationID: input.workbenchInstallationID, poseStudio: app.isPoseStudio || managed)
+        if managed {
+            guard selection.variant == Qwen21Installation.turboID,
+                  Qwen21Installation.checkpointName(at: selection.0.path) == "qwen_image_2.1_turbo_int8_convrot.safetensors" else {
+                throw Failure("unsupportedModel", "姿势与 18+ LoRA 使用 Qwen Image 2.1 Turbo INT8 ConvRot。")
+            }
+        }
         let supportsWeightStreaming = selection.variant == Qwen21Installation.turboID && Self.hasConvRotSources(selection.0)
         let workbenchModel = input.workbenchInstallationID != nil
         let exactBaseQwen = workbenchModel && selection.variant == Qwen21Installation.modelID
@@ -833,9 +1009,10 @@ final class MiniAppRuntime: ObservableObject {
         let inherited = qwenWorkbench ? studio.qwenEditOptimization(for: selection.0.path) : nil
         let optimization = try input.qwenOptimizationOverride?.apply(to: inherited ?? QwenEditOptimization()) ?? inherited
         let referenceLimit = workbenchModel && selection.model == "flux2-klein-4b" ? 8 : 10
-        let requestsAdapters = input.shots.contains { !($0.adapters ?? []).isEmpty }
         if requestsAdapters { try authorize(.adapters, app) }
         let registered = requestsAdapters ? try compatibleAdapters(model: selection.model, path: selection.0) : []
+        let tinyPath = app.isPeopleStudio && selection.model == Qwen21Installation.modelID && input.shots.contains { $0.fastDecode == true }
+            ? tinyVAEPath(installation: selection.0) : nil
         var jobs: [NativeJob] = []
         var estimates: [[String: Int]] = []
         var optimizationNotes: [[String]] = []
@@ -851,11 +1028,15 @@ final class MiniAppRuntime: ObservableObject {
                 switch (reference.mediaID, reference.shotIndex) {
                 case (let id?, nil):
                     bound = try asset(id: id, scope: scope)
+                    if app.isPeopleStudio && resultAsset(id: id, scope: scope) != nil && !dependencies.contains(id) {
+                        dependencies.append(id)
+                    }
                     references.append(id)
                 case (nil, let index?) where jobs.indices.contains(index):
                     let parent = jobs[index]
-                    let output = URL(fileURLWithPath: parent.request.output)
-                    bound = StudioAsset(path: output.path, name: output.lastPathComponent, width: parent.request.width, height: parent.request.height)
+                    let published = parent.imagePublicationRequest
+                    let output = URL(fileURLWithPath: published.output)
+                    bound = StudioAsset(path: output.path, name: output.lastPathComponent, width: published.width, height: published.height)
                     if !dependencies.contains(parent.id) { dependencies.append(parent.id) }
                     references.append(parent.id)
                 default:
@@ -871,6 +1052,10 @@ final class MiniAppRuntime: ObservableObject {
             var adapterPaths: [NativeLoRA] = []
             for adapter in adapters {
                 guard let item = registered.first(where: { $0.id == adapter.id }) else {
+                    if app.isPeopleStudio {
+                        let name = adapter.id == PoseStudioAssets.adapterID ? "PoseStudio V3 LoRA" : "18+ LoRA"
+                        throw Failure("missingAdapter", "请在人物工作室下载 \(name) 后重新生成。")
+                    }
                     throw Failure("invalidAdapter", "适配器未登记或与当前模型不兼容。")
                 }
                 let strength = adapter.strength ?? item.defaultStrength ?? 1
@@ -884,15 +1069,31 @@ final class MiniAppRuntime: ObservableObject {
             let output = store.directory.appendingPathComponent("outputs/\(id.uuidString).png")
             var candidate = try shot.native(model: selection.model, variant: selection.variant, steps: selection.steps,
                                            output: output, assets: assets, loras: adapterPaths,
-                                           supportsWeightStreaming: supportsWeightStreaming, workbenchModel: workbenchModel)
-            let notes = optimization.map {
+                                           supportsWeightStreaming: supportsWeightStreaming, workbenchModel: workbenchModel,
+                                           peopleCanvas: app.isPeopleStudio)
+            var notes = optimization.map {
                 Self.applyQwenEditOptimization($0, to: &candidate, installation: selection.0, assets: assets)
             } ?? []
+            if app.isPeopleStudio && shot.fastDecode == true {
+                if let tinyPath {
+                    candidate.tiny_vae = NativeTinyVAEConfig(path: tinyPath, encoder: "original", decoder: "tiny", preview: false, interval: 2)
+                    candidate.allow_approximation = true
+                    notes.append("首步预览使用 Tiny VAE 解码")
+                } else if selection.model == Qwen21Installation.modelID {
+                    notes.append("首步使用原版 VAE，可在模型中心安装 TAEQI2.1 加速")
+                }
+            }
             let memoryHint = exactBaseQwen && !assets.isEmpty
                 ? "普通 Qwen Image 2.1 BF16 的参考图任务超出本机内存预算。可在工作台切换到 FLUX.2 Klein 4B 或 Qwen Image 2.1 Turbo。" : nil
             let estimate: [String: Int]
+            let exportSize: EditingCanvasDimensions?
             do {
-                estimate = try await Self.preflight(candidate, installation: selection.0, memoryHint: memoryHint)
+                let planned = try await Self.preflightCanvas(candidate, installation: selection.0, memoryHint: memoryHint,
+                    allowResize: app.isPeopleStudio && selection.variant == Qwen21Installation.turboID && supportsWeightStreaming)
+                (candidate, estimate, exportSize) = planned
+                if let exportSize {
+                    notes.append("以 \(candidate.width)×\(candidate.height) 生成，再缩放至 \(exportSize.width)×\(exportSize.height)")
+                }
             } catch let error as Failure where !notes.isEmpty {
                 throw Failure(error.code, error.message + "\n本次预检：\(notes.joined(separator: "；"))。")
             }
@@ -903,12 +1104,41 @@ final class MiniAppRuntime: ObservableObject {
                                   miniAppOrigin: MiniAppJobOrigin(appID: app.id, appVersion: app.manifest.version, appName: app.manifest.name,
                                       workflow: input.workflow, requestID: input.requestID, requestDigest: requestDigest,
                                       label: shot.label, context: shot.context, references: references, dependencies: dependencies,
-                                      deviceID: scope.device),
+                                      deviceID: scope.device, exportSize: exportSize),
                                   inputAssets: assets.isEmpty ? nil : assets))
         }
         try requireCurrent(app)
         return preview(app: app, scope: scope, requestID: input.requestID, requestDigest: requestDigest,
-                       jobs: jobs, estimates: estimates, optimizationNotes: optimizationNotes)
+                       jobs: jobs, estimates: estimates, optimizationNotes: optimizationNotes, peopleAdultMode: peopleAdultMode)
+    }
+
+    private func tinyVAEPath(installation: URL) -> String? {
+        var draft = studio.draft
+        draft.modelID = Qwen21Installation.modelID
+        draft.modelPaths[draft.modelID] = installation.path
+        if let path = draft.resolvedTinyVAEPath, Qwen21Installation.isRegularFile(URL(fileURLWithPath: path)) { return path }
+        guard let asset = TinyVAEAsset.all.first(where: { $0.id == draft.tinyArchitecture }),
+              let installations = try? library().installations else { return nil }
+        return asset.installedPath(in: installations)
+    }
+
+    private nonisolated static func preflightCanvas(_ request: NativeRequest, installation: URL, memoryHint: String?,
+                                                     allowResize: Bool) async throws -> (NativeRequest, [String: Int], EditingCanvasDimensions?) {
+        do {
+            return (request, try await preflight(request, installation: installation, memoryHint: memoryHint), nil)
+        } catch let error as Failure where error.code == "memoryBudgetExceeded" && allowResize && request.width * request.height > 768 * 512 {
+            let target = EditingCanvasDimensions(width: request.width, height: request.height)
+            var render = request
+            for factor in [0.875, 0.75, 0.625, 0.5] {
+                let size = EditingCanvasSizing.alignedDimensions(target, scale: factor, multiple: 32, shrinkOnly: true)
+                render.width = max(64, size.width); render.height = max(64, size.height)
+                do {
+                    let estimate = try await preflight(render, installation: installation, memoryHint: memoryHint)
+                    return (render, estimate, target)
+                } catch let retry as Failure where retry.code == "memoryBudgetExceeded" { continue }
+            }
+            throw error
+        }
     }
 
     static func applyQwenEditOptimization(_ optimization: QwenEditOptimization, to request: inout NativeRequest,
@@ -992,18 +1222,21 @@ final class MiniAppRuntime: ObservableObject {
     }
 
     private func preview(app: MiniAppPackage, scope: Scope, requestID: UUID, requestDigest: String,
-                         jobs: [NativeJob], estimates: [[String: Int]], optimizationNotes: [[String]] = []) -> [String: Any] {
+                         jobs: [NativeJob], estimates: [[String: Int]], optimizationNotes: [[String]] = [],
+                         peopleAdultMode: Bool? = nil) -> [String: Any] {
         let now = Date()
         plans = plans.filter { now.timeIntervalSince($0.value.created) < 600 }
         let scoped = plans.filter { $0.value.scope == scope }.sorted { $0.value.created < $1.value.created }
         for (id, _) in scoped.prefix(max(0, scoped.count - 7)) { plans.removeValue(forKey: id) }
         let id = UUID()
-        plans[id] = Plan(scope: scope, appDigest: app.digest, requestID: requestID, requestDigest: requestDigest, jobs: jobs, created: now)
+        plans[id] = Plan(scope: scope, appDigest: app.digest, requestID: requestID, requestDigest: requestDigest,
+                         jobs: jobs, peopleAdultMode: peopleAdultMode, created: now)
         return ["id": id.uuidString, "jobs": zip(jobs, estimates).enumerated().map { index, entry in
             let (job, summary) = entry
+            let published = job.imagePublicationRequest
             var result: [String: Any] = ["index": index, "seed": job.request.seed,
-                    "referenceCount": job.miniAppOrigin?.references.count ?? 0, "width": job.request.width,
-                    "height": job.request.height, "steps": job.request.steps, "memory": summary]
+                    "referenceCount": job.miniAppOrigin?.references.count ?? 0, "width": published.width,
+                    "height": published.height, "steps": job.request.steps, "memory": summary]
             result["residency"] = job.request.residency
             if let budget = job.request.qwen21_reference_pixel_budget {
                 result["referencePixelBudget"] = budget
@@ -1033,6 +1266,9 @@ final class MiniAppRuntime: ObservableObject {
                 throw Failure("requestConflict", "这个提交 ID 已用于另一份请求。")
             }
             return existing.map(jobInfo)
+        }
+        if let expected = plan.peopleAdultMode, expected != adultMode(in: scope) {
+            throw Failure("adultModeChanged", "18+ 设置已变更，请重新生成。")
         }
         do { try store.enqueueMiniAppJobs(plan.jobs) }
         catch { throw Failure("queueUnavailable", Self.redact(error.localizedDescription)) }

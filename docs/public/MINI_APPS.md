@@ -18,15 +18,46 @@ Use the gallery, full workbench or floating workbench to select references. The 
 - **下载到本机** is optional for the CC0 historical costume, scene, lighting, prop and furniture sets. Each pack can be used with online materials turned off after the download finishes. An interrupted download can reuse completed files for the same catalog version. [Shisei asset license](https://github.com/wquguru/shisei/blob/6e22358bab73c51eeae0615030635ace199169f8/docs/LICENSING.md)
 
 - The default engine is the authored eight-step Qwen Image 2.1 Turbo. Choose an installed Turbo variant in the model library or select its folder from the app's toolbar.
-- A single edit can combine identity, clothing and pose in that order. Paired pose sketch and depth views retain their own image positions. Additional references follow their slot order.
-- **分两步编辑** creates a pose/environment result first and uses that output as the person image for the outfit stage. It uses separately numbered automatic prompts. Both stages appear in the host task center.
+- **人物 → 创作** opens the prompt composer with its own aspect ratio and size controls. The workbench displays the resulting portrait and offers **重新生成** or **使用此人物**. **服装 → 创作** adds a text description as the active wardrobe input. **选择服饰** and **上传** switch to image references when an image is selected.
+- The pose picker opens on **深度图** and also supports sketches. **姿势 → 创作** opens the **姿势工作室** editor. **保存并返回** adds a 3D reference to the current board. **修改** reopens the associated joints and camera. The editor saves the project and an unmarked PNG. A shot using a pose reference automatically uses PoseStudio V3.
+- **分两步编辑** is selected by default when the board has a pose. The first shot prepares the person and clothing from the selected images or outfit description. Select **确认并换姿势** to use that preview as the person reference for step two, or **结束在此** to keep the first result. Each step can be regenerated. At step two, **返回服饰** reopens the first preview and **确认成图** adds the selected batch to People Studio history.
+- **首步使用 Tiny VAE 加速** uses TAEQI2.1 to decode the first Qwen preview when the weights are available. The final image uses the original VAE. The model center can install the Tiny VAE independently.
+- **18+** starts off, including on upgrade from the prior setting. The workspace remembers a new explicit choice. Every shot uses at most one managed LoRA. Pose shots use PoseStudio V3. Other shots use the pinned f23gg LoRA when 18+ is enabled and the base model when it is off. The UI shows a download prompt when the required adapter is missing. Both adapters use the Turbo INT8 ConvRot installation. [f23gg LoRA files](https://huggingface.co/f23gg/NSFW-LORA-Qwen-Image-2.1/tree/ed1acb15578a4d16d26032e8b8c10ca439843ecf)
 - Pose groups can render individually or as a model-generated sheet. Results support comparison, library history, use as the next person image, and native save dialogs. Closing the interface leaves submitted jobs running in the desktop task center.
-- **画幅 → 自动** follows the main person image, then a pose or depth image, then the first reference. It targets about 512×512 pixels, with a 768×512 pixel-area limit and 32-pixel alignment. Select **竖 1:2** for 384×768 or **横 2:1** for 768×384. Without references, automatic uses 512×512. The supported Turbo LoRA route also uses 512×512.
+- **尺寸** defaults to 384×768 with **竖 1:2**. Choose 1.5× for 576×1152, 2× for 768×1536, another aspect ratio, or **自定义** for 32-pixel-aligned width and height. **画幅 → 按参考图** follows the main person image, pose or depth image, or the first reference, in that order. Large Turbo ConvRot requests that exceed the installed memory budget render at a smaller proportional size and export at the selected dimensions. The result displays both sizes when this happens.
 - All references in a shot share a total 512×512 pixel budget. The model resizes them proportionally and keeps their original media available in history. Results show the output dimensions and total encoded reference pixels.
 - On a compatible ConvRot installation the default Turbo route streams encoder and DiT weights. It uses compact prefix KV in memory while there is headroom and refills one layer at a time from a request-owned temporary file under memory pressure. Ordinary Turbo LoRA and other installations use the component-staged path with the same reference budget.
-- Optional transformer LoRAs appear in the workbench's local generation settings when the model library has a compatible registration. The authored schedule remains eight steps. The ordinary adapter route requires a square 512×512 output.
+- The authored schedule is eight steps. Turbo edits with a shared reference budget support the rectangular presets with an active adapter.
 
 The bundled web source is pinned to PoseWear commit `f9f55db356464af87f97b39f5bb57930ed0cd6df`. See the bundled `LICENSE.txt` and `NOTICE.txt` for attribution.
+
+## 姿势工作室 (Pose Studio)
+
+Open **应用 → 姿势工作室**. Select **下载人偶** to install the 36 MiB MakeHuman rig.
+The **外观** menu starts at **跟随系统** and supports a saved light or dark override.
+The editor can then be used offline. Use **拖摆** to drag limbs, **关节** to select
+and rotate a bone, right-drag to orbit and the wheel to zoom. Pose presets,
+body sliders and hand shapes are in the editor. **保存姿势** exports a scene JSON
+and **打开姿势** accepts it or a static VNCCS pose JSON.
+
+The inspection camera can move independently. In **镜头**, use **自动取景** or
+**采用观察视角**, then check **出图预览** before exporting. PNG export supports
+three aspects, a long edge up to 2048 pixels and transparent backgrounds.
+
+The **生成** panel uses a separate, optional **下载 V3** action. A complete
+Qwen Image 2.1 Turbo INT8 ConvRot installation in the model library is required
+for generation. Choose a square (512 × 512), landscape (768 × 384), or portrait
+(384 × 768) output. **自动取景** fits the pose to the selected generation size.
+**生成构图** shows the mannequin image that will be sent with the character
+reference. The selected generation size is saved with the project. PNG export
+keeps its own size setting. The host applies V3 at strength 1 with the native
+eight-step recipe.
+An authenticated Web workspace can edit and export. Asset installation from a
+browser requires permission to manage the Mac host.
+
+The editor vendors the VNCCS runtime at revision `fffc6ed4be5ee4e221f0cc2bce1dedcc062e0c89`.
+The host allows its dedicated Worker graph and verifies the two separately
+downloaded resources by SHA-256. Opening the editor does not start a download.
 
 ## Package a community app
 
@@ -108,6 +139,20 @@ The SDK returns an opaque media ID and an app-scoped preview URL. Use that ID to
 
 ```bash
 make test-mini-apps
+make test-pose-studio
+make test-pose-studio-ui
 ```
 
 The test runs the real WebKit host, official gallery and sample package, along with scope and permission checks. Set `TURBOCIDER_TEST_LIVE_PEOPLE_MATERIALS=1` to verify the 12 published catalog collections and load previews from the current upstream sources. Add `TURBOCIDER_TEST_LIVE_PEOPLE_PACK=1` to also download the public props pack into a temporary test directory and reopen it offline. To include native generation, set `TURBOCIDER_MINI_APP_TEST_MODEL` to a complete Turbo installation and `TURBOCIDER_MINI_APP_TEST_GPU=1`. Add `TURBOCIDER_MINI_APP_TEST_STAGED=1` for the dependent two-stage workflow or `TURBOCIDER_MINI_APP_TEST_PORTRAIT=1` for the four-reference 384×768 workflow.
+
+For Pose Studio, supply `TURBOCIDER_POSE_STUDIO_TEST_RIG` for real mannequin
+coverage. The Chromium test accepts `TURBOCIDER_PLAYWRIGHT` and
+`TURBOCIDER_TEST_CHROME` to use existing local tools. The WebKit integration
+test accepts `TURBOCIDER_POSE_STUDIO_LIVE_ASSETS=1` to use the pinned downloads
+in a temporary library. For the real inference test also set
+`TURBOCIDER_POSE_STUDIO_TEST_MODEL` to the complete INT8 installation. An
+existing V3 fixture can be supplied with `TURBOCIDER_POSE_STUDIO_TEST_ADAPTER`
+instead of enabling live downloads.
+Supply `TURBOCIDER_POSE_STUDIO_TEST_ADULT_ADAPTER` to test an existing f23gg
+fixture. Live downloads also cover the People Studio character and two-stage
+3D workflow when a real Turbo installation is supplied.

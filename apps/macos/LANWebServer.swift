@@ -441,17 +441,15 @@ import Foundation
                 ] as [String: Any] })
             }
             if request.method == "POST", path == "/api/frame" { return try openFrame(request, device: device.id) }
-            guard let app = runtime.package(MiniAppPackage.officialID), app.builtIn else {
-                throw Self.failure(404, "应用未安装。")
-            }
-            let prefix = "/apps/\(app.id)/"
-            if request.method == "GET", path.hasPrefix("/apps/"), !path.hasPrefix(prefix) {
+            if request.method == "GET", path.hasPrefix("/apps/") {
                 let parts = path.split(separator: "/")
-                guard parts.count >= 2, let community = runtime.package(String(parts[1])), !community.builtIn else {
+                guard parts.count >= 2, let selected = runtime.package(String(parts[1])) else {
                     throw Self.failure(404, "应用未安装。")
                 }
-                if path == "/apps/\(community.id)/" { return try siteAsset("community.html") }
-                return try await appRoute(request, path: path, app: community, device: device.id, prefix: "/apps/\(community.id)/")
+                let prefix = "/apps/\(selected.id)/"
+                if !selected.builtIn && path == prefix { return try siteAsset("community.html") }
+                return try await appRoute(request, path: path, app: selected, device: device.id, prefix: prefix,
+                                          managesHost: device.canManage == true && selected.builtIn)
             }
             if request.method == "POST", ["/api/call", "/api/media"].contains(path) {
                 let id = path == "/api/call" ? try LocalHTTPGateway.object(request.body)["app"] as? String
@@ -460,7 +458,11 @@ import Foundation
                 return try await appRoute(request, path: path, app: selected, device: device.id, prefix: "/apps/\(selected.id)/",
                                           managesHost: device.canManage == true && selected.builtIn)
             }
-            return try await appRoute(request, path: path, app: app, device: device.id, prefix: prefix, managesHost: device.canManage == true)
+            guard let app = runtime.package(MiniAppPackage.officialID), app.isPeopleStudio else {
+                throw Self.failure(404, "应用未安装。")
+            }
+            return try await appRoute(request, path: path, app: app, device: device.id, prefix: "/apps/\(app.id)/",
+                                      managesHost: device.canManage == true)
         } catch let error as MiniAppRuntime.Failure {
             let status = ["mediaNotFound", "jobNotFound"].contains(error.code) ? 404
                 : error.code == "permissionDenied" ? 403 : 400
@@ -564,6 +566,12 @@ import Foundation
             return .init(status: 200, data: Data(), mime: mime, file: file, headers: headers)
         }
         guard app.builtIn else { throw Self.failure(404, "社区资源仅在应用沙盒内可用。") }
+        let mounted = app.isPeopleStudio && name.hasPrefix(PoseStudioAssets.editorPrefix)
+        let relative = mounted ? String(name.dropFirst(PoseStudioAssets.editorPrefix.count)) : name
+        if (app.isPoseStudio || mounted) && relative == PoseStudioAssets.rigPath {
+            let file = try await runtime.poseStudioRig(app: app)
+            return .init(status: 200, data: Data(), mime: "application/octet-stream", file: file)
+        }
         if name == "_host.js" {
             let config: [String: Any] = ["app": app.id, "base": prefix, "settings": runtime.storageSnapshot(app, device: device),
                                          "canManage": managesHost]
@@ -574,17 +582,19 @@ import Foundation
             script.append(try siteAsset("sdk.js").data)
             return .init(status: 200, data: script, mime: "text/javascript; charset=utf-8")
         }
-        let file = name.isEmpty ? app.manifest.entry : (name.removingPercentEncoding ?? "")
-        guard MiniAppPackage.validPath(file), let data = app.files[file],
+        let resources = mounted ? runtime.package(MiniAppPackage.poseStudioID) : app
+        guard let resources else { throw Self.failure(404, "姿势工作室编辑器未安装。") }
+        let file = relative.isEmpty ? resources.manifest.entry : (relative.removingPercentEncoding ?? "")
+        guard MiniAppPackage.validPath(file), let data = resources.files[file],
               let mime = MiniAppPackage.mimeTypes[(file as NSString).pathExtension.lowercased()] else {
             throw Self.failure(404, "找不到应用资源。")
         }
-        if file == app.manifest.entry {
+        if file == resources.manifest.entry {
             let marker = "<!-- turbocider-web-host -->"
             guard var html = String(data: data, encoding: .utf8), let target = html.range(of: marker) else {
                 throw Self.failure(503, "应用缺少网页宿主入口。")
             }
-            html.replaceSubrange(target, with: "<script src=\"_host.js\"></script>")
+            html.replaceSubrange(target, with: "<script src=\"\(mounted ? "../" : "")_host.js\"></script>")
             return .init(status: 200, data: Data(html.utf8), mime: "text/html; charset=utf-8")
         }
         return .init(status: 200, data: data, mime: mime)

@@ -4,13 +4,17 @@
   if (!host) return;
   const browser = host.platform === 'browser';
   const settings = Object.assign(Object.create(null), window.TurboCiderStorage || {});
+  const writes = new Set();
   const get = key => {
     try { return JSON.parse(settings[key] ?? 'null'); } catch { return null; }
   };
   const set = (key, value) => {
     settings[key] = JSON.stringify(value);
-    void host.storage.set(key, settings[key]).catch(error => console.error(error.message));
+    const saved = host.storage.set(key, settings[key]);
+    writes.add(saved);
+    saved.then(() => writes.delete(saved), error => { writes.delete(saved); console.error(error.message); });
   };
+  const flush = () => Promise.all([...writes]);
   const turbo = 'qwen-image-2.1-turbo';
   const baseQwen = 'qwen-image-2.1';
   const modelNames = {
@@ -26,9 +30,21 @@
   const maxBatchTasks = 12;
   const batchLimitMessage = `单批最多 ${maxBatchTasks} 个任务，请减少每个姿势的出图数量。`;
   const dimensions = {
-    '1:2': [384, 768], '2:3': [384, 576], '3:4': [416, 544], '9:16': [384, 672],
+    '1:2': [384, 768], '2:3': [384, 576], '3:4': [416, 544], '9:16': [384, 672], '1:1': [512, 512],
     '4:3': [544, 416], '16:9': [672, 384], '2:1': [768, 384]
   };
+  function canvasSize(ar, size = '1', width, height) {
+    if (size === 'custom') {
+      if (![width, height].every(n => Number.isInteger(n) && n >= 256 && n <= 2048 && n % 32 === 0) || width * height > 768 * 1536) {
+        throw new Error('宽高须为 256–2048 像素的 32 倍数，总像素须在 1,179,648 以内。');
+      }
+      return { width, height };
+    }
+    const scale = Number(size);
+    if (ar === 'auto') return { matchReferenceAspect: true, canvasScale: scale };
+    const [w, h] = dimensions[ar] || dimensions['1:2'];
+    return { width: Math.round(w * scale / 32) * 32, height: Math.round(h * scale / 32) * 32 };
+  }
   const roleByType = { pose: 'pose', depth: 'depth', expr: 'expression', hair: 'hairstyle',
     scene: 'scene', light: 'lighting', prop: 'prop', furn: 'furniture' };
   const blobIDs = new WeakMap();
@@ -37,7 +53,6 @@
   const qwenOverrides = new Map();
   const pendingSubmissions = new WeakMap();
   let visibleHistory = [];
-  let settingsOpen = false;
   let modelPickerUpdate = null;
   let selectedModel;
   let refreshModelPicker;
@@ -54,7 +69,38 @@
     return selectedModel?.title ?? (selectedModel === null ? '未安装兼容的图片模型' : '本机模型');
   }
 
-  const adapterKey = engine => engine === turbo ? 'wbTurboAdapters' : 'wbAdapters-' + engine;
+  const poseAdapter = 'manifest.org.turbocider.pose-studio-v3@3.0.0';
+  const adultAdapter = 'manifest.org.turbocider.people-studio-adult@1.0.0';
+  const assetNames = { adapter: 'PoseStudio V3', adultAdapter: '18+ LoRA' };
+  const assets = () => host.call('pose.assets.status');
+
+  function poseAnchorIndex(poses, items) {
+    const authored = poses.findIndex(ref => items[ref.k]?.poseStudio);
+    if (authored >= 0) return authored;
+    const depth = poses.findIndex(ref => items[ref.k]?.type === 'depth');
+    return depth >= 0 ? depth : poses.length ? 0 : -1;
+  }
+
+  async function installAsset(asset, signal, progress = () => {}) {
+    await flush();
+    signal?.throwIfAborted();
+    let state = await assets();
+    if (state.assets[asset]?.phase === 'ready') return;
+    const title = assetNames[asset];
+    if (!state.canManage) throw new Error(`请在 Mac 或有管理权限的网页中下载 ${title}。`);
+    progress(`缺少 ${title}，正在准备下载…`);
+    await host.call('pose.assets.download', { asset });
+    for (;;) {
+      signal?.throwIfAborted();
+      state = await assets();
+      const info = state.assets[asset];
+      if (info?.phase === 'ready') return;
+      if (!info || info.phase === 'failed' || info.phase === 'missing') throw new Error(info?.error || `${title} 下载未完成，请重试。`);
+      const pct = info.total ? Math.floor(100 * info.bytes / info.total) : 0;
+      progress(info.phase === 'verifying' ? `校验 ${title}…` : `下载 ${title} · ${pct}%`);
+      await new Promise(resolve => setTimeout(resolve, 350));
+    }
+  }
 
   async function asBlob(value, signal) {
     if (value instanceof Blob) return value;
@@ -98,34 +144,45 @@
   }
 
   function workflowFor(batch) {
-    if (batch.garments.length && batch.jobs.some(job => job.set.length)) return 'people.outfit-pose';
-    if (batch.persons.length && batch.garments.length) return 'people.outfit';
-    if (batch.jobs.some(job => job.set.length)) return 'people.pose';
+    if (batch.workflow) return batch.workflow;
+    const outfit = batch.garments.length || batch.wardrobeText;
+    if (batch.jobs.some(job => job.set.length)) return outfit ? 'people.outfit-pose' : 'people.pose';
+    if (outfit) return 'people.outfit';
     return 'people.compose';
   }
 
-  async function prepareSubmission(batch, items, signal) {
-    const count = batch.jobs.reduce((total, job) => total + (job.stages ? 2 : 1), 0);
-    if (count > maxBatchTasks) throw new Error(batchLimitMessage);
-    const modelError = await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
-    if (modelError) throw modelError;
+  async function prepareSubmission(batch, items, signal, progress) {
+    if (batch.jobs.length > maxBatchTasks) throw new Error(batchLimitMessage);
+    await flush();
+    const phase = batch.phase;
+    const poseJobs = phase === 1 ? 0 : batch.jobs.filter(job => job.set.length).length;
+    const adult = window.APP.st.adult === true && poseJobs < batch.jobs.length;
+    const managed = batch.hasPoseAdapter || poseJobs > 0 || adult;
+    if (managed) {
+      const installed = (await host.call('models.list', { requireConvRot: true })).some(model => model.id === turbo && model.installed);
+      if (!installed) throw new Error('请在模型中心安装或登记 Qwen Image 2.1 Turbo INT8 ConvRot。');
+      if (adult) await installAsset('adultAdapter', signal, progress);
+      if (poseJobs) await installAsset('adapter', signal, progress);
+    } else {
+      const modelError = await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
+      if (modelError) throw modelError;
+      if (selectedModel === null) throw new Error('请在工作台的「模型」中选择已安装的图片模型。');
+    }
     signal.throwIfAborted();
-    if (selectedModel === null) throw new Error('请在工作台的「模型」中选择已安装的图片模型。');
-    const selection = modelSelection();
+    const selection = managed ? { engine: turbo } : modelSelection();
     const override = qwenOverrides.get(selection.workbenchInstallationID);
     showOptimizationStatus();
     const shots = [];
-    const displayIndices = [];
-    const [width, height] = dimensions[batch.ar] || [512, 512];
-    const canvas = batch.ar === 'auto' ? { matchReferenceAspect: true } : { width, height };
-    const adapters = get(adapterKey(selection.engine)) || [];
-    const shotSettings = { ...canvas, adapters, ...(selection.engine === turbo ? { referencePixelBudget: 512 * 512 } : {}) };
+    const adapterFor = pose => pose ? [{ id: poseAdapter, strength: 1 }] : adult ? [{ id: adultAdapter, strength: 1 }] : [];
+    const budget = selection.engine === turbo ? { referencePixelBudget: 512 * 512 } : {};
     const workflow = workflowFor(batch);
-    let layered = false;
     for (const job of batch.jobs) {
       const groups = {};
-      const inputs = { ar: batch.ar, lang: batch.lang, bm: batch.bm };
+      const inputs = { ...job.parentInputs, ar: batch.ar, size: batch.size, extra: batch.extra, wardrobeText: batch.wardrobeText,
+        lang: batch.lang, bm: batch.bm };
       for (const [key, group, role] of shotGroups(batch, job, items)) {
+        const wardrobeReference = key === 'persons' || key === 'garments';
+        if (phase && (phase === 1) !== wardrobeReference) continue;
         const references = groups[key] = [];
         inputs[key] = [];
         for (const ref of group) {
@@ -134,50 +191,56 @@
           const mediaID = await bind(ref, item);
           references.push({ role: role(ref), mediaID });
           inputs[key].push({ k: ref.k, ai: ref.ai, name: ref.name, w: ref.w, h: ref.h, mediaID,
+            ...(item?.poseStudio ? { poseStudio: true } : {}),
             ...(item?.materialSource ? { sourceCollection: item.type, sourceTitle: item.ti || item.zh } : {}) });
         }
       }
-      const recipe = { mode: batch.mode, inputs, prompt: job.prompt, orig: job.soft ? job.original : null, neutral: job.soft };
-      const canSplit = !!job.stages;
-      if (canSplit) {
-        layered = true;
-        const dependency = shots.length;
-        shots.push({
-          ...shotSettings,
-          references: [...groups.persons, ...groups.poses, ...groups.exprs, ...groups.extraRefs],
-          prompt: job.stages.pose + '\nMaintain the clothing from the person reference.',
-          label: job.label ? `${job.label} · 姿势与场景` : '姿势与场景',
-          context: JSON.stringify({ ...recipe, intermediate: true })
-        });
-        displayIndices.push(shots.length);
-        shots.push({
-          ...shotSettings,
-          references: [{ role: 'person', shotIndex: dependency }, ...groups.garments],
-          prompt: job.stages.garment + '\nKeep the pose, expression, framing and scenery of the first image.',
-          label: job.label ? `${job.label} · 换装` : '换装',
-          context: JSON.stringify(recipe)
-        });
-      } else {
-        displayIndices.push(shots.length);
-        shots.push({ ...shotSettings, prompt: job.prompt, references: Object.values(groups).flat(), label: job.label,
-          context: JSON.stringify(recipe) });
+      const prompt = phase === 1 ? job.stages.wardrobe : phase === 2 ? job.stages.pose : job.prompt;
+      const recipe = { mode: batch.mode, inputs, prompt, orig: job.soft && !phase ? job.original : null,
+        neutral: job.soft && !phase, stage: phase, stageRole: phase === 1 ? 'wardrobe' : phase === 2 ? 'pose' : undefined,
+        character: batch.workflow === 'people.character' || undefined,
+        compareID: job.parent?.id, intermediate: !!phase || batch.workflow === 'people.character' };
+      const size = batch.canvas ?? canvasSize(batch.ar);
+      if (phase === 1) {
+        shots.push({ ...size, ...budget, references: [...groups.persons, ...groups.garments], prompt, adapters: adapterFor(false),
+          label: '人物与服饰', ...(batch.fastDecode ? { fastDecode: true } : {}), context: JSON.stringify(recipe) });
+        continue;
       }
+      let persons = groups.persons;
+      let canvas = size;
+      if (phase === 2) {
+        const { id, width, height } = job.parent;
+        persons = [{ role: 'person', mediaID: id }];
+        canvas = { width, height };
+      }
+      const anchorIndex = poseAnchorIndex(job.set, items);
+      const anchor = groups.poses[anchorIndex];
+      if (anchor && !persons.length && items[job.set[anchorIndex].k]?.poseStudio) {
+        throw new Error('单步 3D 姿势需要人物参考。请先选择人物，或启用分两步编辑。');
+      }
+      const references = [(anchor ? [anchor] : []), persons, (groups.garments || []),
+        groups.poses.filter(ref => ref !== anchor), groups.exprs, groups.extraRefs].flat();
+      shots.push({ ...canvas, ...budget, references, prompt, label: job.label,
+        adapters: adapterFor(!!anchor),
+        context: JSON.stringify(recipe) });
     }
     const request = { requestID: host.createRequestID(),
-      workflow: layered ? `${workflow}.staged` : workflow, ...selection, shots,
+      workflow: phase ? `${workflow}.staged` : workflow, ...selection, shots,
+      ...(managed ? { requireConvRot: true } : {}),
+      ...(adult ? { adultMode: true } : {}),
       ...(override ? { qwenOptimizationOverride: override } : {}) };
-    return { request, displayIndices };
+    return request;
   }
 
-  async function submit(batch, items, signal) {
-    const submission = pendingSubmissions.get(batch) || await prepareSubmission(batch, items, signal);
-    const { request, displayIndices } = submission;
+  async function submit(batch, items, signal, progress) {
+    const request = pendingSubmissions.get(batch) || await prepareSubmission(batch, items, signal, progress);
     signal.throwIfAborted();
     let plan;
     try {
       plan = await host.workflow.plan(request);
     } catch (error) {
       if (error.code === 'modelMissing' && request.workbenchInstallationID) void refreshModelPicker();
+      if (error.code === 'adultModeChanged') pendingSubmissions.delete(batch);
       throw error;
     }
     signal.throwIfAborted();
@@ -185,14 +248,19 @@
     showOptimizationStatus(notes.every(note => note === notes[0]) ? notes[0] :
       notes.map((note, index) => note ? `任务 ${index + 1}：${note}。` : '').join(' '));
     // A lost reply can leave the batch queued. Replan the same request on retry to recover its jobs.
-    pendingSubmissions.set(batch, submission);
-    const jobs = await host.jobs.submit(plan.id);
+    pendingSubmissions.set(batch, request);
+    let jobs;
+    try { jobs = await host.jobs.submit(plan.id); }
+    catch (error) {
+      if (error.code === 'adultModeChanged') pendingSubmissions.delete(batch);
+      throw error;
+    }
     pendingSubmissions.delete(batch);
     const cancel = () => Promise.allSettled(jobs.map(job => host.jobs.cancel(job.id)));
     if (signal.aborted) await cancel();
     else signal.addEventListener('abort', cancel, { once: true });
     signal.throwIfAborted();
-    return displayIndices.map(index => jobs[index]);
+    return jobs;
   }
 
   async function wait(initial, signal, status) {
@@ -225,18 +293,28 @@
       t: job.createdAt, tcID: job.id, tcOutput: job.output.id, prov: 'local',
       model: modelNames[job.model] ?? modelNames[turbo], mode: recipe.mode || 'gen', label: job.label, prompt: job.prompt,
       orig: recipe.orig || recipe.prompt, neutral: recipe.neutral, inputs, intermediate: !!recipe.intermediate,
+      stage: recipe.stage ?? (job.workflow?.endsWith('.staged') ? (recipe.intermediate ? 1 : 2) : undefined),
+      stageRole: recipe.stageRole, character: !!recipe.character,
       width: job.output.width, height: job.output.height, referencePixels: job.referencePixels,
-      before: imageURL(source?.mediaID), after: job.output.url
+      renderWidth: job.renderWidth, renderHeight: job.renderHeight,
+      before: imageURL(recipe.compareID ?? source?.mediaID), after: job.output.url
     };
   }
 
   async function history() {
     const hidden = new Set(get('wbHiddenJobs') || []);
+    const kept = new Set(get('wbKeptPreviews') || []);
     visibleHistory = (await host.jobs.list())
       .filter(job => job.state === 'succeeded' && job.output && !hidden.has(job.id))
       .map(job => cache.get(job.id) || record(job))
-      .filter(rec => !rec.intermediate);
+      .filter(rec => !rec.intermediate || kept.has(rec.tcID))
+      .map(rec => kept.has(rec.tcID) ? { ...rec, approved: true } : rec);
     return visibleHistory;
+  }
+
+  function keepResults(records) {
+    records.forEach(record => { record.approved = true; });
+    set('wbKeptPreviews', [...new Set([...(get('wbKeptPreviews') || []), ...records.map(record => record.tcID)])].slice(-200));
   }
 
   async function transaction(_mode, fn) {
@@ -259,7 +337,6 @@
     if (browser) return;
     const picker = document.querySelector('#wbTurboModel');
     const status = document.querySelector('#wbTurboModelStatus');
-    const adapterHint = document.querySelector('#wbTurboAdapterHint');
     const optimizationButton = document.querySelector('#wbQwenOptimization');
     document.querySelector('#wbLocalModel').hidden = false;
     document.querySelector('#wbCfg').hidden = true;
@@ -289,13 +366,6 @@
         picker.value = selectedModel?.id ?? '';
         picker.title = picker.selectedOptions[0]?.textContent ?? '';
         document.querySelector('#tgProv').textContent = modelTitle();
-        adapterHint.hidden = true;
-        const selection = modelSelection();
-        const active = get(adapterKey(selection.engine)) || [];
-        if (selectedModel && active.length) {
-          const compatible = new Set((await host.call('adapters.list', selection)).map(item => item.id));
-          adapterHint.hidden = active.every(item => compatible.has(item.id));
-        }
       } catch (error) {
         picker.value = selectedModel?.id ?? '';
         status.textContent = error.message;
@@ -429,65 +499,21 @@
   }
 
   async function settingsDialog() {
-    if (settingsOpen) return;
-    settingsOpen = true;
     const dialog = document.querySelector('#tcSettings');
+    if (dialog.open) return;
     const status = document.querySelector('#tcModelStatus');
     const references = document.querySelector('#tcReferenceInfo');
-    const list = document.querySelector('#tcAdapters');
-    const save = document.querySelector('#tcSaveAdapters');
-    dialog.showModal();
-    const update = async () => {
-      list.replaceChildren();
-      try {
-        await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
-        const selection = modelSelection();
-        const installed = browser ? (await host.call('models.list')).find(item => item.id === turbo)?.installed : !!selectedModel;
-        status.textContent = installed ? selectedModel?.title ?? modelNames[turbo]
-          : browser ? '请在 Mac 的 TurboCider 中选择 Qwen Image 2.1 Turbo 模型目录。' : '请在工作台的「模型」中选择已安装的图片模型。';
-        references.textContent = installed ? referenceHelp[selection.engine] : '';
-        if (!installed) return;
-        const adapters = await host.call('adapters.list', selection);
-        if (!adapters.length) {
-          const empty = document.createElement('p');
-          empty.textContent = '在 TurboCider 的「模型」中导入 LoRA 后，兼容项会显示在这里。';
-          list.append(empty);
-        }
-        const key = adapterKey(selection.engine);
-        const active = new Map((get(key) || []).map(adapter => [adapter.id, adapter.strength]));
-        const selections = [];
-        for (const item of adapters) {
-          const label = document.createElement('label');
-          const check = document.createElement('input');
-          const strength = document.createElement('input');
-          check.type = 'checkbox';
-          check.checked = active.has(item.id);
-          strength.type = 'number'; strength.min = -8; strength.max = 8; strength.step = 0.1;
-          strength.value = active.get(item.id) ?? item.strength;
-          strength.setAttribute('aria-label', item.name + ' 强度');
-          label.append(check, document.createTextNode(item.name));
-          const row = document.createElement('div');
-          row.className = 'tc-adapter';
-          row.append(label, strength);
-          list.append(row);
-          selections.push({ item, check, strength });
-        }
-        save.onclick = () => {
-          const chosen = selections.filter(row => row.check.checked);
-          if (chosen.length > 8 || chosen.some(row => !row.strength.checkValidity() || !row.strength.value)) {
-            status.textContent = '最多选择 8 项。强度须在 −8 到 8 之间。';
-            return;
-          }
-          set(key, chosen.map(row => ({ id: row.item.id, strength: Number(row.strength.value) })));
-          document.querySelector('#wbTurboAdapterHint').hidden = true;
-          dialog.close();
-        };
-      } catch (error) { status.textContent = error.message; }
-    };
+    status.textContent = '正在读取模型…';
+    references.textContent = '';
     document.querySelector('#tcCloseSettings').onclick = () => dialog.close();
-    save.onclick = () => dialog.close();
-    dialog.addEventListener('close', () => { settingsOpen = false; }, { once: true });
-    await update();
+    dialog.showModal();
+    try {
+      await (selectedModel === undefined && refreshModelPicker ? refreshModelPicker() : modelPickerUpdate);
+      const installed = browser ? (await host.call('models.list')).find(item => item.id === turbo)?.installed : !!selectedModel;
+      status.textContent = installed ? selectedModel?.title ?? modelNames[turbo]
+        : browser ? '请在 Mac 的 TurboCider 中选择 Qwen Image 2.1 Turbo 模型目录。' : '请在工作台的「模型」中选择已安装的图片模型。';
+      references.textContent = installed ? referenceHelp[modelSelection().engine] : '';
+    } catch (error) { status.textContent = error.message; }
   }
 
   function remember(rec) {
@@ -520,5 +546,5 @@
   };
   window.PeopleStudioNative = { get model() { return modelTitle(); },
     browser, maxBatchTasks, batchLimitMessage, get, set, asBlob, importImage, imageURL, submit, wait, record, remember,
-    transaction, setupModelPicker, settingsDialog, materials };
+    transaction, setupModelPicker, settingsDialog, materials, assets, installAsset, flush, canvasSize, poseAnchorIndex, keepResults };
 })();

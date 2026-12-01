@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "sdkVersion": 1,
+  "id": "org.turbocider.pose-studio",
+  "name": "姿势工作室",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "permissions": ["media.import", "media.export", "image.generate", "adapters.use"],
+  "description": "拖动关节、设计体型和镜头，导出人偶 PNG 或把姿势应用到角色。"
+}

@@ -9,6 +9,7 @@ const { chromium, webkit, devices } = require(process.env.TURBOCIDER_PLAYWRIGHT 
 
 const [state, assets] = process.argv.slice(2);
 const appID = 'org.turbocider.people-studio';
+const peopleLink = '#app-list a[href="/apps/' + appID + '/"]';
 const done = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const sample = name => path.join(assets, 'samples', name);
 const read = name => fs.readFile(path.join(state, name), 'utf8').then(JSON.parse);
@@ -28,7 +29,7 @@ async function pair(page, link, name) {
   await page.goto(link);
   await page.locator('#device-name').fill('Acceptance ' + name);
   await page.locator('#pair-form button').click();
-  await page.locator('#app-list a').waitFor({ timeout: 15_000 });
+  await page.locator(peopleLink).waitFor({ timeout: 15_000 });
 }
 
 async function checkLayout(page, label) {
@@ -37,7 +38,7 @@ async function checkLayout(page, label) {
 }
 
 async function openStudio(page) {
-  await page.locator('#app-list a').click();
+  await page.locator(peopleLink).click();
   await page.waitForFunction(() => window.TurboCider?.platform === 'browser' && window.APP);
   await page.locator('#top [data-tab=studio]').click();
   await page.locator('#studio').waitFor();
@@ -305,7 +306,7 @@ async function main() {
     await tablet.addCookies(cookie);
     const pad = await tablet.newPage();
     await pad.goto(new URL('/#apps', config.web).href);
-    await pad.locator('#app-list a').waitFor();
+    await pad.locator(peopleLink).waitFor();
     await checkLayout(pad, 'iPad app list');
     await openStudio(pad);
     await checkLayout(pad, 'iPad portrait workspace');
@@ -316,7 +317,7 @@ async function main() {
     await android.addCookies(cookie);
     const pixel = await android.newPage();
     await pixel.goto(new URL('/#apps', config.web).href);
-    await pixel.locator('#app-list a').waitFor();
+    await pixel.locator(peopleLink).waitFor();
     await checkLayout(pixel, 'Android app list');
     await openStudio(pixel);
     await checkLayout(pixel, 'Android workspace');
@@ -325,7 +326,7 @@ async function main() {
     await computer.addCookies(cookie);
     const pc = await computer.newPage();
     await pc.goto(new URL('/#apps', config.web).href);
-    await pc.locator('#app-list a').waitFor();
+    await pc.locator(peopleLink).waitFor();
     await checkLayout(pc, 'desktop app list');
     await openStudio(pc);
     await checkLayout(pc, 'desktop workspace');
@@ -337,6 +338,7 @@ async function main() {
     await pc.locator('#wbExample').click({ timeout: 25_000 });
     await pc.locator('#wbPo .pick').first().waitFor({ timeout: 35_000 });
     await pc.locator('#wbG [data-rm=costume]').first().click();
+    await pc.locator('#wbTwoStage').uncheck();
     const poseID = await startJob(pc, 'people.pose');
     const pose = await waitFor(async () => (await readJobs()).find(job => job.id === poseID),
       job => job && done.has(job.state), 'pose result');
@@ -348,7 +350,7 @@ async function main() {
     await pc.locator('#theme').click();
     await pc.locator('[data-theme-choice=dark]').click();
     await pc.getByRole('link', { name: '返回 TurboCider 应用页' }).click();
-    await pc.locator('#app-list a').waitFor();
+    await pc.locator(peopleLink).waitFor();
     assert.equal(await pc.locator('html').getAttribute('data-theme'), 'dark');
     console.log('iPhone, iPad portrait/landscape, Android and desktop layout passed. Pose edit produced a real image.');
     await communityApp(config, desktopBrowser);

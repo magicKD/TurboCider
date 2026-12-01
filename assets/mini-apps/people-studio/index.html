@@ -270,6 +270,7 @@
               <svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></svg>
               <b id="s1T">人物</b>
               <span class="sp"></span>
+              <button class="lnk tc-create-action" id="wbCreatePerson" type="button" aria-label="创作人物" hidden>创作</button>
               <button class="lnk pick-more" data-pick="portrait" hidden>从人像库选</button>
               <label class="lnk upload-link" id="wbDrop" tabindex="0" role="button" title="上传人物照" aria-label="上传人物照">上传<input type="file" id="wbFile" accept="image/*" multiple hidden></label>
             </div>
@@ -287,10 +288,11 @@
               <svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6a2.5 2.5 0 1 1 4.6 1.4C13.4 8.5 12 8.9 12 10v1l8.5 5.4a1.3 1.3 0 0 1-.7 2.4H4.2a1.3 1.3 0 0 1-.7-2.4L12 11"/></svg>
               <b id="s2T">服装</b>
               <span class="sp"></span>
-              <button class="lnk pick-more" data-pick="costume" hidden>从库中选</button>
+              <button class="lnk tc-create-action" id="wbCreateGarment" type="button" aria-label="创作服饰">创作</button>
               <label class="lnk upload-link" tabindex="0" role="button" title="上传服装图" aria-label="上传服装图">上传<input type="file" id="wbGFile" accept="image/*" multiple hidden></label>
             </div>
-            <div class="slot" id="wbG"></div>
+            <div class="slot" id="wbG" hidden></div>
+            <button class="empty0" id="wbGarmentPick" type="button" data-pick="costume"><span><b>选择服饰</b></span></button>
           </section>
 
           <section class="step" data-s="3" aria-labelledby="s3T">
@@ -298,6 +300,7 @@
               <svg class="material-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="13" cy="4" r="2"/><path d="m5 11 5-3 4 1 5-2M12 9l-1 6-5 5m5-5 4 1 2 5"/></svg>
               <b id="s3T">姿势</b>
               <span class="sp"></span>
+              <button class="lnk tc-create-action" id="wbCreatePose" type="button" aria-label="创作姿势" hidden>创作</button>
               <button class="lnk pick-more" data-pick="pose" hidden>从库中选</button>
             </div>
             <div class="slot" id="wbPo"></div>
@@ -367,6 +370,14 @@
           <div class="err" id="wbErr" hidden></div>
         </div>
 
+        <section class="stage-review" id="wbStageReview" aria-labelledby="wbReviewTitle" hidden>
+          <div class="stage-review-copy"><b id="wbReviewTitle"></b><small id="wbReviewSummary" role="status"></small></div>
+          <div class="stage-review-actions">
+            <button class="sm ghost" id="wbFinishHere" type="button"></button>
+            <button class="sm" id="wbRedoStage" type="button">重新生成</button>
+            <button class="pri sm" id="wbContinueStage" type="button"></button>
+          </div>
+        </section>
         <div class="warn" id="wbWarn" hidden></div>
         <div class="res" id="wbRes" hidden></div>
         <div class="row out-act" id="wbOutAct" hidden>
@@ -384,14 +395,13 @@
         <div class="quick tc-model-picker" id="wbLocalModel" hidden>
           <div class="tc-model-heading">
             <label for="wbTurboModel">模型</label>
-            <button id="wbLocalSettings" class="sm ghost" type="button">生成设置</button>
+            <button id="wbLocalSettings" class="sm ghost" type="button">模型说明</button>
           </div>
           <select id="wbTurboModel" aria-describedby="wbTurboModelStatus">
             <option value="" selected disabled>正在读取本机模型…</option>
             <option value="directory">选择 Turbo 模型目录…</option>
           </select>
           <small id="wbTurboModelStatus" role="status" hidden></small>
-          <small id="wbTurboAdapterHint" role="status" hidden>部分已选 LoRA 与当前模型不兼容，请在「生成设置」中确认。</small>
           <button id="wbQwenOptimization" class="sm ghost" type="button" hidden>高级加速与缓存配置</button>
           <small id="wbQwenOptimizationStatus" role="status" hidden></small>
         </div>
@@ -404,38 +414,64 @@
         <div class="quick">
           <div class="lab0">风格</div>
           <div class="chips" id="wbStyles"></div>
-          <div class="row q2">
-            <div class="row">
-              <label class="lab">画幅
-                <select id="wbAR">
-                  <option value="auto">自动</option>
-                  <option value="1:2">竖 1:2 · 384×768</option>
-                  <option value="2:3">竖 2:3</option>
-                  <option value="3:4">竖 3:4</option>
-                  <option value="9:16">竖 9:16</option>
-                  <option value="1:1">方 1:1</option>
-                  <option value="4:3">横 4:3</option>
-                  <option value="16:9">横 16:9</option>
-                  <option value="2:1">横 2:1 · 768×384</option>
-                </select>
-              </label>
-              <label class="lab">数量
-                <select id="wbN">
-                  <option>1</option>
-                  <option>2</option>
-                  <option>3</option>
-                  <option>4</option>
-                </select>
-              </label>
-            </div>
+          <div class="tc-canvas-controls">
+            <label class="lab">画幅
+              <select id="wbAR">
+                <option value="auto">按参考图</option>
+                <option value="1:2" selected>竖 1:2</option>
+                <option value="2:3">竖 2:3</option>
+                <option value="3:4">竖 3:4</option>
+                <option value="9:16">竖 9:16</option>
+                <option value="1:1">方 1:1</option>
+                <option value="4:3">横 4:3</option>
+                <option value="16:9">横 16:9</option>
+                <option value="2:1">横 2:1</option>
+              </select>
+            </label>
+            <label class="lab" id="wbSizeField" hidden>尺寸
+              <select id="wbSize" aria-describedby="wbSizeHint">
+                <option value="1">1×</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <label class="lab tc-output-count">数量
+              <select id="wbN">
+                <option>1</option>
+                <option>2</option>
+                <option>3</option>
+                <option>4</option>
+              </select>
+            </label>
           </div>
+          <div class="tc-custom-size" id="wbCustomSize" hidden>
+            <label class="lab">宽度<input id="wbWidth" type="number" inputmode="numeric" min="256" max="2048" step="32" value="384" aria-describedby="wbSizeHint"></label>
+            <label class="lab">高度<input id="wbHeight" type="number" inputmode="numeric" min="256" max="2048" step="32" value="768" aria-describedby="wbSizeHint"></label>
+          </div>
+          <small class="tc-size-hint" id="wbSizeHint" aria-live="polite" hidden></small>
         </div>
 
         <label class="tc-stages" hidden>
           <input id="wbTwoStage" type="checkbox">
           分两步编辑
-          <small>先换姿势与场景，再用上一步结果换装。</small>
+          <small id="wbStageHelp">先做服饰，确认预览后再调整姿势。</small>
         </label>
+        <label class="tc-stage-speed" id="wbFastStageField" hidden>
+          <input id="wbFastStage" type="checkbox" checked>
+          首步使用 Tiny VAE 加速
+        </label>
+        <section class="tc-required-assets" id="wbRequiredAssets" aria-label="生成资源" hidden>
+          <small class="tc-resource-model">使用 Qwen Image 2.1 Turbo INT8 ConvRot</small>
+          <div class="tc-resource-row" data-wb-resource="adapter" hidden>
+            <span>姿势 LoRA · PoseStudio V3</span><button type="button" class="sm ghost" data-download-asset="adapter">下载 · 152 MiB</button>
+            <small role="status"></small>
+          </div>
+          <div class="tc-resource-row" data-wb-resource="adultAdapter" hidden>
+            <span>18+ LoRA</span><button type="button" class="sm ghost" data-download-asset="adultAdapter">下载 · 152 MiB</button>
+            <small role="status"></small>
+          </div>
+        </section>
         <div class="tc-local-material">
           <label for="wbLocalRole">本机素材类型</label>
           <div>
@@ -459,6 +495,10 @@
         <section class="prompt-panel" aria-labelledby="wbPromptTitle">
           <div class="sh"><b id="wbPromptTitle">生图提示词</b></div>
           <textarea id="wbPrompt" rows="4" aria-labelledby="wbPromptTitle" placeholder="描述你想生成的画面"></textarea>
+          <dl class="tc-stage-prompts" id="wbStagePrompts" hidden>
+            <dt>第 1 步 · 人物与服饰</dt><dd id="wbWardrobePrompt"></dd>
+            <dt>第 2 步 · 姿势</dt><dd id="wbPosePrompt"></dd>
+          </dl>
           <div class="prompt-tools">
             <div class="seg sm" role="group" aria-label="提示词语言">
               <button data-pl="en">英文</button>
@@ -1005,11 +1045,9 @@
     <h2 id="tcSettingsTitle">本机生成设置</h2>
     <p id="tcModelStatus" role="status"></p>
     <p><small id="tcReferenceInfo"></small></p>
-    <h3>LoRA</h3>
-    <div id="tcAdapters"></div>
+    <p>使用姿势参考时加载 PoseStudio V3。其余生成在开启 18+ 时加载专用 LoRA。</p>
     <div class="tc-settings-actions">
-      <button id="tcCloseSettings" type="button">取消</button>
-      <button id="tcSaveAdapters" class="pri" type="button">完成</button>
+      <button id="tcCloseSettings" class="pri" type="button">完成</button>
     </div>
   </dialog>
   <dialog id="tcQwenOptimization" aria-labelledby="tcQwenOptimizationTitle">
@@ -1054,6 +1092,31 @@
       <button id="tcCloseQwenOptimization" type="button">取消</button>
       <button id="tcSaveQwenOptimization" class="pri" type="button">完成</button>
     </div>
+  </dialog>
+  <dialog id="wbComposer" class="tc-studio-composer" aria-labelledby="wbComposerTitle">
+    <form id="wbComposerForm">
+      <header><h2 id="wbComposerTitle"></h2></header>
+      <div class="tc-composer-field">
+        <label for="wbComposerPrompt" id="wbComposerLabel"></label>
+        <textarea id="wbComposerPrompt" rows="5" maxlength="1000" required></textarea>
+        <fieldset id="wbComposerCanvas" class="tc-composer-canvas" hidden disabled>
+          <div class="tc-canvas-controls">
+            <label class="lab">画幅<select id="wbComposerAR" aria-describedby="wbComposerSizeHint"></select></label>
+            <label class="lab">尺寸<select id="wbComposerSize" aria-describedby="wbComposerSizeHint"></select></label>
+          </div>
+          <div id="wbComposerCustomSize" class="tc-custom-size" hidden>
+            <label class="lab">宽度<input id="wbComposerWidth" type="number" inputmode="numeric" min="256" max="2048" step="32" aria-describedby="wbComposerSizeHint"></label>
+            <label class="lab">高度<input id="wbComposerHeight" type="number" inputmode="numeric" min="256" max="2048" step="32" aria-describedby="wbComposerSizeHint"></label>
+          </div>
+          <small class="tc-size-hint" id="wbComposerSizeHint" aria-live="polite"></small>
+          <small class="tc-composer-notice" id="wbComposerAdapterNotice" role="status" hidden></small>
+        </fieldset>
+      </div>
+      <footer>
+        <button id="wbComposerCancel" class="ghost" type="button">取消</button>
+        <button id="wbComposerApply" class="pri" type="submit"></button>
+      </footer>
+    </form>
   </dialog>
   <script src="i18n.js" defer></script>
   <script src="catalog.js" defer></script>

@@ -29,7 +29,7 @@ enum EditingCanvasPreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct EditingCanvasDimensions: Equatable, Sendable {
+struct EditingCanvasDimensions: Codable, Equatable, Sendable {
     let width: Int
     let height: Int
 }

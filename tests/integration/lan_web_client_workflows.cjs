@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
 const path = require('node:path');
 const { after, before, test } = require('node:test');
 const { chromium } = require(process.env.TURBOCIDER_PLAYWRIGHT || 'playwright-core');
@@ -67,7 +68,10 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
           prompt: '历史任务提示词', media: [own.id], referenceAssets: [own], width: 512, height: 512, steps: 8 } });
       case '/fixture.png': return route.fulfill({ path: sample });
       case '/': return route.fulfill({ path: path.join(assets, 'index.html') });
-      default: return route.fulfill({ path: path.join(assets, path.basename(url.pathname)) });
+      default: {
+        const files = url.pathname.startsWith('/apps/org.turbocider.people-studio/samples/') ? path.dirname(sample) : assets;
+        return route.fulfill({ path: path.join(files, path.basename(url.pathname)) });
+      }
     }
   });
   await page.goto(origin + '/#' + hash);
@@ -76,6 +80,19 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
 
 function button(page, name) { return page.getByRole('button', { name, exact: true }); }
 function prompt(page) { return page.getByRole('textbox', { name: '提示词', exact: true }); }
+
+test('姿势工作室 has its own official entry alongside 人物工作室', async t => {
+  const pose = { id: 'org.turbocider.pose-studio', name: '姿势工作室', official: true, description: '3D 姿势工作台',
+    url: '/apps/org.turbocider.pose-studio/', permissions: [] };
+  const people = { id: 'org.turbocider.people-studio', name: '人物工作室', official: true,
+    url: '/apps/org.turbocider.people-studio/', permissions: [] };
+  const page = await workspace(t, 'apps', { readApps: () => [pose, people] });
+  const card = page.locator(`[data-app-id="${pose.id}"]`);
+  await card.getByRole('heading', { name: pose.name, exact: true }).waitFor();
+  assert.equal(await card.getByRole('link', { name: '打开 姿势工作室 ↗' }).getAttribute('href'), pose.url);
+  assert.equal(await card.getByRole('button', { name: '移除', exact: true }).count(), 0);
+  assert.equal(await page.locator('.look-person img').getAttribute('src'), people.url + 'samples/demo-person.webp');
+});
 
 test('the gallery, queue and settings work while the model catalog is unavailable', async t => {
   let unavailable = true, catalogRequests = 0, libraryRequests = 0;
@@ -1995,7 +2012,7 @@ test('priority: partial Mac image history keeps the surviving image number and c
   assert.deepEqual(sent[0]?.media, [jacket.id]);
 });
 
-async function peopleStudio(t, setup) {
+async function peopleStudio(t, setup, rig) {
   const miniAppOrigin = 'http://people-studio.test';
   const root = path.resolve(__dirname, '../../assets/mini-apps/people-studio');
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -2004,6 +2021,11 @@ async function peopleStudio(t, setup) {
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (url.origin !== miniAppOrigin) return route.abort();
+    if (url.pathname.startsWith('/pose-editor/')) {
+      const relative = url.pathname.slice('/pose-editor/'.length);
+      const file = relative.endsWith('/pose_studio_makehuman.v2.bin.gz') ? rig : path.join(root, '../pose-studio', relative);
+      return route.fulfill({ path: file });
+    }
     return route.fulfill({ path: path.join(root, url.pathname === '/' ? 'index.html' : url.pathname) });
   });
   await page.addInitScript(setup);
@@ -2011,6 +2033,379 @@ async function peopleStudio(t, setup) {
   await page.locator('#wbGo').waitFor();
   return page;
 }
+
+test('People Studio sizes default to the portrait and retain valid custom geometry', async t => {
+  const page = await peopleStudio(t, () => {
+    const key = 'geometry-draft';
+    const read = () => JSON.parse(localStorage.getItem(key) || '{}');
+    window.TurboCiderStorage = read();
+    window.TurboCider = {
+      platform: 'browser', createRequestID: () => 'geometry',
+      storage: { async set(name, value) { localStorage.setItem(key, JSON.stringify({ ...read(), [name]: value })); } },
+      call: async () => [], jobs: { async list() { return []; } },
+      workflow: { async plan(request) { window.geometry = request.shots[0]; throw Error('Geometry recorded'); } }
+    };
+  });
+  const ratio = page.locator('#wbAR'), size = page.locator('#wbSize'), go = page.locator('#wbGo');
+  const dimensions = async text => page.getByText(text + ' 像素', {exact: true}).waitFor();
+  assert.equal(await ratio.inputValue(), '1:2');
+  await dimensions('384 × 768');
+  await size.selectOption('1.5');
+  await dimensions('576 × 1152');
+  await size.selectOption('2');
+  await dimensions('768 × 1536');
+  await ratio.selectOption('2:1');
+  await dimensions('1536 × 768');
+  await ratio.selectOption('1:1');
+  await dimensions('1024 × 1024');
+  await size.selectOption('custom');
+  assert.equal(await ratio.isEnabled(), false);
+  await page.locator('#wbPrompt').fill('A fully clothed adult in a photography studio');
+  await page.locator('#wbWidth').fill('671');
+  assert.equal(await go.isEnabled(), false);
+  assert.equal(await page.locator('#wbWidth').getAttribute('aria-invalid'), 'true');
+  await page.locator('#wbWidth').fill('672');
+  await page.locator('#wbHeight').fill('896');
+  await dimensions('672 × 896');
+  await page.reload();
+  await dimensions('672 × 896');
+  await go.click();
+  await page.waitForFunction(() => window.geometry?.width === 672 && geometry.height === 896);
+  await ratio.evaluate(select => { select.value = 'auto'; });
+  await size.selectOption('1.5');
+  await go.click();
+  await page.waitForFunction(() => window.geometry?.matchReferenceAspect === true && geometry.canvasScale === 1.5);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await size.selectOption('custom');
+  const bounds = await page.locator('#wbCustomSize').boundingBox();
+  assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
+});
+
+test('People Studio creates people, round-trips 3D poses and selects the right on-demand LoRAs',
+  { skip: !process.env.TURBOCIDER_POSE_STUDIO_TEST_RIG, timeout: 75_000 }, async t => {
+  const page = await peopleStudio(t, () => {
+    const read = (key, fallback) => JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback));
+    const write = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+    const append = (key, value) => write(key, [...read(key, []), value]);
+    const next = () => { const id = read('sequence', 0) + 1; write('sequence', id); return 'fixture-' + id; };
+    const image = (id, name = '创作图片') => ({ id, name, width: 512, height: 512, url: '/samples/demo-person.webp' });
+    window.TurboCiderStorage = { adult: 'true', wbNoGarment: 'true', ...read('settings', {}) };
+    window.TurboCider = {
+      platform: 'browser', createRequestID: next,
+      storage: {
+        get: async key => read('settings', {})[key] || null,
+        set: async (key, value) => write('settings', { ...read('settings', {}), [key]: value })
+      },
+      call: async (method, payload) => {
+        if (method === 'models.list') return [{ id: 'qwen-image-2.1-turbo', installed: true }];
+        if (method === 'materials.catalog' || method === 'adapters.list') return [];
+        if (method === 'pose.assets.status') {
+          const installed = read('installed', []);
+          return { canManage: true, editorAvailable: true, assets: {
+            mannequin: {phase:'ready'}, adapter: {phase: installed.includes('adapter') ? 'ready' : 'missing'},
+            adultAdapter: {phase: installed.includes('adultAdapter') ? 'ready' : 'missing'}
+          }};
+        }
+        if (method === 'pose.assets.download') {
+          if (payload.asset === 'adultAdapter' && read('settings', {}).peopleAdultMode !== 'true') throw Error('18+ disabled');
+          append('installed', payload.asset);
+          return true;
+        }
+        if (method === 'pose.project.saveReference') { write('project-' + payload.id, payload.project); return image(payload.id); }
+        if (method === 'pose.project.reference') {
+          const project = read('project-' + payload.id, null);
+          if (!project) throw Error('Missing project');
+          return { image: image(payload.id, '3D 姿势'), project };
+        }
+        return [];
+      },
+      media: { url: id => image(id).url, get: async id => image(id), bundled: async name => image(name),
+        import: async (_file, name) => image(next(), name) },
+      workflow: { async plan(request) { append('plans', request); return {id:'plan'}; } },
+      jobs: { async list() { return []; }, async cancel() {},
+        async submit() { return read('plans', []).at(-1).shots.map(shot => {
+          const id = next();
+          if (read('failFinish', false)) {
+            write('failFinish', false);
+            return { id, state: 'failed', error: 'Fixture finishing error.' };
+          }
+          return { id, label: shot.label, state: 'succeeded', output: { ...image(id), width: shot.width ?? 512, height: shot.height ?? 512 },
+            createdAt: Date.now(), context: shot.context, prompt: shot.prompt };
+        }); } }
+    };
+  }, process.env.TURBOCIDER_POSE_STUDIO_TEST_RIG);
+  const chosen = page.locator('#wbPo .tc-pose-kind');
+  const planned = () => page.evaluate(() => JSON.parse(localStorage.getItem('plans') || '[]'));
+  const latest = async () => (await planned()).at(-1);
+  const installed = () => page.evaluate(() => JSON.parse(localStorage.getItem('installed') || '[]'));
+  const review = kind => page.locator(`#wbStageReview[data-kind="${kind}"]`).waitFor();
+  const approve = () => page.locator('#wbContinueStage').click();
+  const redo = () => page.locator('#wbRedoStage').click();
+  const poseLora = 'manifest.org.turbocider.pose-studio-v3@3.0.0';
+  const adultLora = 'manifest.org.turbocider.people-studio-adult@1.0.0';
+  assert.equal(await page.locator('#adultSw').getAttribute('aria-checked'), 'false');
+  assert.equal(await page.locator('#wbNoGarment').count(), 0);
+  await page.getByRole('button', { name: /选择服饰/ }).waitFor();
+  assert.deepEqual(await installed(), []);
+  await page.locator('#wbPo [data-pick="pose"]').click();
+  await page.locator('[data-pk-type="depth"][aria-pressed="true"]').waitFor();
+  await page.locator('#pkX').click();
+  await page.locator('#wbCreatePerson').click();
+  assert.equal(await page.locator('#wbComposerAR').inputValue(), '1:2');
+  await page.locator('#wbComposerAR').selectOption('16:9');
+  await page.locator('#wbComposerSize').selectOption('1.5');
+  await page.getByText('1024 × 576 像素', { exact: true }).waitFor();
+  await page.locator('#wbComposerPrompt').fill('长期开着摄影棚灯光的成年人物，穿运动服');
+  const screenshots = process.env.TURBOCIDER_PEOPLE_STUDIO_TEST_ARTIFACTS;
+  if (screenshots) {
+    await fs.mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: path.join(screenshots, 'person-canvas.png') });
+  }
+  await page.locator('#wbComposerApply').click();
+  await review('person');
+  assert.equal(await page.locator('#wbPersons .pp').count(), 0);
+  const firstPerson = await latest();
+  await redo();
+  await review('person');
+  const nextPerson = await latest();
+  assert.equal(firstPerson.workflow, 'people.character');
+  assert.notEqual(nextPerson.requestID, firstPerson.requestID);
+  assert.deepEqual(nextPerson.shots[0].adapters, []);
+  assert.deepEqual(nextPerson.shots.map(shot => [shot.width, shot.height]), [[1024, 576]]);
+  assert.equal(await page.locator('#wbAR').inputValue(), '1:2');
+  await approve();
+  await page.locator('#wbPersons .pp').waitFor();
+  const personID = await page.evaluate(() => WB._W.persons[0].tcMediaID);
+  await page.locator('#wbCreatePerson').click();
+  await page.locator('#wbComposerSize').selectOption('custom');
+  await page.locator('#wbComposerWidth').fill('401');
+  assert.equal(await page.locator('#wbComposerApply').isEnabled(), false);
+  await page.locator('#wbComposerWidth').fill('416');
+  await page.getByText('416 × 768 像素', { exact: true }).waitFor();
+  assert.equal(await page.locator('#wbComposerApply').isEnabled(), true);
+  await page.locator('#wbComposerCancel').click();
+
+  await page.locator('#wbCreatePose').click();
+  await page.locator('#view[data-ready=true]').waitFor({timeout: 20_000});
+  assert.equal(await page.locator('#tab-generate').isVisible(), false);
+  await page.locator('[data-pose="seat"]').click();
+  await page.locator('#apply-project').click();
+  await chosen.waitFor();
+  assert.equal(await page.locator('#wbPersons .pp').count(), 1);
+  assert.equal(await page.locator('#wbTwoStage').isChecked(), true);
+  await page.locator('[data-edit-pose]').click();
+  await page.locator('#view[data-ready=true]').waitFor({timeout: 20_000});
+  await page.locator('[data-pose="wave"]').click();
+  await page.locator('#apply-project').click();
+  await chosen.waitFor();
+  assert.equal(await chosen.count(), 1);
+  await page.locator('#wbSize').selectOption('1.5');
+  await page.getByText('576 × 1152 像素', {exact: true}).waitFor();
+  await page.locator('#wbGo').click();
+  await review('wardrobe');
+  assert.equal((await planned()).length, 3);
+  const first = await latest();
+  assert.deepEqual(first.shots[0].references, [{ role: 'person', mediaID: personID }]);
+  assert.deepEqual(first.shots[0].adapters, []);
+  assert.equal(first.shots[0].fastDecode, true);
+  assert.deepEqual(await installed(), []);
+  const oldPreviewID = await page.evaluate(() => WB._W.results[0].tcOutput);
+  await redo();
+  await review('wardrobe');
+  assert.notEqual((await latest()).requestID, first.requestID);
+  const previewID = await page.evaluate(() => WB._W.results[0].tcOutput);
+  assert.notEqual(previewID, oldPreviewID);
+  await page.evaluate(() => localStorage.setItem('failFinish', 'true'));
+  await approve();
+  await page.locator('#wbErr').getByText(/Fixture finishing error/).waitFor();
+  await page.locator('#wbRetry').click();
+  await review('pose');
+  const pose = (await latest()).shots[0];
+  assert.deepEqual(pose.references.map(ref => ref.role), ['pose', 'person']);
+  assert.equal(pose.references[1].mediaID, previewID);
+  assert.match(pose.prompt, /^Replace the pose of <image 2> with the pose of <image 1>\./);
+  assert.deepEqual(pose.adapters.map(item => item.id), [poseLora]);
+  assert.equal(pose.fastDecode, undefined);
+  assert.deepEqual([pose.width, pose.height], [576, 1152]);
+  assert.deepEqual(await installed(), ['adapter']);
+  const beforeBack = (await planned()).length;
+  await page.locator('#wbFinishHere').click();
+  await review('wardrobe');
+  assert.equal((await planned()).length, beforeBack);
+  assert.equal(await page.evaluate(() => WB._W.results[0].tcOutput), previewID);
+  await approve();
+  await review('pose');
+  const previousPose = await latest();
+  await redo();
+  await review('pose');
+  assert.notEqual((await latest()).requestID, previousPose.requestID);
+  assert.equal((await latest()).shots[0].references[1].mediaID, previewID);
+  const finalID = await page.evaluate(() => WB._W.results.at(-1).tcOutput);
+  await approve();
+  await page.getByRole('heading', { name: '第 2 步 · 成图' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(JSON.parse(localStorage.getItem('settings')).wbKeptPreviews)), [personID, finalID]);
+  assert.equal(await page.locator('#wbRes [data-ri]').count(), 2);
+
+  await page.locator('#adultSw').click();
+  await page.locator('#ageY').click();
+  const adultAsset = page.locator('[data-wb-resource="adultAdapter"]');
+  await adultAsset.getByText(/尚未下载/).waitFor();
+  assert.deepEqual(await installed(), ['adapter']);
+  await page.locator('#wbCreatePerson').click();
+  await page.locator('#wbComposerAdapterNotice').getByText(/尚未下载/).waitFor();
+  assert.equal(await page.locator('#wbComposerAR').inputValue(), '16:9');
+  await page.locator('#wbComposerCancel').click();
+  await page.locator('#wbTwoStage').uncheck();
+  await adultAsset.waitFor({ state: 'hidden' });
+  const onePass = (await planned()).length;
+  await page.locator('#wbGo').click();
+  await page.waitForFunction(n => JSON.parse(localStorage.getItem('plans')).length > n && !WB._W.busy, onePass);
+  assert.deepEqual((await latest()).shots[0].adapters.map(item => item.id), [poseLora]);
+  assert.equal((await latest()).adultMode, undefined);
+  assert.deepEqual(await installed(), ['adapter']);
+  await page.locator('#wbTwoStage').check();
+  await page.locator('#wbSize').selectOption('2');
+  await page.locator('#wbGo').click();
+  await review('wardrobe');
+  const mature = await latest();
+  assert.equal(mature.adultMode, true);
+  assert.equal(mature.shots.length, 1);
+  assert.doesNotMatch(mature.shots[0].prompt, /nude|remove the clothing/i);
+  assert.deepEqual(mature.shots[0].adapters.map(item => item.id), [adultLora]);
+  assert.deepEqual([mature.shots[0].width, mature.shots[0].height], [768, 1536]);
+  assert.deepEqual(await installed(), ['adapter', 'adultAdapter']);
+  await approve();
+  await review('pose');
+  assert.deepEqual((await latest()).shots[0].adapters.map(item => item.id), [poseLora]);
+  assert.equal((await latest()).adultMode, undefined);
+  await approve();
+  await page.locator('#adultSw').click();
+  await page.locator('#wbPo [data-rm="pose"]').click();
+  assert.equal(await page.locator('#adultSw').getAttribute('aria-checked'), 'false');
+
+  await page.locator('#wbPo [data-pick="pose"]').click();
+  await page.locator('[data-pk-type="depth"][aria-pressed="true"]').waitFor();
+  await page.locator('#pkG button[data-k]').first().click();
+  await page.locator('#pkDone').click();
+  await page.locator('#wbPo [data-type="depth"]').waitFor();
+  await page.locator('[data-wb-resource=adapter]').waitFor();
+  assert.equal(await page.locator('#wbTwoStage').isChecked(), true);
+  await page.locator('#wbFastStage').uncheck();
+  await page.locator('#wbTwoStage').uncheck();
+  const beforeSingle = (await planned()).length;
+  await page.locator('#wbGo').click();
+  await page.waitForFunction(n => JSON.parse(localStorage.getItem('plans')).length > n && !WB._W.busy, beforeSingle);
+  const singleDepth = await latest();
+  assert.equal(singleDepth.adultMode, undefined);
+  assert.deepEqual(singleDepth.shots[0].references.map(ref => ref.role), ['depth', 'person']);
+  assert.deepEqual(singleDepth.shots[0].adapters.map(item => item.id), [poseLora]);
+  assert.equal(singleDepth.shots[0].fastDecode, undefined);
+
+  await page.locator('#wbPersons [data-rmp]').click();
+  await page.locator('#wbTwoStage').check();
+  await page.locator('#wbGo').click();
+  await review('wardrobe');
+  const firstDepth = await latest();
+  assert.match(firstDepth.shots[0].prompt, /^Create a full-body studio photograph/);
+  assert.deepEqual(firstDepth.shots[0].references, []);
+  assert.deepEqual(firstDepth.shots[0].adapters, []);
+  const depthSource = await page.evaluate(() => WB._W.results[0].tcOutput);
+  await approve();
+  await review('pose');
+  const lastDepth = await latest();
+  assert.deepEqual(lastDepth.shots[0].references.map(ref => ref.role), ['depth', 'person']);
+  assert.equal(lastDepth.shots[0].references[1].mediaID, depthSource);
+  assert.deepEqual(lastDepth.shots[0].adapters.map(item => item.id), [poseLora]);
+  await page.locator('#wbFinishHere').click();
+  await review('wardrobe');
+  await page.locator('#wbFinishHere').click();
+  await page.locator('#toast.on').filter({ hasText: '已保留服饰预览' }).waitFor();
+});
+
+test('People Studio switches between wardrobe photos and text, and restores the confirmed settings', async t => {
+  const page = await peopleStudio(t, () => {
+    window.plannedShots = [];
+    const read = () => JSON.parse(localStorage.getItem('peopleSettings') || '{}');
+    window.TurboCiderStorage = { ...read(), wbTurboAdapters: JSON.stringify([{ id: 'appearance', strength: 0.7 }]) };
+    const asset = id => ({ id, name: id, url: '/samples/demo-person.webp', width: 384, height: 768 });
+    window.TurboCider = {
+      platform: 'browser', createRequestID: () => `job-${plannedShots.length}`,
+      storage: { async set(key, value) { localStorage.setItem('peopleSettings', JSON.stringify({ ...read(), [key]: value })); } },
+      call: async method => method === 'models.list' ? [{ id: 'qwen-image-2.1-turbo', installed: true }] :
+        method === 'pose.assets.status' ? { canManage: true, assets: { adapter: {phase: 'ready'} } } : [],
+      media: { bundled: async name => asset(name), get: async id => asset(id), import: async (_file, name) => asset(name) },
+      workflow: { async plan(request) { plannedShots.push(request.shots[0]); return { id: request.requestID }; } },
+      jobs: { async list() { return []; }, async submit(id) {
+        const shot = plannedShots.at(-1);
+        return [{ id, state: 'succeeded', output: asset(id), createdAt: Date.now(), context: shot.context, prompt: shot.prompt }];
+      } }
+    };
+  });
+  const review = kind => page.locator(`#wbStageReview[data-kind="${kind}"]`).waitFor();
+  const confirm = () => page.locator('#wbContinueStage').click();
+  await page.locator('#wbExample').click();
+  await page.locator('#wbPo .pick').waitFor();
+  await page.locator('#wbGo').click();
+  await review('wardrobe');
+  const first = await page.evaluate(() => plannedShots[0]);
+  assert.deepEqual(first.adapters, []);
+  assert.deepEqual(first.references.map(ref => ref.role), ['person', 'garment']);
+  assert.match(first.prompt, /^Dress the person in the reference garments/);
+  assert.doesNotMatch(first.prompt, /pose|posture|姿势/i);
+  await confirm();
+  await review('pose');
+  const finish = await page.evaluate(() => plannedShots[1]);
+  assert.deepEqual(finish.adapters.map(adapter => adapter.id), ['manifest.org.turbocider.pose-studio-v3@3.0.0']);
+  assert.equal(finish.references.some(ref => ref.role === 'garment'), false);
+  assert.equal(finish.references.find(ref => ref.role === 'person').mediaID, 'job-0');
+  assert.match(finish.prompt, /pose/i);
+  await confirm();
+
+  const description = 'a moss-green linen jacket with a cream shirt';
+  const typeWardrobe = async () => {
+    await page.locator('#wbCreateGarment').click();
+    await page.getByRole('dialog', { name: '创作服饰' }).waitFor();
+    await page.locator('#wbComposerPrompt').fill(description);
+  };
+  const screenshotDir = process.env.TURBOCIDER_PEOPLE_STUDIO_TEST_ARTIFACTS;
+  await typeWardrobe();
+  if (screenshotDir) {
+    await fs.mkdir(screenshotDir, { recursive: true });
+    await page.screenshot({ path: path.join(screenshotDir, 'wardrobe-composer.png') });
+  }
+  await page.locator('#wbComposerApply').click();
+  await page.locator('#wbG .tc-wardrobe-text').waitFor();
+  assert.equal(await page.locator('#wbG .pick').count(), 0);
+  await page.reload();
+  await page.locator('#wbG .tc-wardrobe-text').waitFor();
+  assert.match(await page.locator('#wbG').textContent(), /moss-green linen/);
+  await page.locator('#wbGo').click();
+  await review('wardrobe');
+  const textShot = await page.evaluate(() => plannedShots[0]);
+  assert.deepEqual(textShot.references.map(ref => ref.role), ['person']);
+  assert.match(textShot.prompt, /moss-green linen/);
+  await confirm();
+  await review('pose');
+  const poseShot = await page.evaluate(() => plannedShots[1]);
+  assert.doesNotMatch(poseShot.prompt, /moss-green linen/);
+  if (screenshotDir) await page.screenshot({ path: path.join(screenshotDir, 'pose-review.png') });
+  await confirm();
+  await page.waitForFunction(() => !WB._W.busy);
+  const restored = await page.evaluate(async () => {
+    const result = WB._W.results.at(-1);
+    return { errors: await WB.restoreRecord(result), wardrobe: WB._W.wardrobeText };
+  });
+  assert.deepEqual(restored, { errors: [], wardrobe: description });
+  await page.locator('#wbGFile').setInputFiles(personFiles('new-jacket.png'));
+  await page.locator('#wbG .pick').waitFor();
+  assert.equal(await page.locator('#wbG .tc-wardrobe-text').count(), 0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await typeWardrobe();
+  const composerBounds = await page.locator('#wbComposer').boundingBox();
+  assert.ok(composerBounds.x >= 0 && composerBounds.x + composerBounds.width <= 390);
+  await page.locator('#wbComposerCancel').click();
+  await page.locator('#wbG .pick').waitFor();
+});
 
 test('priority: People Studio checks staged task counts before resolving references or planning', async t => {
   const page = await peopleStudio(t, () => {
@@ -2050,7 +2445,7 @@ test('priority: People Studio checks staged task counts before resolving referen
   await page.getByText('12 个任务', { exact: true }).waitFor();
   await go.click();
   await page.waitForFunction(() => window.plannedBatches.length === 1);
-  assert.equal(await page.evaluate(() => plannedBatches[0].shots.length), 12);
+  assert.equal(await page.evaluate(() => plannedBatches[0].shots.length), 6);
 });
 
 test('People Studio retry recovers a job when the Mac queued it but the submit response was lost', async t => {

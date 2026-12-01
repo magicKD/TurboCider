@@ -18,6 +18,18 @@ final class ImageOutputTransaction: @unchecked Sendable {
     private var preserveForRecovery = false
     private var ownsDirectory = true
 
+    private struct Summary: Decodable {
+        let schema_version: Int
+        let model: String
+        let operation: String
+        let output: String
+        let width: Int
+        let height: Int
+        let steps: Int
+        let seed: Int
+        let warmup: Bool
+    }
+
     private static let crcTable: [UInt32] = (0..<256).map { value in
         var crc = UInt32(value)
         for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : 0xedb88320) }
@@ -112,31 +124,70 @@ final class ImageOutputTransaction: @unchecked Sendable {
                 Int64(value.st_ctimespec.tv_sec), Int64(value.st_ctimespec.tv_nsec)]
     }
 
-    func prepare(_ result: Data, expectedSHA256: String? = nil, expectedBytes: UInt64? = nil) throws -> Data {
-        struct Summary: Decodable {
-            let schema_version: Int
-            let model: String
-            let operation: String
-            let output: String
-            let width: Int
-            let height: Int
-            let steps: Int
-            let seed: Int
-            let warmup: Bool
-        }
-        guard verifiedFile == nil, !published else {
-            throw NativeFailure(message: "image_transaction_reused: 图片事务已使用。")
-        }
+    private func verifySummary(_ result: Data, width: Int, height: Int) throws {
         let summary: Summary
         do { summary = try JSONDecoder().decode(Summary.self, from: result) }
         catch { throw NativeFailure(message: "image_result_invalid: 生成器未返回有效图片结果。") }
         guard summary.schema_version == 1, !summary.warmup,
               summary.model == request.model, summary.operation == operation,
               summary.output == stagedURL.path,
-              summary.width == request.width, summary.height == request.height,
+              summary.width == width, summary.height == height,
               summary.steps == request.steps, summary.seed == request.seed else {
             throw NativeFailure(message: "image_result_mismatch: 图片结果与本次请求不一致。")
         }
+    }
+
+    /// Convert the staged render to the selected output geometry before publishing it.
+    func resize(_ result: Data, from render: NativeRequest) throws -> Data {
+        try verifySummary(result, width: render.width, height: render.height)
+        try Task.checkCancellation()
+        let before = try identity()
+        let fd = open(stagedURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw NativeFailure(message: "无法打开待缩放的图片。") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        guard try identity(fd: fd) == before else { throw NativeFailure(message: "待缩放的图片已发生变化。") }
+        try validatePNG(file, bytes: UInt64(before[2]))
+        guard render.width <= request.width, render.height <= request.height,
+              (64...2048).contains(request.width), (64...2048).contains(request.height),
+              let source = CGImageSourceCreateWithURL(stagedURL as CFURL, nil),
+              CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              image.width == render.width, image.height == render.height,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: request.width, height: request.height,
+                  bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw NativeFailure(message: "无法缩放生成的图片。")
+        }
+        context.interpolationQuality = .high
+        let scale = max(Double(request.width) / Double(image.width), Double(request.height) / Double(image.height))
+        let width = Double(image.width) * scale, height = Double(image.height) * scale
+        context.draw(image, in: CGRect(x: (Double(request.width) - width) / 2, y: (Double(request.height) - height) / 2,
+                                       width: width, height: height))
+        guard let resized = context.makeImage(), CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            throw NativeFailure(message: "无法解码待缩放的图片。")
+        }
+        let sibling = directory.appendingPathComponent("resized.png")
+        guard let writer = CGImageDestinationCreateWithURL(sibling as CFURL, "public.png" as CFString, 1, nil) else {
+            throw NativeFailure(message: "无法写入缩放后的图片。")
+        }
+        CGImageDestinationAddImage(writer, resized, nil)
+        guard CGImageDestinationFinalize(writer), try identity() == before, try identity(fd: fd) == before else {
+            throw NativeFailure(message: "缩放后的图片写入失败。")
+        }
+        try Task.checkCancellation()
+        guard rename(sibling.path, stagedURL.path) == 0 else { throw NativeFailure(message: "无法暂存缩放后的图片。") }
+        var receipt = try JSONSerialization.jsonObject(with: result) as! [String: Any]
+        receipt["width"] = request.width; receipt["height"] = request.height
+        receipt["render_width"] = render.width; receipt["render_height"] = render.height
+        return try JSONSerialization.data(withJSONObject: receipt)
+    }
+
+    func prepare(_ result: Data, expectedSHA256: String? = nil, expectedBytes: UInt64? = nil) throws -> Data {
+        guard verifiedFile == nil, !published else {
+            throw NativeFailure(message: "image_transaction_reused: 图片事务已使用。")
+        }
+        try verifySummary(result, width: request.width, height: request.height)
         try Task.checkCancellation()
         let before = try identity()
         let fd = open(stagedURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)

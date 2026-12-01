@@ -99,7 +99,7 @@ mkdir -p "$RES/ModelBrands"
 cp -X assets/branding/model-brands/* "$RES/ModelBrands/"
 cp -X assets/config/local-streaming-profile.json "$RES/"
 mkdir -p "$RES/MiniApps"
-cp -RX assets/mini-apps/people-studio "$RES/MiniApps/"
+cp -RX assets/mini-apps/people-studio assets/mini-apps/pose-studio "$RES/MiniApps/"
 cp -RX assets/web-studio "$RES/WebStudio"
 # Optional native-only image autoencoders. Never package conversion scripts,
 # .pth/pickle checkpoints, or a Python runtime. Users may also select their own

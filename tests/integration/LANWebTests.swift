@@ -154,7 +154,9 @@ import UniformTypeIdentifiers
         let store = NativeJobStore(directory: root)
         let studio = StudioState(directory: root)
         let appRoot = URL(fileURLWithPath: args[1])
-        let runtime = MiniAppRuntime(store: store, studio: studio, builtIn: appRoot)
+        let poseRoot = appRoot.deletingLastPathComponent().appendingPathComponent("pose-studio", isDirectory: true)
+        let pose = FileManager.default.fileExists(atPath: poseRoot.path) ? poseRoot : nil
+        let runtime = MiniAppRuntime(store: store, studio: studio, builtIn: appRoot, poseStudio: pose)
         guard let app = runtime.package(MiniAppPackage.officialID) else { throw Check(runtime.message ?? "Missing official app") }
         let mode: LANWebServer.Mode = serving && args[6] == "lan" ? .lan : .local
         let model = serving ? URL(fileURLWithPath: args[5]) : root.appendingPathComponent("planning-model")
@@ -228,6 +230,26 @@ import UniformTypeIdentifiers
         let entry = try await fetch(url, appPath, cookie: phone)
         let isolated = entry.response.value(forHTTPHeaderField: "Cross-Origin-Resource-Policy")
         try check(entry.status == 200 && entry.text().contains("_host.js") && isolated == "same-origin", "Missing protected app bootstrap")
+        if pose != nil {
+            guard let poseApp = runtime.package(MiniAppPackage.poseStudioID) else { throw Check("Missing built-in Pose Studio") }
+            let path = "/apps/\(poseApp.id)/"
+            let index = try await fetch(url, path, cookie: phone)
+            let worker = try await fetch(url, path + PoseStudioAssets.workerScripts[0], cookie: phone)
+            let rig = try await fetch(url, path + PoseStudioAssets.rigPath, cookie: phone)
+            let status = try await fetch(url, "/api/call", json: ["app": poseApp.id, "method": "pose.assets.status", "payload": [:]], cookie: phone)
+            let install = try await fetch(url, "/api/call", json: ["app": poseApp.id, "method": "pose.assets.download",
+                "payload": ["asset": "mannequin"]], cookie: phone)
+            try check(index.status == 200 && index.text().contains("studio.mjs") && index.text().contains("_host.js") &&
+                        worker.status == 200 && rig.status == 404 && status.status == 200 && install.status == 403,
+                      "Pose Studio assets must use the built-in route and opt-in host permissions.")
+            let editor = appPath + PoseStudioAssets.editorPrefix
+            let mountedPage = try await fetch(url, editor + "index.html", cookie: phone)
+            let mountedWorker = try await fetch(url, editor + PoseStudioAssets.workerScripts[0], cookie: phone)
+            let protectedPage = try await fetch(url, editor + "index.html")
+            try check(mountedPage.status == 200 && mountedPage.text().contains("../_host.js") &&
+                      mountedWorker.status == 200 && protectedPage.status == 401,
+                      "People Studio editor must mount the authenticated Pose Studio resources and use the parent bridge.")
+        }
         let asset = try await fetch(url, appPath + "samples/demo-person.webp", cookie: phone)
         try check(asset.status == 200 && asset.response.mimeType == "image/webp", "Missing bundled demo")
         let bad = try await fetch(url, "/api/media", bytes: asset.data)

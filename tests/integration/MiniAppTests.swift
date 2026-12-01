@@ -309,14 +309,25 @@ struct MiniAppTests {
                 document.querySelector('#wbAR').value = ratio;
                 """, arguments: ["useStages": staged, "ratio": portrait ? "1:2" : "1:1"], in: nil, contentWorld: .page)
             let complete = try await officialView.callAsyncJavaScript("""
-                const result = await document.querySelector('#wbGo').onclick();
+                const task = document.querySelector('#wbGo').onclick();
+                const review = document.querySelector('#wbStageReview');
+                if (useStages) for (const kind of ['wardrobe', 'pose']) {
+                    const shown = await Promise.race([task.then(() => false), new Promise(resolve => {
+                        const observer = new MutationObserver(() => {
+                            if (!review.hidden && review.dataset.kind === kind) { observer.disconnect(); resolve(true); }
+                        });
+                        observer.observe(review, {attributes:true, attributeFilter:['hidden', 'data-kind']});
+                    })]);
+                    if (shown) document.querySelector('#wbContinueStage').click();
+                }
+                const result = await task;
                 if (!result.got.length) return {error: result.errs.map(e => e.stack).join('; ')};
                 const record = result.got[0];
                 const after = await fetch(record.after);
                 const image = await createImageBitmap(await after.blob());
                 await document.querySelector('#wbUse').onclick();
                 return {width: image.width, height: image.height, id: record.tcID, source: WB._W.persons[0].tcMediaID};
-                """, arguments: [:], in: nil, contentWorld: .page) as? [String: Any] ?? [:]
+                """, arguments: ["useStages": staged], in: nil, contentWorld: .page) as? [String: Any] ?? [:]
             try require(complete["width"] as? Int == (portrait ? 384 : 512) &&
                         complete["height"] as? Int == (portrait ? 768 : 512) &&
                         complete["id"] as? String == complete["source"] as? String, "GPU and reuse in WebKit: \(complete)")
@@ -350,8 +361,8 @@ struct MiniAppTests {
             if staged {
                 let prior = try unwrap(store.jobs.dropFirst().first, "Missing staged parent")
                 try require(prior.hasOutput && prior.request.inputs?.count == 2 &&
-                            job.miniAppOrigin?.dependencies == [prior.id] && job.request.inputs?.first?.path == prior.request.output,
-                            "The outfit stage must consume the published pose output")
+                            job.miniAppOrigin?.dependencies == [prior.id] && job.request.inputs?.contains(where: { $0.path == prior.request.output }) == true,
+                            "The pose stage must consume the confirmed wardrobe output")
             }
             if let artifacts = ProcessInfo.processInfo.environment["TURBOCIDER_MINI_APP_TEST_ARTIFACTS"] {
                 let output = URL(fileURLWithPath: artifacts, isDirectory: true)
@@ -812,8 +823,8 @@ struct MiniAppTests {
         try require(browserAdapters?.first?["id"] as? String == adapter.id, "Choosing ordinary Qwen must preserve the LAN Turbo installation")
         let baseShot = MiniAppShot(prompt: "Keep both subjects", references: [.init(mediaID: nil, shotIndex: nil, role: .person),
                                                                              .init(mediaID: nil, shotIndex: nil, role: .garment)],
-                                   width: 512, height: 512, matchReferenceAspect: nil, referencePixelBudget: nil,
-                                   seed: nil, adapters: nil, label: nil, context: nil)
+                                   width: 512, height: 512, matchReferenceAspect: nil, canvasScale: nil, referencePixelBudget: nil,
+                                   seed: nil, adapters: nil, label: nil, context: nil, fastDecode: nil)
         let assets = [StudioAsset(path: "/fixture/person.png", name: "Person", width: 512, height: 512),
                       StudioAsset(path: "/fixture/garment.png", name: "Garment", width: 512, height: 512)]
         let baseRequest = try baseShot.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.modelID, steps: 40,
@@ -839,7 +850,7 @@ struct MiniAppTests {
         let outfit = try await runtime.call("media.bundled", payload: ["path": "samples/demo-outfit.webp"], app: app) as! [String: Any]
         let pose = try await runtime.call("media.bundled", payload: ["path": "samples/demo-pose-front.webp"], app: app) as! [String: Any]
         let refs = [["mediaID": mediaID, "role": "person"], ["mediaID": outfit["id"]!, "role": "garment"],
-                    ["mediaID": pose["id"]!, "role": "pose"]]
+                    ["mediaID": pose["id"]!, "role": "reference"]]
         var fluxRequest: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.flux", "engine": "flux2-klein-4b",
             "workbenchInstallationID": fluxID, "shots": [["prompt": "Combine the three subjects", "references": refs]]]
         let fluxPlan = try await runtime.call("workflow.plan", payload: fluxRequest, app: app) as? [String: Any]
@@ -860,13 +871,20 @@ struct MiniAppTests {
             _ = try await runtime.call("models.selectWorkbench", payload: ["id": initial], app: app)
             try encoder.truncate(atOffset: originalSize)
         }
-        let request: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.model",
+        let unapproved: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.model",
             "engine": Qwen21Installation.turboID, "workbenchInstallationID": target,
             "shots": [["prompt": "Keep this portrait", "references": [["mediaID": mediaID, "role": "person"]],
                        "referencePixelBudget": 512 * 512, "adapters": [["id": adapter.id]]]]]
+        try await rejected("invalidAdapter") {
+            try await runtime.call("workflow.plan", payload: unapproved, app: app)
+        }
+        let request: [String: Any] = ["requestID": UUID().uuidString, "workflow": "test.model",
+            "engine": Qwen21Installation.turboID, "workbenchInstallationID": target,
+            "shots": [["prompt": "Keep this portrait", "references": [["mediaID": mediaID, "role": "person"]]]]]
         let plan = try await runtime.call("workflow.plan", payload: request, app: app) as? [String: Any]
-        try require((plan?["jobs"] as? [[String: Any]])?.first?["residency"] as? String == "component_staged",
-                    "An explicit BF16 choice must accept the BF16-only adapter even after the default changed to INT8")
+        let plannedDefault = (plan?["jobs"] as? [[String: Any]])?.first
+        try require(plannedDefault?["residency"] as? String == "component_staged" && plannedDefault?["referenceSize"] as? Int == 1024,
+                    "The explicit BF16 choice should retain its full-sized reference path without a streaming budget")
         var stagedOverride = request
         stagedOverride["qwenOptimizationOverride"] = ["referenceSize": 512]
         let stagedPlan = try await runtime.call("workflow.plan", payload: stagedOverride, app: app) as? [String: Any]
