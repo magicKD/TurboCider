@@ -162,6 +162,19 @@
               <button type="button" id="fit-generation" class="text-button needs-rig" disabled>自动取景</button>
             </div>
             <div class="generation-sizes" id="generation-sizes" role="group" aria-labelledby="generation-size-label"></div>
+            <label class="generation-resolution">生成分辨率
+              <select id="generation-resolution">
+                <option value="1">标准（1×）</option>
+                <option value="1.5">1.5×</option>
+                <option value="2">2×</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <div id="generation-custom" class="generation-custom" hidden>
+              <label>宽度<input id="generation-width" type="number" min="256" max="2048" step="32" inputmode="numeric" aria-describedby="generation-size-error"></label>
+              <label>高度<input id="generation-height" type="number" min="256" max="2048" step="32" inputmode="numeric" aria-describedby="generation-size-error"></label>
+            </div>
+            <p id="generation-size-error" class="panel-copy generation-error" role="status" hidden>宽高须为 256–2048 内的 32 的倍数，总像素不超过 1,179,648。</p>
           </div>
           <label class="stacked optional-prompt">补充要求
             <textarea id="prompt" rows="2" maxlength="500" placeholder="例如保留原服装与背景"></textarea>

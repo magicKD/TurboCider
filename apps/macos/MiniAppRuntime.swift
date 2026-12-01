@@ -29,7 +29,7 @@ struct MiniAppReference: Codable, Sendable {
 }
 
 struct MiniAppShot: Codable, Sendable {
-    static let maximumPeopleCanvasPixels = 768 * 1536
+    private static let maximumBuiltInCanvasPixels = 768 * 1536
     private static let maximumStreamedCanvasPixels = 768 * 512
     struct Adapter: Codable, Sendable {
         let id: String
@@ -50,7 +50,8 @@ struct MiniAppShot: Codable, Sendable {
 
     func native(model: String, variant: String?, steps: Int, output: URL,
                 assets: [StudioAsset], loras: [NativeLoRA], supportsWeightStreaming: Bool = false,
-                workbenchModel: Bool = false, peopleCanvas: Bool = false) throws -> NativeRequest {
+                workbenchModel: Bool = false, peopleCanvas: Bool = false, poseCanvas: Bool = false,
+                tinyVAEPath: String? = nil) throws -> NativeRequest {
         let qwen = model == Qwen21Installation.modelID
         let canMatch = matchReferenceAspect == true && (!(qwen && !loras.isEmpty) ||
             (peopleCanvas && variant == Qwen21Installation.turboID))
@@ -61,7 +62,7 @@ struct MiniAppShot: Codable, Sendable {
         let matched = canMatch ? matchedCanvas(assets, scale: scale) : nil
         let width = self.width ?? matched?.width ?? 512, height = self.height ?? matched?.height ?? 512
         let minimumDimension = matchReferenceAspect == true || peopleCanvas ? 64 : 256
-        let maximumPixels = peopleCanvas ? Self.maximumPeopleCanvasPixels :
+        let maximumPixels = peopleCanvas || poseCanvas ? Self.maximumBuiltInCanvasPixels :
             (referencePixelBudget == nil ? 1_048_576 : Self.maximumStreamedCanvasPixels)
         let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, prompt.utf8.count <= 12_000, !prompt.contains("\0"),
@@ -87,9 +88,14 @@ struct MiniAppShot: Codable, Sendable {
         request.inputs = assets.map { NativeInput(kind: "image", role: "reference", path: $0.path) }
         request.width = width; request.height = height; request.steps = steps
         request.seed = seed ?? Int.random(in: 0...Int(Int32.max))
-        let streamingCanvas = width * height <= Self.maximumStreamedCanvasPixels &&
+        if let tinyVAEPath, fastDecode != false {
+            request.tiny_vae = NativeTinyVAEConfig(path: tinyVAEPath, encoder: "original", decoder: "tiny", preview: false, interval: 2)
+            request.allow_approximation = true
+        }
+        let streamedTinyGeneration = qwen && assets.isEmpty && request.tiny_vae != nil && width <= 1024 && height <= 1024
+        let streamedSharedBudget = referencePixelBudget != nil && width * height <= Self.maximumStreamedCanvasPixels &&
             (!assets.isEmpty || (width <= 512 && height <= 512))
-        request.residency = referencePixelBudget != nil && supportsWeightStreaming && loras.isEmpty && streamingCanvas
+        request.residency = supportsWeightStreaming && loras.isEmpty && (streamedTinyGeneration || streamedSharedBudget)
             ? "streamed" : "component_staged"
         if qwen {
             if !workbenchModel || variant != Qwen21Installation.modelID { request.allow_approximation = true }
@@ -1011,8 +1017,12 @@ final class MiniAppRuntime: ObservableObject {
         let referenceLimit = workbenchModel && selection.model == "flux2-klein-4b" ? 8 : 10
         if requestsAdapters { try authorize(.adapters, app) }
         let registered = requestsAdapters ? try compatibleAdapters(model: selection.model, path: selection.0) : []
-        let tinyPath = app.isPeopleStudio && selection.model == Qwen21Installation.modelID && input.shots.contains { $0.fastDecode == true }
-            ? tinyVAEPath(installation: selection.0) : nil
+        var tinyDraft = studio.draft
+        tinyDraft.modelID = selection.model
+        tinyDraft.modelPaths[selection.model] = selection.0.path
+        let defaultTinyDecode = (app.isPeopleStudio || app.isPoseStudio) && tinyDraft.supportsTinyVAE
+        let tinyPath = defaultTinyDecode && input.shots.contains { $0.fastDecode != false }
+            ? tinyVAEPath(for: tinyDraft) : nil
         var jobs: [NativeJob] = []
         var estimates: [[String: Int]] = []
         var optimizationNotes: [[String]] = []
@@ -1070,18 +1080,14 @@ final class MiniAppRuntime: ObservableObject {
             var candidate = try shot.native(model: selection.model, variant: selection.variant, steps: selection.steps,
                                            output: output, assets: assets, loras: adapterPaths,
                                            supportsWeightStreaming: supportsWeightStreaming, workbenchModel: workbenchModel,
-                                           peopleCanvas: app.isPeopleStudio)
+                                           peopleCanvas: app.isPeopleStudio, poseCanvas: app.isPoseStudio, tinyVAEPath: tinyPath)
             var notes = optimization.map {
                 Self.applyQwenEditOptimization($0, to: &candidate, installation: selection.0, assets: assets)
             } ?? []
-            if app.isPeopleStudio && shot.fastDecode == true {
-                if let tinyPath {
-                    candidate.tiny_vae = NativeTinyVAEConfig(path: tinyPath, encoder: "original", decoder: "tiny", preview: false, interval: 2)
-                    candidate.allow_approximation = true
-                    notes.append("首步预览使用 Tiny VAE 解码")
-                } else if selection.model == Qwen21Installation.modelID {
-                    notes.append("首步使用原版 VAE，可在模型中心安装 TAEQI2.1 加速")
-                }
+            if candidate.tiny_vae != nil {
+                notes.append("使用 Tiny VAE 解码")
+            } else if defaultTinyDecode && shot.fastDecode != false {
+                notes.append("使用原版 VAE，可在模型中心安装 Tiny VAE 加速")
             }
             let memoryHint = exactBaseQwen && !assets.isEmpty
                 ? "普通 Qwen Image 2.1 BF16 的参考图任务超出本机内存预算。可在工作台切换到 FLUX.2 Klein 4B 或 Qwen Image 2.1 Turbo。" : nil
@@ -1089,7 +1095,7 @@ final class MiniAppRuntime: ObservableObject {
             let exportSize: EditingCanvasDimensions?
             do {
                 let planned = try await Self.preflightCanvas(candidate, installation: selection.0, memoryHint: memoryHint,
-                    allowResize: app.isPeopleStudio && selection.variant == Qwen21Installation.turboID && supportsWeightStreaming)
+                    allowResize: (app.isPeopleStudio || app.isPoseStudio) && supportsWeightStreaming)
                 (candidate, estimate, exportSize) = planned
                 if let exportSize {
                     notes.append("以 \(candidate.width)×\(candidate.height) 生成，再缩放至 \(exportSize.width)×\(exportSize.height)")
@@ -1112,11 +1118,8 @@ final class MiniAppRuntime: ObservableObject {
                        jobs: jobs, estimates: estimates, optimizationNotes: optimizationNotes, peopleAdultMode: peopleAdultMode)
     }
 
-    private func tinyVAEPath(installation: URL) -> String? {
-        var draft = studio.draft
-        draft.modelID = Qwen21Installation.modelID
-        draft.modelPaths[draft.modelID] = installation.path
-        if let path = draft.resolvedTinyVAEPath, Qwen21Installation.isRegularFile(URL(fileURLWithPath: path)) { return path }
+    private func tinyVAEPath(for draft: StudioDraft) -> String? {
+        if let path = draft.availableTinyVAEPath { return path }
         guard let asset = TinyVAEAsset.all.first(where: { $0.id == draft.tinyArchitecture }),
               let installations = try? library().installations else { return nil }
         return asset.installedPath(in: installations)

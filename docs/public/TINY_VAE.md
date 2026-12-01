@@ -2,7 +2,8 @@
 
 支持 Qwen Image 2.1 的 TAEQI2.1（64 通道、16 倍缩放、RGBA）和 Z-Image
 的 TAEF1（16 通道、8 倍缩放、RGB）。原生 C++/MLX Metal 推理，不启动 Python、
-PyTorch 或上游仓库。原始 VAE 保持默认，Tiny 编码／最终解码是明确的近似选项。
+PyTorch 或上游仓库。创作页、Playground 和 LAN Web 在找到兼容权重时默认开启
+Tiny 实时预览，并用 Tiny 解码最终图。可关闭预览或选择原始解码器。Tiny 编码和最终解码为近似计算。
 
 在创作页或 Playground 的「Tiny VAE 与实时预览」展开项中：
 
@@ -27,7 +28,7 @@ Qwen 的同步 MLX 路线支持预览；实验性 native DiT／async step pair �
 TAEQI2.1，随后点击「用于创作」。下载助手使用原生 Swift/Foundation，固定
 官方版本、大小和 SHA256，校验后原子安装；支持进度、取消、重试与缓存复用。
 镜像不接收登录凭据，不能通过元数据替换版本或权重。该操作不切换基础模型、
-不覆盖原始 VAE。之后在创作页／Playground 展开 Tiny VAE 设置开启相应功能。
+不覆盖原始 VAE。可在创作页／Playground 展开 Tiny VAE 设置核对当前选择。
 
 官方单文件可直接原生加载，无需转换：
 

@@ -287,8 +287,8 @@ struct QwenEditOptimization: Codable, Equatable {
         if draft.promptEnhance {
             unavailable.append("工作台已按参考图角色编排提示词，图片编辑的提示词增强不参与。")
         }
-        if draft.tinyVAEEncoder == "tiny" || draft.tinyVAEDecoder == "tiny" || draft.tinyPreview {
-            unavailable.append("工作台使用原始 VAE 并展示整张结果，Tiny VAE 与逐步预览沿用创作页自己的设置。")
+        if draft.tinyVAEEncoder == "tiny" || draft.tinyPreview {
+            unavailable.append("工作台使用原始 VAE 编码参考图，在有 Tiny VAE 权重时用它解码成图。逐步预览在创作页使用。")
         }
     }
 
@@ -351,8 +351,16 @@ struct StudioDraft: Codable, Sendable {
     var qwen21ReferenceSize = 1024
     var tinyVAEPaths: [String: String] = [:]
     var tinyVAEEncoder = "original"
-    var tinyVAEDecoder = "original"
-    var tinyPreview = false
+    private var tinyVAEDecoderOverride: String?
+    private var tinyPreviewOverride: Bool?
+    var tinyVAEDecoder: String {
+        get { tinyVAEDecoderOverride ?? (usesDefaultTinyVAE ? "tiny" : "original") }
+        set { tinyVAEDecoderOverride = newValue }
+    }
+    var tinyPreview: Bool {
+        get { tinyPreviewOverride ?? usesDefaultTinyVAE }
+        set { tinyPreviewOverride = newValue }
+    }
     var tinyPreviewInterval = 2
     var residency = "resident"
     var seedvr2VAE: NativeSeedVR2VAEConfig?
@@ -374,7 +382,8 @@ struct StudioDraft: Codable, Sendable {
         case assets, loras, initImageID, lastImageID, keyframeBindingsVersion, loraStrategy, modelLoRAs, seedvr2VAE, upscaleAfterGeneration, upscaleModelPath, upscaleCompute, upscaleVariant, upscaleModelPaths, upscaleAutoPreload
         case qwen21DiTCache, qwen21DiTW8A8, qwen21DiTSmoothQuantConvRot, qwen21ReferenceSize
         case qwen21WeightCacheBudget, qwen21WeightCacheCustomMiB
-        case tinyVAEPaths, tinyVAEEncoder, tinyVAEDecoder, tinyPreview, tinyPreviewInterval
+        case tinyVAEPaths, tinyVAEEncoder, tinyPreviewInterval
+        case tinyVAEDecoderOverride = "tinyVAEDecoder", tinyPreviewOverride = "tinyPreview"
     }
     init(from decoder: Decoder) throws {
         self.init()
@@ -421,8 +430,8 @@ struct StudioDraft: Codable, Sendable {
         qwen21ReferenceSize = try c.decodeIfPresent(Int.self, forKey: .qwen21ReferenceSize) ?? 1024
         tinyVAEPaths = try c.decodeIfPresent([String: String].self, forKey: .tinyVAEPaths) ?? [:]
         tinyVAEEncoder = try c.decodeIfPresent(String.self, forKey: .tinyVAEEncoder) ?? "original"
-        tinyVAEDecoder = try c.decodeIfPresent(String.self, forKey: .tinyVAEDecoder) ?? "original"
-        tinyPreview = try c.decodeIfPresent(Bool.self, forKey: .tinyPreview) ?? false
+        tinyVAEDecoderOverride = try c.decodeIfPresent(String.self, forKey: .tinyVAEDecoderOverride)
+        tinyPreviewOverride = try c.decodeIfPresent(Bool.self, forKey: .tinyPreviewOverride)
         tinyPreviewInterval = try c.decodeIfPresent(Int.self, forKey: .tinyPreviewInterval) ?? 2
         residency = try c.decodeIfPresent(String.self, forKey: .residency) ?? residency
         seedvr2VAE = try c.decodeIfPresent(NativeSeedVR2VAEConfig.self, forKey: .seedvr2VAE)
@@ -532,13 +541,14 @@ struct StudioDraft: Codable, Sendable {
         for index in loras.indices where !canUseLoRA(loras[index]) { loras[index].enabled = false }
         guard usesQwen21InstalledRecipe else { return }
         if hasQwen21TurboCheckpoint { steps = 8 }
-        let streamingCanvas = supportsQwen21ConvrotStreaming && width <= 512 && height <= 512
+        streaming = StudioStreamingState()
+        let maxSide = qwen21ConvrotStreamingMaxSide
+        let streamingCanvas = supportsQwen21ConvrotStreaming && width <= maxSide && height <= maxSide
         if operation == "image.edit" && hasQwen21ConvrotCheckpoint {
             residency = "component_staged"
         } else {
             residency = streamingCanvas && (preferStreaming || residency != "resident") ? "streamed" : "resident"
         }
-        streaming = StudioStreamingState()
         profilePath = ""; promptEnhance = false
         qwen21DiTCache = "off"; qwen21DiTW8A8 = false; qwen21DiTSmoothQuantConvRot = false
         var config = acceleration ?? StudioAcceleration()
@@ -1016,8 +1026,11 @@ struct StudioDraft: Codable, Sendable {
         }
         if modelID == "qwen-image-2.1", residency == "streamed" {
             _ = try qwen21WeightCacheBytes()
-            guard supportsQwen21ConvrotStreaming, activeAssets.isEmpty, width <= 512, height <= 512 else {
-                throw NativeFailure(message: "Qwen ConvRot 流式加载支持不超过 512×512 的纯文生图。请调整尺寸或切换常驻加载。")
+            let maxSide = qwen21ConvrotStreamingMaxSide
+            guard supportsQwen21ConvrotStreaming, activeAssets.isEmpty, width <= maxSide, height <= maxSide else {
+                let guidance = hasQwen21TurboCheckpoint && maxSide == 512
+                    ? "启用 Tiny VAE 最终解码后可使用 1024×1024。" : "请调整尺寸或切换常驻加载。"
+                throw NativeFailure(message: "当前 Qwen ConvRot 流式文生图最高支持 \(maxSide)×\(maxSide)。" + guidance)
             }
             guard !usesANE, profilePath.isEmpty, activeLoRAs.isEmpty, !promptEnhance, qwen21DiTCache == "off",
                   !qwen21DiTW8A8, !qwen21DiTSmoothQuantConvRot else {

@@ -107,7 +107,11 @@ async function setup(t, viewport = { width: 1120, height: 740 }) {
       jobs: {
         async list() { return []; },
         async submit() { return [{id:'job-' + plans.length,state:'running',completed:1,total:8}]; },
-        async *watch(id) { yield {id,state:'succeeded',output:imports.at(-1),completed:8,total:8}; }
+        async *watch(id) {
+          const {width, height} = plans.at(-1).shots[0];
+          const resized = width === 1024 && height === 768 ? {renderWidth:896,renderHeight:672} : {};
+          yield {id,state:'succeeded',output:{...imports.at(-1),width,height},completed:8,total:8,...resized};
+        }
       }
     };
   });
@@ -280,20 +284,43 @@ test('real rig, joint editing, camera, PNG and V3 shot through the visible mini-
       await page.locator('#generate').click();
       await page.waitForFunction(size => document.querySelector('#job-phase').textContent === '生成完成 · ' + size, `${width} × ${height}`);
     }
+    await page.locator('[data-generation-size="square"]').click();
+    await page.locator('#generation-resolution').selectOption('2');
+    await page.waitForFunction(() => document.querySelector('#preview-image').naturalWidth === 543);
+    await page.locator('#generate').click();
+    await page.waitForFunction(() => document.querySelector('#job-phase').textContent === '生成完成 · 1024 × 1024');
+    await page.locator('#generation-resolution').selectOption('custom');
+    await changed(page, '#generation-width', 1000);
+    assert.equal(await page.locator('#generate').isDisabled(), true);
+    assert.equal(await page.locator('#generation-size-error').isVisible(), true);
+    await changed(page, '#generation-width', 2048);
+    assert.equal(await page.locator('#generate').isDisabled(), true, 'enforce area in addition to edge lengths');
+    await changed(page, '#generation-width', 1024);
+    await changed(page, '#generation-height', 768);
+    assert.equal(await page.locator('#generation-size-error').isVisible(), false);
+    await page.locator('#generate').click();
+    await page.waitForFunction(() => document.querySelector('#job-phase').textContent === '生成完成 · 1024 × 768 · 896 × 672 生成后缩放');
     const {calls, plans, imports} = await page.evaluate(() => testHost);
     assert.deepEqual(calls.filter(c => c.method === 'pose.assets.download').map(c => c.payload.asset), ['adapter']);
-    assert.equal(plans.length, 3);
-    assert.deepEqual(plans.map(({shots: [shot]}) => [shot.width, shot.height]), [[512,512], [768,384], [384,768]]);
+    const generationSizes = [[512,512], [768,384], [384,768], [1024,1024], [1024,768]];
+    assert.deepEqual(plans.map(({shots: [shot]}) => [shot.width, shot.height]), generationSizes);
     for (const [index, {shots: [shot]}] of plans.entries()) {
       const mannequin = imports[index + 1];
       assert.deepEqual(shot.references, [{mediaID:mannequin.id,role:'pose'},{mediaID:imports[0].id,role:'person'}]);
       assert.deepEqual(shot.adapters, [{id:'manifest.org.turbocider.pose-studio-v3@3.0.0',strength:1}]);
-      assert.deepEqual([mannequin.width,mannequin.height,mannequin.corner[3],mannequin.guides], [shot.width,shot.height,255,0]);
+      const sizes = [...generationSizes.slice(0, 3), [543,543], [627,470]];
+      assert.deepEqual([mannequin.width,mannequin.height,mannequin.corner[3],mannequin.guides], [...sizes[index],255,0]);
     }
     await screenshot(page, 'pose-studio-generation-portrait');
     const stillPNG = await savePNG(page);
     assert.deepEqual([stillPNG.width, stillPNG.height, stillPNG.corner[3]], [341,512,0], 'generation size does not change PNG export settings');
-    await page.locator('#capture-preview').click();
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('storage:scene.v1')).generationCustom?.height === 768);
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('#view').dataset.ready === 'true');
+    await page.locator('#tab-generate').click();
+    assert.equal(await page.locator('#generation-resolution').inputValue(), 'custom');
+    assert.equal(await page.locator('#generation-width').inputValue(), '1024');
+    assert.equal(await page.locator('#generation-height').inputValue(), '768');
     await page.locator('#tab-camera').click();
     await page.locator('#aspect').selectOption('3:2');
     await page.locator('#resolution').selectOption('2048');

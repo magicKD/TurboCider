@@ -218,7 +218,7 @@ struct ModelLibraryView: View {
                 hubTag("GPU · 流式加载")
                 hubTag("8 步")
             }
-            Text("选择 Turbo 安装后自动使用 8 步采样。双 INT8 ConvRot 支持最大 512×512 的流式文生图，M5 及更新芯片在 macOS 26.4 或更新版本使用 W8A8。")
+            Text("选择 Turbo 安装后自动使用 8 步采样。双 INT8 ConvRot 搭配 Tiny VAE 最终解码，支持最大 1024×1024 的流式文生图。M5 及更新芯片在 macOS 26.4 或更新版本使用 W8A8。")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("选择已下载的文件夹…") { chooseModel(Qwen21Installation.turboID) }

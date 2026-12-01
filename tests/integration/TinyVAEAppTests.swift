@@ -27,6 +27,51 @@ import ImageIO
         defer { try? FileManager.default.removeItem(at: temporary) }
         let weights = temporary.appendingPathComponent("taeqi2_1.safetensors")
         try Data([0]).write(to: weights)
+        var automatic = StudioDraft()
+        automatic.modelID = "qwen-image-2.1"
+        automatic.tinyVAEPaths["taeqi2_1"] = temporary.appendingPathComponent("missing.safetensors").path
+        let unavailable = try automatic.tinyVAEConfiguration()
+        try check(unavailable == nil, "missing optional Tiny VAE blocked automatic defaults")
+        automatic.tinyVAEPaths["taeqi2_1"] = weights.path
+        let defaultConfig = try automatic.tinyVAEConfiguration()
+        try check(defaultConfig?.decoder == "tiny" && defaultConfig?.preview == true && defaultConfig?.interval == 2,
+                  "available Tiny VAE was not used for preview and final decoding")
+        automatic.streaming.selection = .tier12
+        let calibrated = try automatic.tinyVAEConfiguration()
+        try check(calibrated == nil, "automatic Tiny VAE entered a calibrated streaming route")
+        automatic.streaming.selection = .off
+        automatic.tinyVAEDecoder = "original"
+        automatic.tinyPreview = false
+        let optedOut = try JSONDecoder().decode(StudioDraft.self, from: JSONEncoder().encode(automatic))
+        let optedOutConfig = try optedOut.tinyVAEConfiguration()
+        try check(optedOutConfig == nil, "saved original settings did not override automatic Tiny VAE")
+        let turbo = temporary.appendingPathComponent("turbo")
+        for relative in ["diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+                         "text_encoders/qwen3vl_8b_int8_convrot.safetensors"] {
+            let component = turbo.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: component.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0]).write(to: component)
+        }
+        automatic = StudioDraft()
+        automatic.modelID = "qwen-image-2.1"
+        automatic.modelPaths[automatic.modelID] = turbo.path
+        automatic.tinyVAEPaths["taeqi2_1"] = weights.path
+        automatic.width = 1024; automatic.height = 1024
+        automatic.normalizeQwen21CheckpointRecipe()
+        let largeOutput = temporary.appendingPathComponent("large.png")
+        let large = try automatic.request(output: largeOutput)
+        try check(large.width == 1024 && large.height == 1024 && large.steps == 8 && large.residency == "streamed" &&
+                  large.tiny_vae?.decoder == "tiny", "1024px request lost streamed Turbo or Tiny final decoding")
+        var restoredLarge = try JSONDecoder().decode(StudioDraft.self, from: JSONEncoder().encode(automatic))
+        restoredLarge.normalizeQwen21CheckpointRecipe(preferStreaming: false)
+        try check(restoredLarge.residency == "streamed", "restoring 1024px draft silently switched to resident")
+        restoredLarge.tinyVAEDecoder = "original"
+        do {
+            _ = try restoredLarge.request(output: largeOutput)
+            throw NativeFailure(message: "1024px streaming accepted original final decoding")
+        } catch let failure as NativeFailure {
+            try check(failure.message.contains("Tiny VAE 最终解码"), "1024px rejection did not explain the decoder requirement")
+        }
         draft.tinyVAEPaths["taeqi2_1"] = weights.path
         draft.tinyVAEEncoder = "tiny"
         draft.tinyVAEDecoder = "tiny"
@@ -92,8 +137,6 @@ import ImageIO
             studio.draft.tinyVAEPaths[asset.id] = weights.path
             try check(library.tinyVAEPath(asset) == nil, "bundle fixture has a downloaded installation")
             library.useTinyVAE(asset, studio: studio)
-            studio.draft.tinyPreview = true
-            studio.draft.tinyVAEDecoder = "tiny"
             let selected = try studio.draft.tinyVAEConfiguration()
             try check(studio.draft.tinyVAEPaths[asset.id] == nil && selected?.path == bundledPath
                 && selected?.preview == true && selected?.decoder == "tiny",

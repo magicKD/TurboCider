@@ -1482,14 +1482,18 @@ struct StudioView: View {
                 Text("LTX 会使用 64 的倍数；480/720 高度分别向下对齐为 448/704。121 帧约 5.04 秒。")
                     .font(.caption2).foregroundStyle(.secondary)
             } else {
+                let streamingLimit = studio.draft.supportsQwen21ConvrotStreaming && studio.draft.residency == "streamed"
+                    ? studio.draft.qwen21ConvrotStreamingMaxSide : nil
                 HStack { ForEach([256, 512, 768, 1024], id: \.self) { size in
                     Button("\(size)") { studio.draft.width = size; studio.draft.height = size }
                         .font(.caption).disabled((qwenCanvasLocked && size != 512) ||
-                            (studio.draft.supportsQwen21ConvrotStreaming && studio.draft.residency == "streamed" && size > 512))
+                            size > (streamingLimit ?? 1024))
                 } }
                 if studio.draft.modelID == "qwen-image-2.1" {
-                    if studio.draft.supportsQwen21ConvrotStreaming && studio.draft.residency == "streamed" {
-                        Text("流式加载的宽高上限均为 512，可手动输入 32 的倍数。")
+                    if let streamingLimit {
+                        let tinyHint = studio.draft.hasQwen21TurboCheckpoint && streamingLimit == 512
+                            ? "启用 Tiny VAE 最终解码后可使用 1024×1024。" : ""
+                        Text("流式加载的宽高上限均为 \(streamingLimit)，可手动输入 32 的倍数。" + tinyHint)
                             .font(.caption2).foregroundStyle(.secondary)
                     } else {
                         Menu("更多比例") {

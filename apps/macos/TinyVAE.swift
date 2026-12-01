@@ -55,6 +55,20 @@ extension StudioDraft {
             FileManager.default.fileExists(atPath: $0)
         }
     }
+    var usesDefaultTinyVAE: Bool {
+        supportsTinyVAE && streaming.selection == .off && !usesRuntimeANE && availableTinyVAEPath != nil
+    }
+    var qwen21ConvrotStreamingMaxSide: Int {
+        hasQwen21TurboCheckpoint && tinyVAEDecoder == "tiny" && availableTinyVAEPath != nil ? 1024 : 512
+    }
+    var availableTinyVAEPath: String? {
+        guard let path = resolvedTinyVAEPath, path.hasPrefix("/"),
+              FileManager.default.isReadableFile(atPath: path),
+              (try? URL(fileURLWithPath: path).resolvingSymlinksInPath()
+                .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        else { return nil }
+        return path
+    }
     func tinyVAEConfiguration() throws -> NativeTinyVAEConfig? {
         guard supportsTinyVAE else { return nil }
         guard ["original", "tiny"].contains(tinyVAEEncoder),
@@ -68,9 +82,7 @@ extension StudioDraft {
         guard streaming.selection == .off else {
             throw NativeFailure(message: "Tiny VAE／实时预览尚未标定流式内存档位，请先关闭内存档位。")
         }
-        guard let path = resolvedTinyVAEPath, path.hasPrefix("/"),
-            FileManager.default.fileExists(atPath: path)
-        else {
+        guard let path = availableTinyVAEPath else {
             throw NativeFailure(message: "请先在 Tiny VAE 设置中选择 \(tinyArchitecture).safetensors 模型。")
         }
         return NativeTinyVAEConfig(

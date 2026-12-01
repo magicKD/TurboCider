@@ -4,6 +4,9 @@ export const generationSizes = {
   landscape: { label: '横屏', width: 768, height: 384 },
   portrait: { label: '竖屏', width: 384, height: 768 }
 };
+export const generationScales = ['1', '1.5', '2', 'custom'];
+const maximumGenerationPixels = 768 * 1536;
+const maximumPoseReferencePixels = 768 * 384;
 export const shapeDefaults = { age: 25, gender: 0.5, height: 0.5, weight: 0.5, muscle: 0.5 };
 export const cameraDefaults = { yaw: 0, pitch: 0, zoom: 1, fov: 30, distance: 36, center: null, view: null };
 const renderDefaults = { aspect: '1:1', resolution: 1024, transparent: false, frame: true, lighting: 'studio' };
@@ -71,7 +74,31 @@ export function sceneState(value = {}) {
   }
   const generationSize = typeof value.generationSize === 'string' && Object.hasOwn(generationSizes, value.generationSize)
     ? value.generationSize : 'square';
-  return { schemaVersion: 1, shape, camera, render, generationSize, pose: value.pose ? poseState(value.pose) : null };
+  const generationCustom = validGenerationSize(value.generationCustom)
+    ? { width: value.generationCustom.width, height: value.generationCustom.height } : null;
+  const generationScale = generationScales.includes(value.generationScale) && (value.generationScale !== 'custom' || generationCustom)
+    ? value.generationScale : '1';
+  return { schemaVersion: 1, shape, camera, render, generationSize, generationScale, generationCustom,
+    pose: value.pose ? poseState(value.pose) : null };
+}
+
+export function validGenerationSize(size) {
+  if (!size) return false;
+  const { width, height } = size;
+  return [width, height].every(side => Number.isInteger(side) && side >= 256 && side <= 2048 && side % 32 === 0) &&
+    width * height <= maximumGenerationPixels;
+}
+
+export function generationOutput({ generationSize, generationScale, generationCustom }) {
+  if (generationScale === 'custom') return generationCustom;
+  const { width, height } = generationSizes[generationSize];
+  const scale = Number(generationScale);
+  return { width: width * scale, height: height * scale };
+}
+
+export function poseReferenceSize(width, height) {
+  const scale = Math.min(1, Math.sqrt(maximumPoseReferencePixels / (width * height)));
+  return [Math.floor(width * scale), Math.floor(height * scale)];
 }
 
 export function importScene(document) {

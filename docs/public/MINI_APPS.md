@@ -21,7 +21,7 @@ Use the gallery, full workbench or floating workbench to select references. The 
 - **人物 → 创作** opens the prompt composer with its own aspect ratio and size controls. The workbench displays the resulting portrait and offers **重新生成** or **使用此人物**. **服装 → 创作** adds a text description as the active wardrobe input. **选择服饰** and **上传** switch to image references when an image is selected.
 - The pose picker opens on **深度图** and also supports sketches. **姿势 → 创作** opens the **姿势工作室** editor. **保存并返回** adds a 3D reference to the current board. **修改** reopens the associated joints and camera. The editor saves the project and an unmarked PNG. A shot using a pose reference automatically uses PoseStudio V3.
 - **分两步编辑** is selected by default when the board has a pose. The first shot prepares the person and clothing from the selected images or outfit description. Select **确认并换姿势** to use that preview as the person reference for step two, or **结束在此** to keep the first result. Each step can be regenerated. At step two, **返回服饰** reopens the first preview and **确认成图** adds the selected batch to People Studio history.
-- **首步使用 Tiny VAE 加速** uses TAEQI2.1 to decode the first Qwen preview when the weights are available. The final image uses the original VAE. The model center can install the Tiny VAE independently.
+- Qwen shots use TAEQI2.1 to decode intermediate and final results when the weights are available. Reference images are encoded with the original VAE. Turn off **首步使用 Tiny VAE 加速** to use the original decoder for the first shot. The model center can install the Tiny VAE independently.
 - **18+** starts off, including on upgrade from the prior setting. The workspace remembers a new explicit choice. Every shot uses at most one managed LoRA. Pose shots use PoseStudio V3. Other shots use the pinned f23gg LoRA when 18+ is enabled and the base model when it is off. The UI shows a download prompt when the required adapter is missing. Both adapters use the Turbo INT8 ConvRot installation. [f23gg LoRA files](https://huggingface.co/f23gg/NSFW-LORA-Qwen-Image-2.1/tree/ed1acb15578a4d16d26032e8b8c10ca439843ecf)
 - Pose groups can render individually or as a model-generated sheet. Results support comparison, library history, use as the next person image, and native save dialogs. Closing the interface leaves submitted jobs running in the desktop task center.
 - **尺寸** defaults to 384×768 with **竖 1:2**. Choose 1.5× for 576×1152, 2× for 768×1536, another aspect ratio, or **自定义** for 32-pixel-aligned width and height. **画幅 → 按参考图** follows the main person image, pose or depth image, or the first reference, in that order. Large Turbo ConvRot requests that exceed the installed memory budget render at a smaller proportional size and export at the selected dimensions. The result displays both sizes when this happens.
@@ -46,12 +46,17 @@ three aspects, a long edge up to 2048 pixels and transparent backgrounds.
 
 The **生成** panel uses a separate, optional **下载 V3** action. A complete
 Qwen Image 2.1 Turbo INT8 ConvRot installation in the model library is required
-for generation. Choose a square (512 × 512), landscape (768 × 384), or portrait
-(384 × 768) output. **自动取景** fits the pose to the selected generation size.
-**生成构图** shows the mannequin image that will be sent with the character
-reference. The selected generation size is saved with the project. PNG export
-keeps its own size setting. The host applies V3 at strength 1 with the native
-eight-step recipe.
+for generation. Choose a square, landscape, or portrait aspect and 1×, 1.5×,
+or 2× resolution. At 2× the presets are 1024 × 1024, 1536 × 768, and 768 × 1536.
+Custom dimensions support 256–2048 pixels per side in multiples of 32, with
+up to 1,179,648 pixels total. **自动取景** fits the pose to the selected aspect.
+**生成构图** shows the mannequin reference, which is resized proportionally for
+large outputs. The selected generation size is saved with the project. PNG
+export keeps its own size setting. The host uses the eight-step component-staged
+recipe with V3 at strength 1, the original VAE for reference encoding, and
+TAEQI2.1 for final decoding when installed. If a selected size exceeds the
+device memory budget, the app can generate at a smaller proportional size and
+resize to the selected output dimensions. The job shows both dimensions.
 An authenticated Web workspace can edit and export. Asset installation from a
 browser requires permission to manage the Mac host.
 

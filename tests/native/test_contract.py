@@ -1593,6 +1593,33 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(plan({**text_only, 'width': 576, 'height': 1152})[0], 0)
         self.assertNotEqual(plan({**text_only, 'width': 1568, 'height': 768})[0], 0)
 
+    def test_qwen21_turbo_streamed_1024_with_tiny_final_decode(self):
+        request = dict(model='qwen-image-2.1', model_variant='qwen-image-2.1-turbo',
+                       operation='image.generate', prompt='A teapot', width=1024, height=1024,
+                       steps=8, audio=False, frames=1, execution='gpu', residency='streamed',
+                       allow_approximation=True)
+        with tempfile.TemporaryDirectory() as directory:
+            weights = Path(directory) / 'taeqi2_1.safetensors'
+            weights.touch()
+            tiny = dict(path=str(weights), decoder='tiny', preview=False)
+            for width, height in [(768, 768), (768, 1024), (1024, 768), (1024, 1024)]:
+                with self.subTest(width=width, height=height):
+                    code, result, error = plan({**request, 'width': width, 'height': height, 'tiny_vae': tiny})
+                    self.assertEqual(code, 0, error)
+                    self.assertEqual(result['residency'], 'streamed')
+            for invalid in (dict(width=1056), dict(height=1056), dict(height=1000),
+                            dict(model_variant='qwen-image-2.1', steps=20), dict(steps=7),
+                            dict(operation='image.edit', qwen21_reference_pixel_budget=512 * 512,
+                                 inputs=[dict(kind='image', role='reference', path='/tmp/reference.png')])):
+                with self.subTest(invalid=invalid):
+                    self.assertNotEqual(plan({**request, 'tiny_vae': tiny, **invalid})[0], 0)
+            code, _, error = plan(request)
+            self.assertNotEqual(code, 0)
+            self.assertIn('Tiny VAE final decoding', error)
+            self.assertNotEqual(plan({**request, 'tiny_vae': {**tiny, 'decoder': 'original', 'preview': True}})[0], 0)
+            code, _, error = plan({**request, 'width': 768, 'height': 512})
+            self.assertEqual(code, 0, error)
+
     def test_qwen21_experimental_pe_edit_contract(self):
         refs = [dict(kind='image', role='reference', path=f'/tmp/pe-ref-{i}.png') for i in range(10)]
         request = dict(model='qwen-image-2.1', operation='image.edit', prompt='Make it matte',

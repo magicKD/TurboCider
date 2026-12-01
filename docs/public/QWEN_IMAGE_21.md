@@ -30,8 +30,10 @@ proof.
 ## INT8 ConvRot streaming and weight-cache budget
 
 The App supports the original ModelScope Turbo INT8 ConvRot DiT with
-`qwen3vl_8b_int8_convrot.safetensors`. Select that installation, use text-to-image
-up to 512×512, and keep its authored eight-step schedule. In **高级参数**, choose
+`qwen3vl_8b_int8_convrot.safetensors`. Use its authored eight-step schedule and
+select Tiny VAE for final decoding to generate up to 1024×1024. Canvas dimensions
+are multiples of 32. The desktop controls offer up to 512×512 with the original
+final decoder. In **高级参数**, choose
 **模型驻留 → 流式加载**, then **权重缓存预算**. Choices are minimum residency
 (the default), 1/2/4/6/8 GiB, or a custom 1024–16384 MiB budget. The choice is
 saved with the draft and restored when reusing a task.

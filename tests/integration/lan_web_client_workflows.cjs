@@ -81,6 +81,47 @@ async function workspace(t, hash, { beforeReuse, beforeMacResults, failMacResult
 function button(page, name) { return page.getByRole('button', { name, exact: true }); }
 function prompt(page) { return page.getByRole('textbox', { name: '提示词', exact: true }); }
 
+test('Tiny VAE defaults follow the selected workflow unless the browser user overrides them', async t => {
+  const model = { ...catalog.models[0], id: 'z-image-turbo', operations: ['image.generate'],
+    installations: [{ ...catalog.models[0].installations[0], tinyVAEDefault: true }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model], preferred: model.id } });
+  await page.getByText('高级参数', { exact: true }).click();
+  const decoder = page.getByRole('checkbox', { name: 'Tiny VAE 解码' });
+  const preview = page.getByRole('checkbox', { name: '实时采样预览' });
+  const tier = page.getByRole('combobox', { name: '公共流式内存档位' });
+  assert.equal(await decoder.isChecked() && await preview.isChecked(), true);
+  await tier.selectOption('tier12');
+  assert.equal(await decoder.isChecked() || await preview.isChecked(), false);
+  await tier.selectOption('off');
+  assert.equal(await decoder.isChecked() && await preview.isChecked(), true);
+  await decoder.uncheck();
+  await prompt(page).fill('清晨的山间湖泊');
+  const submitted = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await button(page, '开始生成 ↗').click();
+  const payload = (await submitted).postDataJSON();
+  assert.equal(payload.tinyDecoder, false);
+  assert.equal('tinyPreview' in payload, false);
+});
+
+test('the Turbo composer offers a 1024 square canvas for streamed Tiny VAE output', async t => {
+  const model = { ...catalog.models[0], installations: [{ ...catalog.models[0].installations[0],
+    convrot: true, residency: 'streamed', tinyVAEDefault: true }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model] } });
+  const large = button(page, '1024 × 1024');
+  await large.waitFor();
+  await page.getByText('高级参数', { exact: true }).click();
+  const decoder = page.getByRole('checkbox', { name: 'Tiny VAE 解码' });
+  await decoder.uncheck();
+  assert.equal(await large.isDisabled(), true);
+  await decoder.check();
+  await large.click();
+  await prompt(page).fill('清晨的山间湖泊');
+  const submitted = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await button(page, '开始生成 ↗').click();
+  const payload = (await submitted).postDataJSON();
+  assert.deepEqual([payload.width, payload.height, payload.tinyDecoder], [1024, 1024, true]);
+});
+
 test('姿势工作室 has its own official entry alongside 人物工作室', async t => {
   const pose = { id: 'org.turbocider.pose-studio', name: '姿势工作室', official: true, description: '3D 姿势工作台',
     url: '/apps/org.turbocider.pose-studio/', permissions: [] };

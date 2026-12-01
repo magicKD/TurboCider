@@ -203,7 +203,7 @@
       const size = batch.canvas ?? canvasSize(batch.ar);
       if (phase === 1) {
         shots.push({ ...size, ...budget, references: [...groups.persons, ...groups.garments], prompt, adapters: adapterFor(false),
-          label: '人物与服饰', ...(batch.fastDecode ? { fastDecode: true } : {}), context: JSON.stringify(recipe) });
+          label: '人物与服饰', fastDecode: batch.fastDecode, context: JSON.stringify(recipe) });
         continue;
       }
       let persons = groups.persons;

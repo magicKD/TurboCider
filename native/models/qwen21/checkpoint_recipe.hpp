@@ -78,6 +78,7 @@ inline bool ordinary_adapter_list(const Request& r) {
     return std::none_of(r.loras.begin(), r.loras.end(), is_viggle_adapter);
 }
 inline constexpr int64_t maximum_streamed_turbo_canvas_pixels = 768 * 512;
+inline constexpr int maximum_streamed_turbo_tiny_side = 1024;
 inline constexpr int64_t maximum_staged_turbo_canvas_pixels = 768 * 1536;
 inline void validate_turbo_request(const Request& r) {
     const auto check=[](bool ok,const char* error){if(!ok)throw std::invalid_argument(error);};
@@ -113,12 +114,16 @@ inline bool convrot_stream_ane_requested(const Request &r) {
 inline void validate_convrot_stream_request(const Request &r) {
     const bool runtime_ane = convrot_stream_ane_requested(r);
     const bool turbo_gpu = r.model_variant == "qwen-image-2.1-turbo" && !runtime_ane && r.steps == 8;
-    const bool canvas = r.width >= 64 && r.height >= 64 && r.width % 32 == 0 && r.height % 32 == 0 &&
-        ((r.width <= 512 && r.height <= 512) ||
-         (turbo_gpu && r.width <= 2048 && r.height <= 2048 &&
-          int64_t(r.width) * r.height <= maximum_streamed_turbo_canvas_pixels));
     const bool generation = r.operation == "image.generate" && r.inputs.empty();
     const bool edit = turbo_gpu && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
+    const bool tiny_generation = turbo_gpu && generation && r.tiny_vae && r.tiny_vae->decoder == "tiny";
+    const bool canvas = r.width >= 64 && r.height >= 64 && r.width % 32 == 0 && r.height % 32 == 0 &&
+        ((r.width <= 512 && r.height <= 512) ||
+         (tiny_generation && r.width <= maximum_streamed_turbo_tiny_side && r.height <= maximum_streamed_turbo_tiny_side) ||
+         (turbo_gpu && r.width <= 2048 && r.height <= 2048 &&
+          int64_t(r.width) * r.height <= maximum_streamed_turbo_canvas_pixels));
+    if (!canvas && turbo_gpu && generation)
+        throw std::invalid_argument("Qwen21 ConvRot streaming supports Turbo text-to-image up to 1024x1024 with Tiny VAE final decoding and 32-aligned dimensions");
     if (!canvas || r.steps < 2 || r.steps > 40 || (!generation && !edit))
         throw std::invalid_argument("Qwen21 ConvRot streaming supports small text-to-image and eight-step Turbo GPU editing with a shared reference pixel budget");
     if (runtime_ane && r.qwen21_stream_weight_budget_bytes)

@@ -839,7 +839,8 @@ struct ModelLoadingSettings<Supplemental: View>: View {
             }.disabled(locked)
             if studio.draft.residency == "streamed" {
                 Qwen21WeightCacheView(studio: studio, locked: locked)
-                Text("按层读取编码器和 DiT，适用于最大 512×512 的文生图。M5 及更新芯片在 macOS 26.4 或更新版本使用 W8A8。")
+                let maxSide = studio.draft.qwen21ConvrotStreamingMaxSide
+                Text("按层读取编码器和 DiT，当前设置支持最大 \(maxSide)×\(maxSide) 的文生图。M5 及更新芯片在 macOS 26.4 或更新版本使用 W8A8。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         } else if studio.draft.modelID == "z-image-turbo-gguf" {

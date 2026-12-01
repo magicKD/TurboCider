@@ -1,6 +1,7 @@
 import { Mannequin } from './viewport.mjs';
 import { HAND_PRESETS } from './pose_studio/hand_presets.js';
-import { generationSizes, importScene, outputSize, poseRequest, poseState, sceneState, shapeDefaults, turbo } from './scene.mjs';
+import { generationOutput, generationSizes, importScene, outputSize, poseReferenceSize, poseRequest, poseState,
+  sceneState, shapeDefaults, turbo, validGenerationSize } from './scene.mjs';
 
 const host = window.TurboCider;
 const node = id => document.getElementById(id);
@@ -184,15 +185,26 @@ function showControls() {
   node('transparent').checked = scene.render.transparent;
   node('show-frame').checked = scene.render.frame;
   node('lighting').value = scene.render.lighting;
-  for (const button of all('[data-generation-size]')) {
-    button.setAttribute('aria-pressed', String(button.dataset.generationSize === scene.generationSize));
+  const custom = scene.generationScale === 'custom';
+  node('generation-resolution').value = scene.generationScale;
+  node('generation-custom').hidden = !custom;
+  if (custom) {
+    node('generation-width').value = scene.generationCustom.width;
+    node('generation-height').value = scene.generationCustom.height;
   }
+  for (const button of all('[data-generation-size]')) {
+    button.setAttribute('aria-pressed', String(!custom && button.dataset.generationSize === scene.generationSize));
+    const { width, height } = generationOutput({ generationSize: button.dataset.generationSize,
+      generationScale: custom ? '1' : scene.generationScale });
+    button.querySelector('small').textContent = `${width} × ${height}`;
+  }
+  checkGenerationSize();
   showFrame();
 }
 
 function frameSize() {
   if (activeTab === 'generate') {
-    const { width, height } = generationSizes[scene.generationSize];
+    const { width, height } = generationOutput(scene);
     return [width, height];
   }
   return outputSize(scene.render);
@@ -298,7 +310,8 @@ async function openRig() {
     rig = new Mannequin(node('rig-canvas'), {
       onPoseChange, onInteractionEnd: onPoseChange, onHistoryRestore: historyRestore,
       captureHistoryContext: () => ({ shape: { ...scene.shape }, camera: structuredClone(scene.camera),
-        render: { ...scene.render }, generationSize: scene.generationSize }),
+        render: { ...scene.render }, generationSize: scene.generationSize, generationScale: scene.generationScale,
+        generationCustom: scene.generationCustom }),
       onBoneSelectionChange: ({ boneName }) => {
         node('joint').value = boneName || '';
         node('selection-label').textContent = boneName ? boneLabel(boneName) : '人偶';
@@ -458,7 +471,7 @@ function refreshGenerate() {
     assets.adapter?.phase === 'failed' ? '下载失败' : '未安装';
   adapter.dataset.ready = String(supportedAdapter);
   const busy = startingJob || (job && !terminal.includes(job.state));
-  node('generate').disabled = !ready || !!morphing || !supportedAdapter || !character || !!busy;
+  node('generate').disabled = !ready || !!morphing || !supportedAdapter || !character || !!busy || !node('generation-size-error').hidden;
   node('generate-hint').textContent = assets.adapter?.error ||
     (!hasEngine ? '在模型中心安装或登记 Turbo INT8 ConvRot 后点刷新。' :
       !canManage && assets.adapter?.phase !== 'ready' ? '请在 Mac 或已授权的网页管理端下载 V3。' :
@@ -487,7 +500,8 @@ function showJob(value) {
   const labels = { queued: '等待生成', preparing: '准备参考图', running: '正在生成角色', finalizing: '正在保存', cancelling: '正在取消',
     cleanup_pending: '正在清理', succeeded: '生成完成', cancelled: '已取消', failed: '生成失败', interrupted: '任务已中断' };
   const resultSize = value.output?.width && value.output?.height ? ` · ${value.output.width} × ${value.output.height}` : '';
-  node('job-phase').textContent = value.error || (labels[value.state] || value.state) + resultSize;
+  const renderSize = value.renderWidth && value.renderHeight ? ` · ${value.renderWidth} × ${value.renderHeight} 生成后缩放` : '';
+  node('job-phase').textContent = value.error || (labels[value.state] || value.state) + resultSize + renderSize;
   const result = node('job-image');
   if (value.output) result.src = urlOf(value.output);
   else result.removeAttribute('src');
@@ -523,8 +537,9 @@ async function generate() {
     const adapter = adapterID;
     const prompt = node('prompt').value;
     // Capture before the first bridge call so later viewport edits cannot change the queued pose.
-    const { width, height } = generationSizes[scene.generationSize];
-    const blob = await capture(width, height, false);
+    const { width, height } = generationOutput(scene);
+    const [referenceWidth, referenceHeight] = poseReferenceSize(width, height);
+    const blob = await capture(referenceWidth, referenceHeight, false);
     const pose = await host.media.import(blob, 'pose-reference.png');
     const plan = await host.workflow.plan(poseRequest({ requestID: host.createRequestID(), pose: pose.id, person: source,
       adapterID: adapter, prompt, width, height }));
@@ -543,7 +558,8 @@ function queuePreview() {
   previewTimer = setTimeout(() => withFeedback(async () => {
     if (disposed || !ready || morphing || node('preview-layer').hidden) return;
     const isGenerating = activeTab === 'generate';
-    const [width, height] = isGenerating ? frameSize() : outputSize({ ...scene.render, resolution: Math.min(1024, scene.render.resolution) });
+    const [width, height] = isGenerating ? poseReferenceSize(...frameSize()) :
+      outputSize({ ...scene.render, resolution: Math.min(1024, scene.render.resolution) });
     const blob = await capture(width, height, !isGenerating && scene.render.transparent);
     if (disposed || sequence !== previewRevision || node('preview-layer').hidden) return;
     if (previewURL) URL.revokeObjectURL(previewURL);
@@ -566,7 +582,25 @@ function switchTab(tab, focus = false) {
   if (!node('preview-layer').hidden) queuePreview();
 }
 
-for (const [name, { label, width, height }] of Object.entries(generationSizes)) {
+function enteredGenerationSize() {
+  return { width: node('generation-width').valueAsNumber, height: node('generation-height').valueAsNumber };
+}
+
+function checkGenerationSize() {
+  const invalid = scene.generationScale === 'custom' && !validGenerationSize(enteredGenerationSize());
+  node('generation-size-error').hidden = !invalid;
+  for (const axis of ['width', 'height']) node('generation-' + axis).setAttribute('aria-invalid', String(invalid));
+  refreshGenerate();
+  return !invalid;
+}
+
+function updateGenerationSettings(changes) {
+  rig?.viewer.recordState();
+  Object.assign(scene, changes);
+  showControls(); updateCamera(); updateHistory(); sceneChanged();
+}
+
+for (const [name, { label }] of Object.entries(generationSizes)) {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'size-option';
@@ -575,15 +609,25 @@ for (const [name, { label, width, height }] of Object.entries(generationSizes)) 
   shape.className = 'size-shape';
   shape.setAttribute('aria-hidden', 'true');
   const size = document.createElement('small');
-  size.textContent = width + ' × ' + height;
   button.append(shape, label, size);
   button.onclick = () => {
-    if (scene.generationSize === name) return;
-    rig?.viewer.recordState();
-    scene.generationSize = name;
-    showControls(); updateCamera(); updateHistory(); sceneChanged();
+    const generationScale = scene.generationScale === 'custom' ? '1' : scene.generationScale;
+    if (scene.generationSize === name && scene.generationScale === generationScale) return;
+    updateGenerationSettings({ generationSize: name, generationScale });
   };
   node('generation-sizes').append(button);
+}
+node('generation-resolution').onchange = event => {
+  const generationScale = event.target.value;
+  const generationCustom = scene.generationCustom ?? (generationScale === 'custom' ? generationOutput(scene) : null);
+  updateGenerationSettings({ generationScale, generationCustom });
+};
+for (const axis of ['width', 'height']) {
+  const field = node('generation-' + axis);
+  field.oninput = checkGenerationSize;
+  field.onchange = () => {
+    if (checkGenerationSize()) updateGenerationSettings({ generationCustom: enteredGenerationSize() });
+  };
 }
 
 for (const button of all('[data-tab]')) {

@@ -315,8 +315,10 @@ struct PoseStudioTests {
                       final.request.loras?.count == 1 && final.request.loras?.first?.path.hasSuffix(PoseStudioAssets.Asset.adapter.filename) == true &&
                       poseReceipt?["lora_applied_projections"] as? Int == 192, "Incorrect wardrobe source, per-step LoRA, order, prompts, or geometry.")
             if env["TURBOCIDER_POSE_STUDIO_TEST_TINY_VAE"] != nil {
-                try check(first.request.tiny_vae?.decoder == "tiny" && final.request.tiny_vae == nil &&
-                          (receipt?["acceleration_selection"] as? String)?.contains("TAEQI2.1") == true, "Tiny VAE must actually decode the first preview only.")
+                try check(first.request.tiny_vae?.decoder == "tiny" && final.request.tiny_vae?.decoder == "tiny" &&
+                          (receipt?["acceleration_selection"] as? String)?.contains("TAEQI2.1") == true &&
+                          (poseReceipt?["acceleration_selection"] as? String)?.contains("TAEQI2.1") == true,
+                          "Tiny VAE must decode both the first preview and the final image.")
             }
             for (job, phase) in [(first, "preview"), (final, "final")] {
                 let data = try Data(contentsOf: URL(fileURLWithPath: job.request.output))
@@ -358,6 +360,10 @@ struct PoseStudioTests {
 
     static func runGPU(_ view: WKWebView, store: NativeJobStore, people: URL, resources: PoseStudioAssets,
                        live: Bool) async throws {
+        let env = ProcessInfo.processInfo.environment
+        let large = env["TURBOCIDER_POSE_STUDIO_TEST_LARGE_CANVAS"] == "1"
+        let published = large ? [1024, 1024] : [384, 768]
+        let referenceSize = large ? [543, 543] : published
         let reference = try Data(contentsOf: people.appendingPathComponent("samples/demo-person.webp")).base64EncodedString()
         let prepared = try await view.callAsyncJavaScript("""
             document.querySelector('#capture-preview').click();
@@ -365,7 +371,12 @@ struct PoseStudioTests {
             document.querySelector('#tab-camera').click();
             document.querySelector('[data-yaw="45"]').click();
             document.querySelector('#tab-generate').click();
-            document.querySelector('[data-generation-size="portrait"]').click();
+            document.querySelector(`[data-generation-size="${large ? 'square' : 'portrait'}"]`).click();
+            if (large) {
+              const resolution = document.querySelector('#generation-resolution');
+              resolution.value = '2';
+              resolution.dispatchEvent(new Event('change', {bubbles:true}));
+            }
             document.querySelector('#fit-generation').click();
             document.querySelector('#prompt').value = 'A full-body portrait from a three-quarter view. The person is seated on a simple low stool, with both knees bent and both feet visible.';
             const input = document.querySelector('#character-file');
@@ -375,40 +386,58 @@ struct PoseStudioTests {
             input.dispatchEvent(new Event('change',{bubbles:true}));
             document.querySelector('#adapter-action').click();
             return true;
-            """, arguments: ["data": reference], in: nil, contentWorld: .page)
+            """, arguments: ["data": reference, "large": large], in: nil, contentWorld: .page)
         try check(prepared as? Bool == true, "Could not choose a character and start V3 installation.")
         do {
             try await wait(view, "document.querySelector('#generate')?.disabled === false", seconds: live ? 180 : 20)
         } catch { throw Check("V3 installation or model selection failed: \(await resources.status())") }
         _ = try await view.evaluateJavaScript("document.querySelector('#generate').click()")
-        for _ in 0..<1100 {
+        for _ in 0..<(large ? 2600 : 1100) {
             if let latest = store.jobs.first, ["succeeded", "failed", "interrupted"].contains(latest.state) { break }
             try await Task.sleep(for: .milliseconds(100))
         }
         guard let job = store.jobs.first else { throw Check("No native job was submitted.") }
-        let receipt = try JSONSerialization.jsonObject(with: Data((job.resultJSON ?? "{}").utf8)) as? [String: Any]
+        let receiptData = Data((job.resultJSON ?? "{}").utf8)
+        let receipt = try JSONSerialization.jsonObject(with: receiptData) as? [String: Any]
         let dimensions = [job.request.width, job.request.height]
-        guard job.hasOutput, job.request.steps == 8, dimensions == [384, 768],
+        guard job.hasOutput, job.request.steps == 8,
+              [job.imagePublicationRequest.width, job.imagePublicationRequest.height] == published,
               job.request.inputs?.count == 2, job.request.residency == "component_staged",
               job.request.loras?.first?.strength == 1, receipt?["lora_applied_projections"] as? Int == 192 else {
             throw Check("Native Pose Studio result: \(job.state) \(job.error ?? "") \(receipt ?? [:])")
+        }
+        if let side = env["TURBOCIDER_POSE_STUDIO_TEST_RENDER_SIDE"].flatMap(Int.init), large {
+            try check(dimensions == [side, side], "Expected \(side)×\(side) native rendering, got \(dimensions).")
+        }
+        if env["TURBOCIDER_POSE_STUDIO_TEST_TINY_VAE"] != nil {
+            try check(job.request.tiny_vae?.encoder == "original" && job.request.tiny_vae?.decoder == "tiny" &&
+                      (receipt?["acceleration_selection"] as? String)?.contains("TAEQI2.1") == true,
+                      "Pose Studio must preserve reference encoding and use Tiny final decoding.")
         }
         let first = URL(fileURLWithPath: job.request.inputs![0].path)
         let second = URL(fileURLWithPath: job.request.inputs![1].path)
         let source = CGImageSourceCreateWithURL(first as CFURL, nil)
         let properties = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] }
-        try check(properties?[kCGImagePropertyPixelWidth] as? Int == 384 &&
-                    properties?[kCGImagePropertyPixelHeight] as? Int == 768 &&
+        try check(properties?[kCGImagePropertyPixelWidth] as? Int == referenceSize[0] &&
+                    properties?[kCGImagePropertyPixelHeight] as? Int == referenceSize[1] &&
                     first != second && job.request.prompt.contains("Use <image1> for pose") &&
                     job.request.prompt.contains("Use <image2> for person"), "Native reference order or capture dimensions changed.")
-        try await wait(view, "document.querySelector('#job-phase').textContent === '生成完成 · 384 × 768' && document.querySelector('#job-image').naturalWidth === 384 && document.querySelector('#job-image').naturalHeight === 768")
-        if let target = ProcessInfo.processInfo.environment["TURBOCIDER_POSE_STUDIO_TEST_ARTIFACTS"] {
+        var label = "生成完成 · \(published[0]) × \(published[1])"
+        if dimensions != published {
+            try check(large && dimensions[0] == dimensions[1] && dimensions[0] < published[0] && dimensions[0] % 32 == 0 &&
+                      receipt?["render_width"] as? Int == dimensions[0] && receipt?["render_height"] as? Int == dimensions[1],
+                      "Resizing must keep the aspect ratio and record the render dimensions.")
+            label += " · \(dimensions[0]) × \(dimensions[1]) 生成后缩放"
+        }
+        try await wait(view, "document.querySelector('#job-phase').textContent === '\(label)' && document.querySelector('#job-image').naturalWidth === \(published[0]) && document.querySelector('#job-image').naturalHeight === \(published[1])")
+        if let target = env["TURBOCIDER_POSE_STUDIO_TEST_ARTIFACTS"] {
             let fm = FileManager.default, folder = URL(fileURLWithPath: target, isDirectory: true)
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             try Data(contentsOf: first).write(to: folder.appendingPathComponent("native-seated-portrait-reference.png"))
             try Data(contentsOf: URL(fileURLWithPath: job.request.output)).write(to: folder.appendingPathComponent("native-seated-portrait-runtime.png"))
+            try receiptData.write(to: folder.appendingPathComponent("native-seated-portrait-receipt.json"))
         }
-        print("PASS native 384×768 seated portrait from WebKit, ordered dual reference, V3 strength 1, 192 actual projections")
+        print("PASS native Pose Studio \(dimensions[0])×\(dimensions[1]) render and \(published[0])×\(published[1]) export from WebKit, ordered dual reference, V3 strength 1, 192 actual projections")
     }
 
     static func wait(_ view: WKWebView, _ js: String, seconds: Int = 12) async throws {

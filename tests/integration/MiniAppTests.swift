@@ -469,6 +469,44 @@ struct MiniAppTests {
         try require(adapted.width == 512 && adapted.height == 512 && adapted.loras?.count == 1 &&
                     adapted.residency == "component_staged" && adapted.qwen21_reference_pixel_budget == 512 * 512,
                     "Automatic aspect with a Turbo LoRA must use its supported canvas and keep the adapter")
+        let tiny = "/taeqi2_1.safetensors"
+        let pose = try JSONDecoder().decode(MiniAppShot.self, from: Data(#"""
+            {"prompt":"Transfer the pose","width":1024,"height":1024,"referencePixelBudget":262144,
+             "references":[{"role":"pose"},{"role":"person"}]}
+            """#.utf8))
+        let staged = try pose.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.turboID,
+                                     steps: 8, output: output, assets: [outfit, asset], loras: [adapter],
+                                     supportsWeightStreaming: true, poseCanvas: true, tinyVAEPath: tiny)
+        try require(staged.width == 1024 && staged.height == 1024 && staged.residency == "component_staged" &&
+                    staged.qwen21_reference_pixel_budget == 512 * 512 && staged.loras?.map(\.path) == [adapter.path] &&
+                    staged.tiny_vae == NativeTinyVAEConfig(path: tiny, encoder: "original", decoder: "tiny", preview: false, interval: 2),
+                    "A 1024px built-in pose transfer should preserve references, stage the adapter and decode via Tiny VAE by default")
+        let tooLarge = try JSONDecoder().decode(MiniAppShot.self, from: Data(#"""
+            {"prompt":"Transfer the pose","width":1280,"height":1024,"referencePixelBudget":262144,
+             "references":[{"role":"pose"},{"role":"person"}]}
+            """#.utf8))
+        do {
+            _ = try tooLarge.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.turboID,
+                                    steps: 8, output: output, assets: [outfit, asset], loras: [adapter], poseCanvas: true)
+            throw Check("Pose transfer must enforce the staged canvas limit")
+        } catch let failure as MiniAppRuntime.Failure {
+            try require(failure.code == "invalidRequest", "Expected a size error for an oversized pose transfer")
+        }
+        for decode in ["", ",\"fastDecode\":false"] {
+            let character = try JSONDecoder().decode(MiniAppShot.self, from: Data("""
+                {"prompt":"Generate a portrait","width":1024,"height":1024,"references":[]\(decode)}
+                """.utf8))
+            let faster = try character.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.turboID,
+                                              steps: 8, output: output, assets: [], loras: [], supportsWeightStreaming: true,
+                                              peopleCanvas: true, tinyVAEPath: tiny)
+            let fallback = try character.native(model: Qwen21Installation.modelID, variant: Qwen21Installation.turboID,
+                                                steps: 8, output: output, assets: [], loras: [], supportsWeightStreaming: true,
+                                                peopleCanvas: true)
+            try require(faster.tiny_vae?.decoder == (decode.isEmpty ? "tiny" : nil) &&
+                        faster.residency == (decode.isEmpty ? "streamed" : "component_staged") &&
+                        fallback.tiny_vae == nil && fallback.residency == "component_staged",
+                        "Large built-in text generation streams with Tiny VAE and stages without it or after an explicit opt-out")
+        }
     }
 
     private static func testMaterials(_ official: WKWebView, _ example: WKWebView, _ materials: PeopleStudioMaterials,
@@ -921,9 +959,12 @@ struct MiniAppTests {
         let streamedJob = (streamedPlan?["jobs"] as? [[String: Any]])?.first
         let streamedNotes = streamedJob?["optimizationNotes"] as? [String] ?? []
         try require(streamedJob?["steps"] as? Int == 8 && streamedJob?["residency"] as? String == "streamed" &&
-                    streamedJob?["referencePixelBudget"] as? Int == 512 * 512 && streamedNotes.count == 3 &&
-                    streamedNotes.contains(where: { $0.contains("1024 MiB") }),
-                    "Streamed Turbo should retain the existing shared budget and explain incompatible overrides")
+                    streamedJob?["referencePixelBudget"] as? Int == 512 * 512 &&
+                    streamedNotes.contains(where: { $0.contains("共享参考图预算") }) &&
+                    streamedNotes.contains(where: { $0.contains("八步权重不支持") }) &&
+                    streamedNotes.contains(where: { $0.contains("1024 MiB") }) &&
+                    streamedNotes.contains(where: { $0.contains("原版 VAE") }),
+                    "Streamed Turbo should retain its shared budget and explain incompatible overrides and Tiny VAE fallback")
         streamedOverride.removeValue(forKey: "workbenchInstallationID")
         try await rejected("permissionDenied") {
             try await runtime.call("workflow.plan", payload: streamedOverride, app: app, device: UUID(), managesHost: true)

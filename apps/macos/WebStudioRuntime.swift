@@ -262,6 +262,7 @@ import UniformTypeIdentifiers
                 return ["id": item.id, "name": item.name, "configured": item.configured, "turbo": draft.hasQwen21TurboCheckpoint,
                         "convrot": draft.hasQwen21ConvrotCheckpoint, "residency": draft.residency,
                         "pruna": draft.resolvedPrunaVAEPath != nil, "steps": draft.steps,
+                        "tinyVAEDefault": draft.usesDefaultTinyVAE,
                         "loras": loras.map(loraInfo)]
             }
             let variants = LibraryRecipe.all.first { $0.modelID == model.id }?.downloadVariants ?? []
@@ -673,15 +674,20 @@ import UniformTypeIdentifiers
     }
 
     private func reuse(_ job: NativeJob, device: LANWebServer.Device) throws -> [String: Any] {
+        let request = job.request
+        let vae: [String: Any] = ["tinyEncoder": request.tiny_vae?.encoder == "tiny",
+                                  "tinyDecoder": request.tiny_vae?.decoder == "tiny",
+                                  "tinyPreview": request.tiny_vae?.preview == true,
+                                  "tinyPreviewInterval": request.tiny_vae?.interval ?? 2]
         if let raw = job.webOrigin?.recipe, let value = try JSONSerialization.jsonObject(with: raw) as? [String: Any] {
-            var replay = value
+            var replay = value.merging(vae) { _, actual in actual }
             replay.removeValue(forKey: "requestID")
             replay["seed"] = job.request.seed
             return try reuseReferences(replay, device: device)
         }
-        let request = job.request
         var result: [String: Any] = ["prompt": request.prompt, "operation": request.operation ?? "image.generate", "width": request.width,
             "height": request.height, "steps": request.steps, "seed": request.seed, "frames": request.frames]
+        result.merge(vae) { _, actual in actual }
         result["fps"] = request.fps
         result["audio"] = request.audio
         if let path = job.modelPath {
@@ -939,6 +945,7 @@ import UniformTypeIdentifiers
             guard strategy == "auto" || model.lora_strategies?.contains(strategy) == true else { throw failure(400, "LoRA 策略不可用。") }
             draft.loraStrategy = strategy
         }
+        if let tinyDecoder = input.tinyDecoder { draft.tinyVAEDecoder = tinyDecoder ? "tiny" : "original" }
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: input.residency != "resident")
         if let residency = input.residency {
             guard ["resident", "component_staged", "streamed"].contains(residency) else { throw failure(400, "加载方式无效。") }
@@ -965,8 +972,7 @@ import UniformTypeIdentifiers
         draft.promptEnhance = input.promptEnhance ?? false
         draft.promptEnhanceEditExperimental = input.promptEnhanceEdit ?? false
         draft.tinyVAEEncoder = input.tinyEncoder == true ? "tiny" : "original"
-        draft.tinyVAEDecoder = input.tinyDecoder == true ? "tiny" : "original"
-        draft.tinyPreview = input.tinyPreview ?? false
+        if let tinyPreview = input.tinyPreview { draft.tinyPreview = tinyPreview }
         draft.tinyPreviewInterval = input.tinyPreviewInterval ?? draft.tinyPreviewInterval
 
         if model.id == Qwen21Installation.modelID {

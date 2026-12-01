@@ -562,6 +562,10 @@
       if (!input.name || input.disabled || !['INPUT', 'SELECT', 'TEXTAREA'].includes(input.tagName) || input.type === 'file') continue;
       if (input.name === 'prompt') { activeDraft.prompt = input.value; continue; }
       if (input.name.startsWith('_')) continue;
+      if (input.dataset.tinyDefault !== undefined) {
+        input.checked = input.dataset.tinyDefault === 'true' && (form.elements.streaming?.value ?? 'off') === 'off';
+        continue;
+      }
       const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ?
         (input.value === '' ? undefined : Number(input.value)) : input.value || undefined;
       activeDraft.params[input.name] = value;
@@ -701,7 +705,7 @@
     form.append(storageNotice, guidance, output, run, resultMessage);
     form.addEventListener('input', event => {
       updateForm();
-      if (['width', 'height', 'matchAspect'].includes(event.target.name)) syncShapes();
+      if (['width', 'height', 'matchAspect', 'residency', 'tinyDecoder'].includes(event.target.name)) syncShapes();
       if (event.target.name === 'frames') syncDurationPresets();
       refreshSubmission();
       renderPreview();
@@ -732,7 +736,11 @@
       const shapes = node('div', null, 'shape-options');
       shapes.setAttribute('aria-label', '输出画幅');
       shapes.setAttribute('role', 'group');
-      const options = video ? [['正方形', 512, 512], ['竖屏', 384, 640], ['横屏', 640, 384], ['宽屏', 768, 448]] : presets;
+      const options = video ? [['正方形', 512, 512], ['竖屏', 384, 640], ['横屏', 640, 384], ['宽屏', 768, 448]] : [...presets];
+      if (page === 'create' && draft.operation === 'image.generate' && model?.id === 'qwen-image-2.1' &&
+          installation?.turbo && installation?.convrot && installation?.tinyVAEDefault) {
+        options.push(['1024 × 1024', 1024, 1024]);
+      }
       for (const [name, width, height] of options) {
         const choice = button(name, () => {
           draft.params.width = width; draft.params.height = height; draft.params.matchAspect = false;
@@ -741,6 +749,7 @@
           form.elements.width.dispatchEvent(new Event('input', { bubbles: true }));
         });
         choice.dataset.width = width; choice.dataset.height = height;
+        if (width === 1024 && height === 1024) choice.dataset.tinyCanvas = 'true';
         const frame = node('span', null, 'shape-glyph');
         frame.style.setProperty('--w', Math.round(16 * Math.min(1, width / height)) + 'px');
         frame.style.setProperty('--h', Math.round(16 * Math.min(1, height / width)) + 'px');
@@ -789,6 +798,10 @@
     if (!form) return;
     const { width, height, matchAspect } = form.elements;
     for (const choice of form.querySelectorAll('.shape-options button')) {
+      if (choice.dataset.tinyCanvas) {
+        const residency = form.elements.residency?.value;
+        choice.disabled = !form.elements.tinyDecoder?.checked && !['resident', 'component_staged'].includes(residency);
+      }
       const selected = !matchAspect?.checked && choice.dataset.width === width?.value && choice.dataset.height === height?.value;
       choice.setAttribute('aria-pressed', String(selected));
     }
@@ -877,8 +890,19 @@
         value => Number(value) * 1024 ** 3);
     }
     if (page !== 'upscale' && !video) {
-      grid.append(check('Tiny VAE 编码', 'tinyEncoder', params.tinyEncoder), check('Tiny VAE 解码', 'tinyDecoder', params.tinyDecoder),
-        check('实时采样预览', 'tinyPreview', params.tinyPreview), fieldNumber('预览步间隔', 'tinyPreviewInterval', params.tinyPreviewInterval, 1, 16));
+      const hasTinyDefault = installation?.tinyVAEDefault === true;
+      const useTinyDefault = hasTinyDefault && (params.streaming ?? 'off') === 'off';
+      grid.append(check('Tiny VAE 编码', 'tinyEncoder', params.tinyEncoder));
+      for (const [label, name] of [['Tiny VAE 解码', 'tinyDecoder'], ['实时采样预览', 'tinyPreview']]) {
+        const control = check(label, name, params[name] ?? useTinyDefault);
+        if (params[name] == null) {
+          const input = control.querySelector('input');
+          input.dataset.tinyDefault = String(hasTinyDefault);
+          input.addEventListener('input', () => delete input.dataset.tinyDefault);
+        }
+        grid.append(control);
+      }
+      grid.append(fieldNumber('预览步间隔', 'tinyPreviewInterval', params.tinyPreviewInterval, 1, 16));
       if (page !== 'template') {
         const upscalers = catalog.models.filter(item => item.coreML).flatMap(item => item.installations.map(entry => [entry.id, item.name]));
         if (upscalers.length) grid.append(selectRow('生成后自动超分', 'autoUpscale', [['', '关闭'], ...upscalers], '', true));
