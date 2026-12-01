@@ -23,14 +23,16 @@ ModelModule qwen21_module() {
             if (r.qwen21_reference_pixel_budget) {
                 const bool staged_gpu = r.residency == "component_staged" && qwen21::plain_gpu_reference_route(r);
                 const bool streamed_gpu = r.residency == "streamed" && (r.execution == "gpu" || r.execution == "auto");
+                const auto maximum_canvas = staged_gpu ? qwen21::maximum_staged_turbo_canvas_pixels :
+                    qwen21::maximum_streamed_turbo_canvas_pixels;
                 require(r.model_variant == "qwen-image-2.1-turbo" && r.operation == "image.edit" &&
                         (staged_gpu || streamed_gpu) &&
                         r.allow_approximation && r.qwen21_reference_size == 1024 && r.steps == 8 &&
                         r.qwen21_dit_cache == "off" && !r.prompt_enhance && !r.streaming.active() &&
                         !r.memory_constrained.enabled && !r.memory_budget_bytes &&
                         !r.inputs.empty() && r.inputs.size() <= qwen21::max_edit_references &&
-                        int64_t(r.width) * r.height <= 768 * 512,
-                        "shared reference pixels require eight-step Turbo GPU editing and a canvas of at most 393216 pixels");
+                        r.width <= 2048 && r.height <= 2048 && int64_t(r.width) * r.height <= maximum_canvas,
+                        "shared reference pixels require eight-step Turbo GPU editing within the selected residency's canvas limit");
                 (void)qwen21::reference_grid_quota(r.qwen21_reference_pixel_budget, int(r.inputs.size()), 0);
             }
             const bool runtime_cache=qwen21::configured_runtime_conservative_cache_request(r);
@@ -416,6 +418,10 @@ ModelModule qwen21_module() {
                 const bool viggle = !qwen21::ordinary_adapter_list(r);
                 const bool standard = !viggle && !experimental_adapter && qwen21::standard_gpu_lora_route(r);
                 const bool turbo = r.model_variant == "qwen-image-2.1-turbo";
+                const bool staged_turbo_canvas = standard && turbo && r.residency == "component_staged" &&
+                    r.width <= 2048 && r.height <= 2048 &&
+                    int64_t(r.width) * r.height <= qwen21::maximum_staged_turbo_canvas_pixels &&
+                    (r.operation == "image.generate" || r.qwen21_reference_pixel_budget > 0);
                 std::set<std::filesystem::path> paths;
                 for (const auto &adapter : r.loras)
                     require(!adapter.path.empty() && paths.insert(std::filesystem::path(adapter.path).lexically_normal()).second &&
@@ -423,7 +429,7 @@ ModelModule qwen21_module() {
                                 adapter.strength >= -8.f && adapter.strength <= 8.f,
                             "Qwen21 LoRA requires distinct transformer adapters with finite strength -8...8");
                 require(r.loras.size() <= (standard ? 8 : 1) && r.lora_strategy == "inference_time" &&
-                            ((r.width == 512 && r.height == 512) || lora_1024) &&
+                            ((r.width == 512 && r.height == 512) || staged_turbo_canvas || lora_1024) &&
                             r.inputs.size() <= (standard && r.qwen21_reference_size == 1024 ? qwen21::max_edit_references : 3),
                         "Qwen21 LoRA exceeds the selected route's reference, adapter or canvas limits");
                 if (viggle || experimental_adapter) {

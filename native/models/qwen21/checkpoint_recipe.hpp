@@ -77,6 +77,8 @@ inline bool is_viggle_adapter(const LoRAAsset& adapter) {
 inline bool ordinary_adapter_list(const Request& r) {
     return std::none_of(r.loras.begin(), r.loras.end(), is_viggle_adapter);
 }
+inline constexpr int64_t maximum_streamed_turbo_canvas_pixels = 768 * 512;
+inline constexpr int64_t maximum_staged_turbo_canvas_pixels = 768 * 1536;
 inline void validate_turbo_request(const Request& r) {
     const auto check=[](bool ok,const char* error){if(!ok)throw std::invalid_argument(error);};
     check(r.steps==8,"Qwen21 Turbo requires its authored eight-step schedule");
@@ -113,7 +115,8 @@ inline void validate_convrot_stream_request(const Request &r) {
     const bool turbo_gpu = r.model_variant == "qwen-image-2.1-turbo" && !runtime_ane && r.steps == 8;
     const bool canvas = r.width >= 64 && r.height >= 64 && r.width % 32 == 0 && r.height % 32 == 0 &&
         ((r.width <= 512 && r.height <= 512) ||
-         (turbo_gpu && r.width <= 2048 && r.height <= 2048 && int64_t(r.width) * r.height <= 768 * 512));
+         (turbo_gpu && r.width <= 2048 && r.height <= 2048 &&
+          int64_t(r.width) * r.height <= maximum_streamed_turbo_canvas_pixels));
     const bool generation = r.operation == "image.generate" && r.inputs.empty();
     const bool edit = turbo_gpu && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
     if (!canvas || r.steps < 2 || r.steps > 40 || (!generation && !edit))

@@ -1572,10 +1572,26 @@ class ContractTests(unittest.TestCase):
         code, streamed, error = plan({**compact_request, 'residency': 'streamed'})
         self.assertEqual(code, 0, error)
         self.assertEqual(streamed['residency'], 'streamed')
+        self.assertNotEqual(plan({**compact_request, 'residency': 'streamed', 'width': 576, 'height': 1152})[0], 0)
         for invalid in (dict(qwen21_reference_pixel_budget=True), dict(qwen21_reference_pixel_budget=512 * 512 + 1024),
                         dict(qwen21_reference_pixel_budget=1024), dict(qwen21_reference_pixel_budget=512 * 512 - 1),
-                        dict(qwen21_reference_size=512), dict(width=544), dict(residency='resident')):
+                        dict(qwen21_reference_size=512), dict(width=1568), dict(residency='resident')):
             self.assertNotEqual(plan({**compact_request, **invalid})[0], 0, invalid)
+
+        adapter = dict(path='VNCCS_QI2_PoseStudioV3.safetensors', strength=1, role='transformer')
+        adapted = {**compact_request, 'inputs': references[:2], 'loras': [adapter]}
+        for width, height in [(512, 512), (384, 768), (768, 384), (576, 1152), (768, 1536)]:
+            with self.subTest(width=width, height=height):
+                code, result, error = plan({**adapted, 'width': width, 'height': height})
+                self.assertEqual(code, 0, error)
+                self.assertEqual(result['lora_strategy'], 'inference_time')
+                self.assertEqual(result['residency'], 'component_staged')
+        for invalid in (dict(qwen21_reference_pixel_budget=0), dict(width=1568), dict(residency='streamed'),
+                        dict(model_variant='qwen-image-2.1', steps=25)):
+            self.assertNotEqual(plan({**adapted, **invalid})[0], 0, invalid)
+        text_only = {**request, 'operation':'image.generate', 'inputs':[], 'loras':[adapter]}
+        self.assertEqual(plan({**text_only, 'width': 576, 'height': 1152})[0], 0)
+        self.assertNotEqual(plan({**text_only, 'width': 1568, 'height': 768})[0], 0)
 
     def test_qwen21_experimental_pe_edit_contract(self):
         refs = [dict(kind='image', role='reference', path=f'/tmp/pe-ref-{i}.png') for i in range(10)]

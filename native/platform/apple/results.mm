@@ -437,7 +437,7 @@ NSDictionary *to_dictionary(const ModelDescriptor &d) {
                 @"schema_v1_field": @"qwen21_reference_pixel_budget",
                 @"schema_v2_field": @"parameters.qwen21_reference_pixel_budget",
                 @"maximum": @(qwen21::maximum_reference_pixel_budget), @"alignment": @(qwen21::reference_grid_pixels),
-                @"constraints": @"Eight-step Turbo GPU editing. ConvRot supports streamed weights and demand-paged prefix KV. 32-aligned reference rasters share one total pixel budget."
+                @"constraints": @"Eight-step Turbo GPU editing within the selected residency's canvas limit. Component-staged GPU supports ordinary inference-time LoRA. ConvRot supports streamed weights and demand-paged prefix KV. 32-aligned reference rasters share one total pixel budget."
             },
             @"sizing": @"approximate squared-pixel area, preserving aspect ratio with 32-aligned dimensions",
             @"base_approximation_sizes": @[@256, @512],
