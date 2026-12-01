@@ -5,6 +5,7 @@
 #include <chrono>
 #include "encoder_attention.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <tuple>
@@ -23,8 +24,44 @@ Tensor rotate_half(const Tensor &x, const Tensor &cosine, const Tensor &sine) {
     return x * cosine + mx::concatenate({-halves[1], halves[0]}, -1) * sine;
 }
 using BlockFunction=std::function<std::vector<Tensor>(const std::vector<Tensor>&)>;
+bool configured_rope_fusion() {
+    // Process-fixed so a Session cannot mix conditioning between recipes.
+    static const bool enabled = [] {
+        const char *value = std::getenv("TURBOCIDER_QWEN21_ENCODER_ROPE_FUSION");
+        require(!value || std::string_view(value) == "0" || std::string_view(value) == "1",
+                "Qwen encoder RoPE fusion requires 0 or 1");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+Tensor mrope_angles(const Tensor &positions, const TextConfig &config, bool gather) {
+    const int half = config.head_dim / 2;
+    const auto frequency = Tensor(1.f) / mx::power(Tensor(config.theta),
+        mx::arange(0, config.head_dim, 2, mx::float32) / float(config.head_dim));
+    std::vector<int> axes(half);
+    for (int column = 0; column < half; ++column) {
+        if (column % 3 == 1 && column < config.mrope_sections[1] * 3) axes[column] = 1;
+        if (column % 3 == 2 && column < config.mrope_sections[2] * 3) axes[column] = 2;
+    }
+    if (gather) {
+        // Select one position per frequency before the same FP32 product.
+        const auto selected = mx::transpose(mx::take(positions, Tensor(axes.data(), {half}, mx::int32), 0));
+        return mx::astype(selected, mx::float32) * frequency;
+    }
+    const int count = positions.shape(1);
+    std::vector<Tensor> angles;
+    for (int axis = 0; axis < 3; ++axis)
+        angles.push_back(mx::reshape(mx::astype(slice_axis(positions, 0, axis, axis + 1), mx::float32), {count, 1}) * frequency);
+    std::vector<Tensor> columns;
+    for (int column = 0; column < half; ++column)
+        columns.push_back(slice_axis(angles[axes[column]], 1, column, column + 1));
+    return mx::concatenate(columns, -1);
+}
+
 std::vector<Tensor> attention_block(const Tensor &hidden,const Tensor &cosine,const Tensor &sine,
-    const std::optional<Tensor> &mask,const Weights &weights,const TextConfig &config,const std::string &p) {
+    const std::optional<Tensor> &mask,const Weights &weights,const TextConfig &config,const std::string &p,
+    const BlockFunction *fused_rope = nullptr) {
     auto normalize=[&](const Tensor &x,const std::string &key) {
         return config.fused_gpu_prefill ? metal::encoder_rms(x,weights.at(key),config.epsilon) : vl_norm(x,weights.at(key),config.epsilon);
     };
@@ -44,8 +81,15 @@ std::vector<Tensor> attention_block(const Tensor &hidden,const Tensor &cosine,co
         auto pair=metal::encoder_qk(q,k,weights.at(p+".self_attn.q_norm.weight"),weights.at(p+".self_attn.k_norm.weight"),cosine,sine,config.epsilon);
         q=pair[0];k=pair[1];
     }else {
-        q=rotate_half(vl_norm(heads(q,config.heads,config.head_dim),weights.at(p+".self_attn.q_norm.weight"),config.epsilon),cosine,sine);
-        k=rotate_half(vl_norm(heads(k,config.kv_heads,config.head_dim),weights.at(p+".self_attn.k_norm.weight"),config.epsilon),cosine,sine);
+        q=vl_norm(heads(q,config.heads,config.head_dim),weights.at(p+".self_attn.q_norm.weight"),config.epsilon);
+        k=vl_norm(heads(k,config.kv_heads,config.head_dim),weights.at(p+".self_attn.k_norm.weight"),config.epsilon);
+        if (fused_rope) {
+            auto pair = (*fused_rope)({q, k, cosine, sine});
+            q=pair[0];k=pair[1];
+        } else {
+            q=rotate_half(q,cosine,sine);
+            k=rotate_half(k,cosine,sine);
+        }
     }
     if(!config.compiled_gpu_blocks && !(config.efficient_attention && hidden.shape(1)>=128)) {
         k=mx::repeat(k,config.heads/config.kv_heads,1);
@@ -151,19 +195,18 @@ Tensor TextEncoder::encode_embeddings(const Tensor &embeddings, const Tensor &po
     for (const auto &delta : deepstack_deltas)
         require(delta.shape() == embeddings.shape() && delta.dtype() == embeddings.dtype(),
                 "Qwen21 deepstack residual shape/dtype mismatch");
-    auto frequency = Tensor(1.f) / mx::power(Tensor(config_.theta),
-        mx::arange(0, config_.head_dim, 2, mx::float32) / float(config_.head_dim));
-    std::vector<Tensor> angles;
-    for (int axis = 0; axis < 3; ++axis)
-        angles.push_back(mx::reshape(mx::astype(slice_axis(positions, 0, axis, axis + 1), mx::float32), {count, 1}) * frequency);
-    std::vector<Tensor> columns;
-    for (int column = 0; column < config_.head_dim / 2; ++column) {
-        int axis = 0;
-        if (column % 3 == 1 && column < config_.mrope_sections[1] * 3) axis = 1;
-        if (column % 3 == 2 && column < config_.mrope_sections[2] * 3) axis = 2;
-        columns.push_back(slice_axis(angles[axis], 1, column, column + 1));
+    const bool rope_fusion = configured_rope_fusion() && weights_.convrot_w8a8() &&
+        embeddings.dtype() == mx::bfloat16 && config_.efficient_attention && !config_.compiled_gpu_blocks &&
+        !config_.fused_gpu_prefill && !runtime_ && !ffn;
+    std::optional<BlockFunction> fused_rope;
+    if (rope_fusion) {
+        // Trace one shape per encode so arbitrary prompt lengths do not grow
+        // a persistent cache. Leave the FP32 RMS reduction outside this graph.
+        fused_rope = mx::compile([](const std::vector<Tensor> &a) {
+            return std::vector<Tensor>{rotate_half(a[0], a[2], a[3]), rotate_half(a[1], a[2], a[3])};
+        });
     }
-    auto angle = mx::concatenate(columns, -1);
+    auto angle = mrope_angles(positions, config_, rope_fusion);
     angle = mx::concatenate({angle, angle}, -1);
     auto cosine = mx::reshape(mx::astype(mx::cos(angle), embeddings.dtype()), {1, 1, count, config_.head_dim});
     auto sine = mx::reshape(mx::astype(mx::sin(angle), embeddings.dtype()), {1, 1, count, config_.head_dim});
@@ -220,7 +263,8 @@ Tensor TextEncoder::encode_embeddings(const Tensor &embeddings, const Tensor &po
             auto result=found->second(arguments);hidden=result[0];
             if(split_ffn) {input=result[1];++attention_segments;} else ++full_blocks;
         } else {
-            auto result=attention_block(hidden,cosine,sine,mask,layer_weights,config_,p);
+            auto result=attention_block(hidden,cosine,sine,mask,layer_weights,config_,p,
+                                        fused_rope ? &*fused_rope : nullptr);
             hidden=result[0];input=result[1];
         }
         const auto mlp=p+".mlp";
@@ -286,6 +330,9 @@ Tensor TextEncoder::encode_embeddings(const Tensor &embeddings, const Tensor &po
             <<",\"fused_qk_blocks\":"<<fused_qk_blocks
             <<",\"scope\":\"evaluated language hidden; dynamic original array arguments; graph invocations, not physical kernels\"}}\n";
     }
+    if (rope_fusion)
+        std::cerr << "{\"qwen_encoder_rope_fusion\":{\"rows\":" << count << ",\"layers\":" << config_.layers
+                  << ",\"indexed_mrope\":true,\"compiled_qk_rope\":true}}\n";
     return config_.final_norm ? vl_norm(hidden, weights_.at(language_prefix_ + "norm.weight"), config_.epsilon) : hidden;
 }
 } // namespace tc::qwen21
