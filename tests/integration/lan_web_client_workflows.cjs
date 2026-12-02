@@ -2139,6 +2139,55 @@ async function peopleStudio(t, setup, rig) {
   return page;
 }
 
+test('People Studio attaches library results to the selected reference slot', async t => {
+  const page = await peopleStudio(t, () => {
+    const storage = () => JSON.parse(localStorage.getItem('library-picker-settings') || '{}');
+    window.TurboCiderStorage = storage();
+    window.libraryPicks = [];
+    window.libraryChoice = [];
+    window.TurboCider = {
+      platform: 'browser',
+      storage: { async set(key, value) {
+        localStorage.setItem('library-picker-settings', JSON.stringify({ ...storage(), [key]: value }));
+      } },
+      media: { async pickFromLibrary(limit) {
+        libraryPicks.push(limit);
+        return libraryChoice.map(name => ({ id: name, url: '/samples/demo-person.webp', name, width: 96, height: 96 }));
+      } },
+      call: async () => [],
+      jobs: { async list() { return []; } }
+    };
+  });
+  const pick = type => page.locator(`[data-library-pick="${type}"]`);
+  const imageFor = (slot, name) => page.waitForFunction(([slot, name]) =>
+    WB._W[slot].some(ref => APP.ITEMS[ref.k]?.tcMediaID === name), [slot, name]);
+  await page.evaluate(() => { libraryChoice = ['生成的人像']; });
+  await pick('portrait').click();
+  await imageFor('persons', '生成的人像');
+  await pick('portrait').click();
+  await page.waitForFunction(() => libraryPicks.length === 2);
+  assert.equal(await page.locator('#wbPersons .pp').count(), 1);
+  await page.locator('#wbGarmentPick').click();
+  await page.evaluate(() => { libraryChoice = ['生成的服装']; });
+  await pick('picker').click();
+  await imageFor('garments', '生成的服装');
+  assert.equal(await page.locator('#pk').isHidden(), true);
+  await page.locator('#wbLocalRole').selectOption('scene');
+  await page.evaluate(() => { libraryChoice = ['生成的场景']; });
+  await pick('local').click();
+  await imageFor('extraRefs', '生成的场景');
+  await page.evaluate(() => { libraryChoice = []; });
+  await pick('pose').click();
+  await page.waitForFunction(() => libraryPicks.length === 5);
+  assert.deepEqual(await page.evaluate(() => libraryPicks), [3, 2, 2, 8, 6]);
+  assert.equal(await page.evaluate(() => WB._W.poses.length), 0);
+  await page.reload();
+  await imageFor('persons', '生成的人像');
+  assert.equal(await page.locator('#wbPersons small').textContent(), '96×96');
+  await imageFor('garments', '生成的服装');
+  await imageFor('extraRefs', '生成的场景');
+});
+
 test('People Studio sizes default to the portrait and retain valid custom geometry', async t => {
   const page = await peopleStudio(t, () => {
     const key = 'geometry-draft';

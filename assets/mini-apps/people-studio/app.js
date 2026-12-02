@@ -64,7 +64,7 @@
     const image = { t: media.url, m: media.url, i: media.url, o: media.url };
     const title = media.name || '本机图片';
     const angles = ['pose', 'depth', 'dyn'].includes(type) ? [{ ...image, zh: '原图', en: 'original' }] : undefined;
-    return { ...image, id: 'local-' + media.id, ti: title, zh: title, en: title, cat: '本机导入',
+    return { ...image, id: 'local-' + media.id, ti: title, zh: title, en: title, cat: '本机导入', w: media.width, h: media.height,
       angles, tcMediaID: media.id, local: true, poseStudio: media.poseStudio === true };
   }
 

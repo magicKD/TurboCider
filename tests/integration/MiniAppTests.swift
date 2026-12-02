@@ -123,6 +123,7 @@ struct MiniAppTests {
         guard let official = runtime.package(MiniAppPackage.officialID) else { throw Check(runtime.message ?? "Missing bundled application") }
         let example = try MiniAppPackage(source: URL(fileURLWithPath: args[2]))
         try require(official.builtIn && !example.builtIn && official.digest.count == 64, "Package trust and identity")
+        try await testLibraryPicker(root: root, directory: directory.appendingPathComponent("library-picker"), example: example)
         try require(!MiniAppPackage.validPath("../asset.png") && !MiniAppPackage.validPath("a/%2E%2E") &&
                     !MiniAppPackage.validPath("a//b") && MiniAppPackage.validPath("assets/one.png"), "Package path guard")
         try runtime.install(example)
@@ -208,6 +209,11 @@ struct MiniAppTests {
             catch (error) { return error.code; }
             """, arguments: ["id": image["id"]!], in: nil, contentWorld: .page)
         try require(separate as? String == "mediaNotFound", "Foreign media must not cross WebView scopes")
+        let libraryAccess = try await exampleView.callAsyncJavaScript("""
+            try { await TurboCider.media.pickFromLibrary(); return 'leaked'; }
+            catch (error) { return error.code; }
+            """, arguments: [:], in: nil, contentWorld: .page)
+        try require(libraryAccess as? String == "permissionDenied", "Community apps must not open the private media library")
         let flow = try await officialView.callAsyncJavaScript("""
             await Promise.all(PoseWearCatalog.COLLECTIONS.map(tab => APP.load(tab.id)));
             await APP.setTab('studio');
@@ -426,6 +432,93 @@ struct MiniAppTests {
             try await runtime.call("handshake", payload: [:], app: example)
         }
         print("PASS WebKit official/community UI, media, typed dependencies, cancellation, history restore ordering, isolation and persisted installation")
+    }
+
+    private static func testLibraryPicker(root: URL, directory: URL, example: MiniAppPackage) async throws {
+        let outputs = directory.appendingPathComponent("outputs")
+        try FileManager.default.createDirectory(at: outputs, withIntermediateDirectories: true)
+        let png = try Data(contentsOf: root.appendingPathComponent("samples/expr.png"))
+        func result(_ name: String, at time: TimeInterval) -> NativeJob {
+            let request = NativeRequest(prompt: name, output: outputs.appendingPathComponent(name).path)
+            return NativeJob(id: UUID(), createdAt: Date(timeIntervalSince1970: time), request: request,
+                             state: "succeeded", phase: "complete", completed: 4, total: 4, elapsed: 1)
+        }
+        let image = result("portrait.png", at: 5)
+        let retained = result("edit.png", at: 4)
+        let video = result("clip.mp4", at: 3)
+        let missing = result("missing.png", at: 2)
+        var deleted = result("deleted.png", at: 1)
+        deleted.outputDeleted = true
+        for job in [image, retained, video, deleted] {
+            try png.write(to: URL(fileURLWithPath: job.request.output))
+        }
+        // Exercise the bounded reference copy for an output above the served-image limit.
+        let oversized = try FileHandle(forWritingTo: URL(fileURLWithPath: retained.request.output))
+        try oversized.truncate(atOffset: 33 * 1024 * 1024)
+        try oversized.close()
+        try JSONEncoder().encode([image, retained, video, missing, deleted])
+            .write(to: directory.appendingPathComponent("jobs.json"))
+        let store = NativeJobStore(directory: directory)
+        try store.deleteJob(retained.id)
+        let studio = StudioState(directory: directory)
+        let runtime = MiniAppRuntime(store: store, studio: studio, builtIn: root,
+                                     poseStudio: root.deletingLastPathComponent().appendingPathComponent("pose-studio"))
+        try runtime.install(example)
+        guard let people = runtime.package(MiniAppPackage.officialID), let pose = runtime.package(MiniAppPackage.poseStudioID) else {
+            throw Check("Missing built-in studios")
+        }
+        try require(runtime.libraryImages(app: people).map(\.id) == [image.id, retained.id] &&
+                    runtime.libraryImages(app: pose).map(\.id) == [image.id, retained.id],
+                    "The two studios should only list readable image results, including retained results")
+        try await rejected("permissionDenied") { try runtime.libraryImages(app: example) }
+        try await rejected("permissionDenied") { try await runtime.importLibraryImages([image.id], app: example) }
+        try await rejected("mediaNotFound") { try await runtime.importLibraryImages([video.id], app: people) }
+        try await rejected("invalidRequest") { try await runtime.importLibraryImages([image.id, image.id], app: people) }
+        let choice = try await runtime.importLibraryImages([retained.id, image.id], app: people)
+        try require(choice.compactMap { $0["name"] as? String } == ["edit.png", "portrait.png"],
+                    "Library imports should preserve the selected image order")
+        guard let personID = (choice.last?["id"] as? String).flatMap(UUID.init(uuidString:)),
+              let largeID = (choice.first?["id"] as? String).flatMap(UUID.init(uuidString:)) else {
+            throw Check("Library imports must return scoped media IDs")
+        }
+        let (file, _) = try runtime.mediaFile(personID, package: people)
+        let (normalized, mime) = try runtime.mediaFile(largeID, package: people)
+        try require(personID != image.id && file.path != image.request.output && (try Data(contentsOf: file)) == png,
+                    "A chosen image must be copied into the app without exposing the source path")
+        try require(mime == "image/png" && (try normalized.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) < 16 * 1024 * 1024,
+                    "An oversized output should still be available as a bounded image")
+        let repeatChoice = try await runtime.importLibraryImages([image.id], app: people)
+        let poseChoice = try await runtime.importLibraryImages([image.id], app: pose)
+        try require(repeatChoice.first?["id"] as? String == personID.uuidString &&
+                    poseChoice.first?["id"] as? String != personID.uuidString,
+                    "Repeated selections should reuse their snapshot within a studio and stay isolated across studios")
+        try await rejected("mediaNotFound") { try runtime.mediaFile(personID, package: pose) }
+        try FileManager.default.removeItem(atPath: image.request.output)
+        try await rejected("mediaNotFound") { try await runtime.importLibraryImages([image.id], app: people) }
+        let reopened = MiniAppRuntime(store: store, studio: studio, builtIn: root)
+        let restored = try await reopened.call("media.get", payload: ["id": personID.uuidString], app: people) as? [String: Any]
+        try require(restored?["id"] as? String == personID.uuidString && FileManager.default.isReadableFile(atPath: file.path),
+                    "A workspace reference must survive removing the original result")
+
+        let (host, view) = try await open(people, runtime)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 680), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderFront(nil)
+        defer { host.disconnect(view); window.close() }
+        let picker = Task {
+            let value = try await view.callAsyncJavaScript("return await TurboCider.media.pickFromLibrary(2);",
+                                                           arguments: [:], in: nil, contentWorld: .page)
+            return (value as? [[String: Any]])?.isEmpty == true
+        }
+        for _ in 0..<80 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(50)) }
+        guard let sheet = window.attachedSheet else {
+            picker.cancel()
+            throw Check("The People Studio bridge did not open a native library sheet")
+        }
+        window.endSheet(sheet, returnCode: .cancel)
+        try require(await picker.value, "Cancelling the native picker must return an empty selection")
     }
 
     private static func testStorageAcrossReload(_ view: WKWebView, runtime: MiniAppRuntime, app: MiniAppPackage) async throws {

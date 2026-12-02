@@ -545,6 +545,7 @@
     }
   };
   window.PeopleStudioNative = { get model() { return modelTitle(); },
-    browser, maxBatchTasks, batchLimitMessage, get, set, asBlob, importImage, imageURL, submit, wait, record, remember,
+    browser, maxBatchTasks, batchLimitMessage, get, set, asBlob, importImage, pickFromLibrary: host.media?.pickFromLibrary,
+    imageURL, submit, wait, record, remember,
     transaction, setupModelPicker, settingsDialog, materials, assets, installAsset, flush, canvasSize, poseAnchorIndex, keepResults };
 })();

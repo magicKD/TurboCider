@@ -40,6 +40,7 @@ let adapterID = null;
 let supportedAdapter = false;
 let hasEngine = false;
 let character = null;
+let characterRevision = 0;
 let job = null;
 let startingJob = false;
 let stoppingJob = false;
@@ -813,15 +814,35 @@ node('apply-project').onclick = () => withFeedback(async () => {
   } finally { if (!disposed) button.disabled = false; }
 });
 
+async function selectCharacter(image, revision) {
+  if (!image || disposed || revision !== characterRevision) return;
+  showCharacter(image);
+  await host.storage.set('character.v1', image.id);
+}
+
 node('pick-character').onclick = () => node('character-file').click();
 node('character-file').onchange = event => withFeedback(async () => {
   const input = event.currentTarget, file = input.files[0];
   input.value = '';
   if (!file) return;
+  const revision = ++characterRevision;
   const image = await host.media.import(file, file.name);
-  showCharacter(image);
-  await host.storage.set('character.v1', image.id);
+  await selectCharacter(image, revision);
 });
+const libraryButton = node('pick-character-library');
+if (!editorMode && host?.media?.pickFromLibrary) {
+  libraryButton.hidden = false;
+  libraryButton.onclick = () => withFeedback(async () => {
+    const revision = ++characterRevision;
+    libraryButton.disabled = true;
+    try {
+      const [image] = await host.media.pickFromLibrary();
+      await selectCharacter(image, revision);
+    } finally {
+      if (!disposed) libraryButton.disabled = false;
+    }
+  });
+}
 
 node('generate').onclick = () => withFeedback(generate);
 node('cancel-job').onclick = () => withFeedback(async () => {
@@ -872,7 +893,7 @@ async function start() {
   const [person, jobs] = await Promise.all([host.storage.get('character.v1'), host.jobs.list()]);
   if (person) {
     const image = await host.media.get(person).catch(() => null);
-    if (image) showCharacter(image);
+    if (image && !disposed && characterRevision === 0) showCharacter(image);
   }
   const latest = jobs.find(item => item.workflow === poseWorkflow);
   if (latest) observeJob(latest);

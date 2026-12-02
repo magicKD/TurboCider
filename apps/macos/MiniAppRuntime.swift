@@ -140,10 +140,21 @@ final class MiniAppRuntime: ObservableObject {
         init(_ code: String, _ message: String) { self.code = code; self.message = message }
         var errorDescription: String? { message }
     }
+    struct LibraryImage: Identifiable {
+        let id: UUID
+        let file: URL
+        let title: String
+        let prompt: String
+        let date: Date
+        let width: Int
+        let height: Int
+        let bytes: Int
+    }
     private struct MediaRecord: Codable {
         var asset: StudioAsset
         var bundledPath: String? = nil
         var bundledDigest: String? = nil
+        var libraryResultID: UUID? = nil
     }
     private struct PrepareRequest: Codable {
         let requestID: UUID
@@ -198,6 +209,8 @@ final class MiniAppRuntime: ObservableObject {
     private struct PathRequest: Decodable { let path: String }
     private struct StorageRequest: Decodable { let key: String; let value: String? }
     static let maxImageBytes = 16 * 1024 * 1024
+    static let maxLibrarySelection = 10
+    private static let maxServedImageBytes = 32 * 1024 * 1024
     private static let maxExportBytes = 24 * 1024 * 1024
 
     @Published private(set) var packages: [MiniAppPackage] = []
@@ -459,6 +472,65 @@ final class MiniAppRuntime: ObservableObject {
          "name": asset.name, "width": asset.width, "height": asset.height]
     }
 
+    private func authorizeLibraryPicker(_ app: MiniAppPackage) throws {
+        try requireCurrent(app)
+        guard app.isPeopleStudio || app.isPoseStudio else {
+            throw Failure("permissionDenied", "此应用无法访问 TurboCider 素材库。")
+        }
+        try authorize(.importMedia, app)
+    }
+
+    private func libraryImage(_ job: NativeJob) -> LibraryImage? {
+        guard job.hasOutput, job.outputMediaKind == .image else { return nil }
+        let request = job.imagePublicationRequest
+        let file = URL(fileURLWithPath: request.output).resolvingSymlinksInPath()
+        guard let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .image),
+              type != .svg, let meta = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              meta.isRegularFile == true, let bytes = meta.fileSize, bytes > 0,
+              FileManager.default.isReadableFile(atPath: file.path) else { return nil }
+        let title = (job.miniAppOrigin?.label ?? request.prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+        return LibraryImage(id: job.id, file: file, title: title.isEmpty ? file.lastPathComponent : String(title.prefix(160)),
+                            prompt: request.prompt, date: job.createdAt, width: request.width, height: request.height, bytes: bytes)
+    }
+
+    func libraryImages(app: MiniAppPackage) throws -> [LibraryImage] {
+        try authorizeLibraryPicker(app)
+        return store.libraryResults.compactMap(libraryImage)
+    }
+
+    func importLibraryImages(_ ids: [UUID], app: MiniAppPackage) async throws -> [[String: Any]] {
+        try authorizeLibraryPicker(app)
+        guard ids.count <= Self.maxLibrarySelection, Set(ids).count == ids.count else {
+            throw Failure("invalidRequest", "选择的图片数量无效。")
+        }
+        let images = try ids.map { id in
+            guard let job = store.libraryResult(id), let image = libraryImage(job) else {
+                throw Failure("mediaNotFound", "此图片已从素材库移除，请重新选择。")
+            }
+            return image
+        }
+        let scope = Scope(app: app.id, device: nil)
+        var imported: [[String: Any]] = []
+        for image in images {
+            try Task.checkCancellation()
+            if let record = try records(scope).values.first(where: {
+                $0.libraryResultID == image.id && FileManager.default.isReadableFile(atPath: $0.asset.path)
+            }) {
+                imported.append(descriptor(record.asset, id: record.asset.id, scope: scope))
+            } else if image.bytes <= Self.maxServedImageBytes {
+                imported.append(try await stageImage(byteCount: image.bytes, name: image.title, app: app, scope: scope,
+                                                     libraryResultID: image.id) { importer in
+                    try await importer.importFile(image.file)
+                })
+            } else {
+                let file = image.file
+                let data = try await Task.detached(priority: .userInitiated) { try Self.libraryReferencePNG(file) }.value
+                imported.append(try await ingest(data, name: image.title, app: app, scope: scope, libraryResultID: image.id))
+            }
+        }
+        return imported
+    }
+
     private func resultAsset(id: UUID, scope: Scope) -> StudioAsset? {
         guard let job = store.jobs.first(where: { $0.id == id && scope.owns($0.miniAppOrigin) }), job.hasOutput else { return nil }
         let request = job.imagePublicationRequest
@@ -483,7 +555,7 @@ final class MiniAppRuntime: ObservableObject {
             ?? UTType(filenameExtension: path.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let values = try path.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard type.hasPrefix("image/"), values.isRegularFile == true,
-              let size = values.fileSize, size > 0, size <= 32 * 1024 * 1024 else {
+              let size = values.fileSize, size > 0, size <= Self.maxServedImageBytes else {
             throw Failure("mediaNotFound", "图片格式或大小超出应用读取范围。")
         }
         return (path, type)
@@ -658,10 +730,19 @@ final class MiniAppRuntime: ObservableObject {
         }
     }
 
-    private func ingest(_ data: Data, name: String?, bundled: String? = nil, app: MiniAppPackage, scope: Scope) async throws -> [String: Any] {
+    private func ingest(_ data: Data, name: String?, bundled: String? = nil, app: MiniAppPackage, scope: Scope,
+                        libraryResultID: UUID? = nil) async throws -> [String: Any] {
         guard (1...Self.maxImageBytes).contains(data.count) else {
             throw Failure("mediaLimit", "单张图片上限为 16 MiB。")
         }
+        return try await stageImage(byteCount: data.count, name: name, bundled: bundled, app: app, scope: scope,
+                                    libraryResultID: libraryResultID) { importer in
+            try await importer.importData(data)
+        }
+    }
+
+    private func stageImage(byteCount: Int, name: String?, bundled: String? = nil, app: MiniAppPackage, scope: Scope,
+                            libraryResultID: UUID?, load: (StudioAssetImporter) async throws -> StudioAsset) async throws -> [String: Any] {
         var existing = try records(scope)
         if let bundled, let found = existing.first(where: { $0.value.bundledPath == bundled && $0.value.bundledDigest == app.digest }) {
             return descriptor(found.value.asset, id: found.key, scope: scope)
@@ -676,18 +757,27 @@ final class MiniAppRuntime: ObservableObject {
         let accounted = existing.values.reduce(0) { total, record in
             total + ((try? URL(fileURLWithPath: record.asset.path).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
-        guard data.count + accounted <= 512 * 1024 * 1024 else { throw Failure("mediaLimit", "此应用已使用 512 MiB 图片空间。") }
-        var asset = try await importer.importData(data)
+        guard byteCount + accounted <= 512 * 1024 * 1024 else { throw Failure("mediaLimit", "此应用已使用 512 MiB 图片空间。") }
+        var asset = try await load(importer)
         var saved = false
         defer { if !saved { try? FileManager.default.removeItem(atPath: asset.path) } }
+        try Task.checkCancellation()
         try requireCurrent(app)
         let file = URL(fileURLWithPath: asset.path)
         let mediaType = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType
         guard mediaType?.hasPrefix("image/") == true, mediaType != "image/svg+xml" else {
             throw Failure("invalidMedia", "应用只接收可解码的静态位图。")
         }
-        asset.name = String(URL(fileURLWithPath: name ?? "导入图片").lastPathComponent.prefix(160))
-        existing[asset.id] = MediaRecord(asset: asset, bundledPath: bundled, bundledDigest: bundled == nil ? nil : app.digest)
+        if libraryResultID != nil {
+            let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard (1...Self.maxServedImageBytes).contains(bytes), bytes + accounted <= 512 * 1024 * 1024 else {
+                throw Failure("mediaLimit", "这张素材超出了应用的图片存储上限。")
+            }
+        }
+        asset.name = libraryResultID == nil
+            ? String(URL(fileURLWithPath: name ?? "导入图片").lastPathComponent.prefix(160)) : name ?? "素材库图片"
+        existing[asset.id] = MediaRecord(asset: asset, bundledPath: bundled,
+                                         bundledDigest: bundled == nil ? nil : app.digest, libraryResultID: libraryResultID)
         try JSONEncoder().encode(existing).write(to: dir.appendingPathComponent("media.json"), options: .atomic)
         media[scope] = existing
         saved = true
@@ -784,12 +874,30 @@ final class MiniAppRuntime: ObservableObject {
             throw Failure("invalidMedia", "请选择有效的单帧图片，限 8000 万像素。")
         }
         if supported.contains(type) { return bytes }
+        guard type != "public.svg-image" else { throw Failure("invalidMedia", "请选择静态位图。") }
         // Normalize phone HEIC and other ImageIO bitmaps for Chromium/WebKit.
+        return try referencePNG(source, maxPixel: 1600)
+    }
+
+    private nonisolated static func libraryReferencePNG(_ file: URL) throws -> Data {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(source) as String? != UTType.svg.identifier,
+              CGImageSourceGetCount(source) == 1,
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, let height = info[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, Double(width) * Double(height) <= 80_000_000 else {
+            throw Failure("invalidMedia", "无法读取这张素材图片。")
+        }
+        // Keep large generated outputs usable as references under the mini-app image-size limit.
+        return try referencePNG(source, maxPixel: 1600)
+    }
+
+    private nonisolated static func referencePNG(_ source: CGImageSource, maxPixel: Int) throws -> Data {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1600]
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel]
         let data = NSMutableData()
-        guard type != "public.svg-image", let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
               let output = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw Failure("invalidMedia", "无法将这张照片转换为网页支持的图片。")
         }

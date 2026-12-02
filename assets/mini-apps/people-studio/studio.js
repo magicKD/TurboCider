@@ -861,7 +861,10 @@
   }
 
   // ---------- Uploads & Slot Events ----------
-  const libPortrait = ref => ({ kind: 'portrait', k: ref.k, url: A.ITEMS[ref.k].m });
+  const libPortrait = ({ k }) => {
+    const { m: url, w, h } = A.ITEMS[k];
+    return { kind: 'portrait', k, url, w, h };
+  };
 
   function useWardrobeImages() {
     if (!W.wardrobeText) return;
@@ -923,25 +926,78 @@
   const addPersons = files => addDraftFiles(files, 'persons');
   const addGarmentFiles = files => addDraftFiles(files, 'garments');
 
+  function localMaterialTarget(type) {
+    const slot = C.studioSlot(type);
+    const group = { portrait: W.persons, garment: W.garments, pose: W.poses, expr: W.exprs, extra: W.extraRefs }[slot];
+    const limit = { portrait: 3, garment: 2, pose: 6, expr: 1, extra: 10 }[slot];
+    return { slot, group, limit };
+  }
+
+  function attachLocalMaterial(type, media, { slot, group, limit }, replace = false) {
+    const k = A.addLocalItem(type, media);
+    if (group.some(ref => ref.k === k || ref.tcMediaID === media.id || A.ITEMS[ref.k]?.tcMediaID === media.id)) return true;
+    if ((!replace && group.length >= limit) || chosenBoardRefs().length - (replace ? group.length : 0) >= 10) return false;
+    const ref = slot === 'portrait' ? libPortrait({ k }) : libItem({ k });
+    if (replace) group.splice(0, group.length, ref);
+    else group.push(ref);
+    if (slot === 'garment') useWardrobeImages();
+    return true;
+  }
+
   async function addLocalMaterials(fileList) {
     if (!desktop) return;
     const type = $('#wbLocalRole').value;
-    const slot = C.studioSlot(type);
-    const limit = { portrait: 3, garment: 2, pose: 6, expr: 1, extra: 10 }[slot];
-    const wardrobe = W.garments;
+    const target = localMaterialTarget(type), version = importVersion;
+    const current = () => version === importVersion && localMaterialTarget(type).group === target.group;
     for (const file of [...fileList]) {
       try {
         const media = await desktop.importImage(file, file.name);
-        const k = A.addLocalItem(type, media);
-        const group = { portrait: W.persons, garment: W.garments, pose: W.poses, expr: W.exprs, extra: W.extraRefs }[slot];
-        if ((slot !== 'garment' || group === wardrobe) && group.length < limit && chosenBoardRefs().length < 10) {
-          group.push(slot === 'portrait' ? libPortrait({ k }) : libItem({ k }));
-          if (slot === 'garment') useWardrobeImages();
-          render();
-        } else {
+        if (!current()) return;
+        if (!attachLocalMaterial(type, media, target)) {
           toast('已加入本机图库。请移除当前工作台参考图后选择。');
         }
       } catch (error) { toast(error.message); }
+    }
+    if (current()) render();
+  }
+
+  async function chooseLibraryMaterials(button) {
+    const entry = button.dataset.libraryPick;
+    const type = entry === 'picker' ? pkType : entry === 'local' ? $('#wbLocalRole').value : entry;
+    const sink = entry === 'picker' ? pkSink : null;
+    const target = localMaterialTarget(type), version = importVersion;
+    const replace = target.slot === 'expr';
+    const retained = replace ? 0 : target.group.length;
+    const remaining = sink ? 10 : Math.min(target.limit - retained, 10 - chosenBoardRefs().length + (replace ? target.group.length : 0));
+    if (remaining <= 0) return toast('当前参考图已达上限，请先移除一张。');
+    const current = () => version === importVersion && (
+      entry !== 'picker' || (!$('#pk').hidden && pkType === type && pkSink === sink)
+    ) && (sink || localMaterialTarget(type).group === target.group);
+    button.disabled = true;
+    try {
+      const chosen = await desktop.pickFromLibrary(remaining);
+      if (!current() || !chosen.length) return;
+      for (const media of chosen) {
+        if (sink) {
+          const key = A.addLocalItem(type, media);
+          if (!sink.keys().includes(key)) sink.toggle(key, A.ITEMS[key].ai);
+        } else if (!attachLocalMaterial(type, media, target, replace)) {
+          toast('已加入本机图库。请移除当前工作台参考图后选择。');
+        }
+      }
+      if (entry === 'picker') pkClose();
+      else render();
+    } catch (error) {
+      if (current()) toast(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  if (desktop?.pickFromLibrary) {
+    for (const button of $$('[data-library-pick]')) {
+      button.hidden = false;
+      button.onclick = () => void chooseLibraryMaterials(button);
     }
   }
 

@@ -7468,6 +7468,7 @@ a.hlb-ref:hover {
 .tc-settings-actions, .tc-local-material > div { display: flex; align-items: center; gap: 10px; }
 .tc-settings-actions { margin-top: 20px; justify-content: flex-end; }
 .tc-local-material { display: grid; gap: 6px; margin-block: 12px; }
+.tc-local-material > div { flex-wrap: wrap; }
 .tc-local-upload { cursor: pointer; position: relative; padding: 5px; }
 .tc-local-upload input { position: absolute; opacity: 0; width: 100%; inset: 0; cursor: pointer; }
 .tc-local-upload:focus-within { outline: 2px solid currentColor; border-radius: 4px; }

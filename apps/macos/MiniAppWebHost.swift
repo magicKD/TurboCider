@@ -18,6 +18,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     private let package: MiniAppPackage
     private weak var runtime: MiniAppRuntime?
     private weak var activeView: WKWebView?
+    private weak var librarySheet: NSWindow?
     private var storageScript: WKUserScript?
     private var resourceTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private static let channel = "turbocider"
@@ -75,6 +76,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
           media: Object.freeze({
             bundled: path => call('media.bundled', { path }),
             get: id => call('media.get', { id }),
+            pickFromLibrary: (limit = 1) => call('media.pickFromLibrary', { limit }),
             import: async (blob, name) => {
               if (blob.size > 16 * 1024 * 1024) throw new Error('单张图片上限为 16 MiB。');
               return call('media.import', { data: await base64(blob), name: name || blob.name || 'image' });
@@ -172,6 +174,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     }
 
     func disconnect(_ webView: WKWebView) {
+        if let sheet = librarySheet { sheet.sheetParent?.endSheet(sheet, returnCode: .cancel) }
         resourceTasks.values.forEach { $0.cancel() }
         resourceTasks.removeAll()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.channel)
@@ -212,6 +215,35 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
         } else {
             panel.begin { completionHandler($0 == .OK ? panel.urls : nil) }
         }
+    }
+
+    private func pickFromLibrary(limit: Int, in webView: WKWebView, runtime: MiniAppRuntime) async throws -> [[String: Any]] {
+        let images = try runtime.libraryImages(app: package)
+        guard (1...MiniAppRuntime.maxLibrarySelection).contains(limit) else {
+            throw MiniAppRuntime.Failure("invalidRequest", "选择的图片数量无效。")
+        }
+        guard let parent = webView.window, parent.attachedSheet == nil, librarySheet == nil else {
+            throw MiniAppRuntime.Failure("panelBusy", "请在工作室窗口关闭其他面板后重试。")
+        }
+        let page = webView.url
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 510),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        var selected: [UUID] = []
+        sheet.contentViewController = NSHostingController(rootView: MiniAppLibraryPicker(images: images, limit: limit) { [weak sheet, weak parent] ids in
+            guard let sheet, let parent, sheet.sheetParent === parent else { return }
+            selected = ids
+            parent.endSheet(sheet, returnCode: ids.isEmpty ? .cancel : .OK)
+        })
+        librarySheet = sheet
+        let ids: [UUID] = await withCheckedContinuation { continuation in
+            parent.beginSheet(sheet) { [weak self] response in
+                if self?.librarySheet === sheet { self?.librarySheet = nil }
+                sheet.orderOut(nil)
+                continuation.resume(returning: response == .OK ? selected : [])
+            }
+        }
+        guard !ids.isEmpty, webView === activeView, webView.url == page else { return [] }
+        return try await runtime.importLibraryImages(ids, app: package)
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
@@ -277,7 +309,7 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.name == Self.channel, message.frameInfo.isMainFrame,
-              message.webView === activeView, owns(message.frameInfo.request.url),
+              let webView = message.webView, webView === activeView, owns(message.frameInfo.request.url),
               let runtime, let envelope = message.body as? [String: Any],
               let method = envelope["method"] as? String, method.utf8.count <= 80,
               let payload = envelope["payload"] as? [String: Any],
@@ -293,13 +325,105 @@ final class MiniAppWebHost: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
             return
         }
         Task {
-            do { replyHandler(["ok": true, "value": try await runtime.call(method, payload: payload, app: package)], nil) }
+            do {
+                let value: Any
+                if method == "media.pickFromLibrary" {
+                    guard let limit = payload["limit"] as? Int else {
+                        throw MiniAppRuntime.Failure("invalidRequest", "选择的图片数量无效。")
+                    }
+                    value = try await pickFromLibrary(limit: limit, in: webView, runtime: runtime)
+                } else {
+                    value = try await runtime.call(method, payload: payload, app: package)
+                }
+                replyHandler(["ok": true, "value": value], nil)
+            }
             catch let error as MiniAppRuntime.Failure {
                 replyHandler(["ok": false, "code": error.code, "message": error.message], nil)
             } catch {
                 replyHandler(["ok": false, "code": "runtimeError", "message": MiniAppRuntime.redact(error.localizedDescription)], nil)
             }
         }
+    }
+}
+
+private struct MiniAppLibraryPicker: View {
+    let images: [MiniAppRuntime.LibraryImage]
+    let limit: Int
+    let finish: ([UUID]) -> Void
+    @State private var query = ""
+    @State private var selected: [UUID] = []
+
+    var body: some View {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visible = search.isEmpty ? images : images.filter {
+            $0.title.localizedStandardContains(search) || $0.prompt.localizedStandardContains(search) ||
+                $0.file.lastPathComponent.localizedStandardContains(search)
+        }
+        VStack(alignment: .leading, spacing: 14) {
+            Text("从素材库选择图片").font(.title2.weight(.semibold))
+            if !images.isEmpty {
+                TextField("搜索图片名称或提示词", text: $query)
+                    .textFieldStyle(.roundedBorder)
+            }
+            Group {
+                if visible.isEmpty {
+                    if images.isEmpty {
+                        ContentUnavailableView("素材库还没有可用的图片", systemImage: "photo.on.rectangle",
+                                               description: Text("在创作中生成或编辑图片后，可以在这里选择。"))
+                    } else {
+                        ContentUnavailableView.search(text: search)
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 144), spacing: 10)], spacing: 10) {
+                            ForEach(visible) { card($0) }
+                        }.padding(3)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack {
+                if limit > 1 { Text("已选 \(selected.count) / \(limit) 张").foregroundStyle(.secondary) }
+                Spacer()
+                Button("取消") { finish([]) }.keyboardShortcut(.cancelAction)
+                Button(limit == 1 ? "使用图片" : "使用所选图片") { finish(selected) }
+                    .keyboardShortcut(.defaultAction).disabled(selected.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 680, height: 510)
+    }
+
+    private func card(_ image: MiniAppRuntime.LibraryImage) -> some View {
+        let isSelected = selected.contains(image.id)
+        return Button {
+            if isSelected { selected.removeAll { $0 == image.id } }
+            else if limit == 1 { selected = [image.id] }
+            else if selected.count < limit { selected.append(image.id) }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                MediaPreview(path: image.file.path, maxPixel: 340, cacheThumbnail: true)
+                    .frame(height: 112).frame(maxWidth: .infinity)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .overlay(alignment: .topTrailing) {
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill").font(.title3)
+                                .foregroundStyle(.white, Color.accentColor).padding(5)
+                        }
+                    }.accessibilityHidden(true)
+                Text(image.title).font(.callout).lineLimit(1)
+                Text("\(image.width) × \(image.height) · \(image.date.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .padding(6)
+            .background(isSelected ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(isSelected ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(limit > 1 && !isSelected && selected.count >= limit)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

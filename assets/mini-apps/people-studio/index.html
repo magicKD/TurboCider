@@ -273,6 +273,7 @@
               <button class="lnk tc-create-action" id="wbCreatePerson" type="button" aria-label="创作人物" hidden>创作</button>
               <button class="lnk pick-more" data-pick="portrait" hidden>从人像库选</button>
               <label class="lnk upload-link" id="wbDrop" tabindex="0" role="button" title="上传人物照" aria-label="上传人物照">上传<input type="file" id="wbFile" accept="image/*" multiple hidden></label>
+              <button class="lnk" type="button" data-library-pick="portrait" aria-label="从素材库选择人物照片" hidden>从素材库选择</button>
             </div>
             <div class="persons" id="wbPersons"></div>
             <button class="empty0" id="wbPortraitPick" data-pick="portrait"><span><b>选择人物</b></span></button>
@@ -290,6 +291,7 @@
               <span class="sp"></span>
               <button class="lnk tc-create-action" id="wbCreateGarment" type="button" aria-label="创作服饰">创作</button>
               <label class="lnk upload-link" tabindex="0" role="button" title="上传服装图" aria-label="上传服装图">上传<input type="file" id="wbGFile" accept="image/*" multiple hidden></label>
+              <button class="lnk" type="button" data-library-pick="costume" aria-label="从素材库选择服装图" hidden>从素材库选择</button>
             </div>
             <div class="slot" id="wbG" hidden></div>
             <button class="empty0" id="wbGarmentPick" type="button" data-pick="costume"><span><b>选择服饰</b></span></button>
@@ -302,6 +304,7 @@
               <span class="sp"></span>
               <button class="lnk tc-create-action" id="wbCreatePose" type="button" aria-label="创作姿势" hidden>创作</button>
               <button class="lnk pick-more" data-pick="pose" hidden>从库中选</button>
+              <button class="lnk" type="button" data-library-pick="pose" aria-label="从素材库选择姿势参考图" hidden>从素材库选择</button>
             </div>
             <div class="slot" id="wbPo"></div>
             <div class="row r3">
@@ -490,6 +493,7 @@
               <option value="furn">家具</option>
             </select>
             <label class="tc-local-upload">添加图片…<input id="wbLocalFile" type="file" accept="image/*" multiple></label>
+            <button class="sm ghost" type="button" data-library-pick="local" hidden>从素材库选择</button>
           </div>
         </div>
         <section class="prompt-panel" aria-labelledby="wbPromptTitle">
@@ -559,6 +563,7 @@
       <div class="pk-h">
         <b id="pkT">选择服装</b>
         <input id="pkQ" type="search" placeholder="搜索…" autocomplete="off">
+        <button class="sm ghost" type="button" data-library-pick="picker" hidden>从素材库选择</button>
         <button class="sm pri" id="pkDone" hidden>完成</button>
         <button class="icon" id="pkX" aria-label="关闭">✕</button>
       </div>

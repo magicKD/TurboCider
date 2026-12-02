@@ -15,7 +15,7 @@ const rigPath = '/pose_studio/assets/pose_studio_makehuman.v2.bin.gz';
 const artifacts = process.env.TURBOCIDER_POSE_STUDIO_TEST_ARTIFACTS;
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css' };
 
-async function setup(t, viewport = { width: 1120, height: 740 }) {
+async function setup(t, viewport = { width: 1120, height: 740 }, library = false) {
   let rigRequests = 0;
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost');
@@ -42,14 +42,15 @@ async function setup(t, viewport = { width: 1120, height: 740 }) {
   const page = await browser.newPage({ viewport, colorScheme: 'light' });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  await page.addInitScript(() => {
+  await page.addInitScript(library => {
     const calls = [], imports = [], saves = [], plans = [];
     const assets = { mannequin: {phase: 'missing', total: 37857679, bytes: 0}, adapter: {phase: 'missing', total: 159436400, bytes: 0} };
     const reported = 'manifest.org.turbocider.pose-studio-v3@3.0.0';
     if (localStorage.getItem('rig-installed')) assets.mannequin.phase = 'ready';
     if (localStorage.getItem('v3-installed')) assets.adapter.phase = 'ready';
     window.TurboCiderStorage = { theme: localStorage.getItem('storage:theme') };
-    window.testHost = { calls, imports, saves, plans };
+    const libraryImage = { id: 'material-person', name: '生成的角色', url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+rX2sAAAAASUVORK5CYII=', width: 1, height: 1 };
+    window.testHost = { calls, imports, saves, plans, cancelLibrary: false };
     document.addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.tcWeb = 'true'; });
     async function picture(blob) {
       const bmp = await createImageBitmap(blob);
@@ -90,12 +91,16 @@ async function setup(t, viewport = { width: 1120, height: 740 }) {
         set: async (key,value) => { localStorage.setItem('storage:' + key,value); }
       },
       media: {
+        ...(library ? { async pickFromLibrary() { return testHost.cancelLibrary ? [] : [libraryImage]; } } : {}),
         async import(blob,name) {
           const result = { id: crypto.randomUUID(), name, url: URL.createObjectURL(blob), ...(await picture(blob)) };
           imports.push(result);
           return result;
         },
-        async get() { throw new Error('No mock history media'); },
+        async get(id) {
+          if (library && id === libraryImage.id) return libraryImage;
+          throw new Error('No mock history media');
+        },
         async saveBlob(blob,name) {
           saves.push(name.endsWith('.json') ? {name, text: await blob.text()} : {name,...(await picture(blob))});
           return true;
@@ -114,7 +119,7 @@ async function setup(t, viewport = { width: 1120, height: 740 }) {
         }
       }
     };
-  });
+  }, library);
   await page.goto('http://127.0.0.1:' + server.address().port);
   await page.waitForFunction(() => !document.querySelector('#rig-action').disabled);
   return {page, errors, requests: () => rigRequests};
@@ -192,6 +197,24 @@ test('first open offers a separate asset download without requesting any weight'
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
   await page.locator('#appearance').selectOption('light');
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
+});
+
+test('Pose Studio reuses a library result alongside local uploads', { timeout: 15_000 }, async t => {
+  const { page, errors } = await setup(t, undefined, true);
+  await page.locator('#tab-generate').click();
+  const pick = page.locator('#pick-character-library');
+  await pick.click();
+  await page.locator('#character-label').getByText('生成的角色', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem('storage:character.v1')), 'material-person');
+  await page.evaluate(() => { testHost.cancelLibrary = true; });
+  await pick.click();
+  assert.equal(await page.locator('#character-label').textContent(), '生成的角色');
+  await page.reload();
+  await page.locator('#tab-generate').click();
+  await page.locator('#character-label').getByText('生成的角色', { exact: true }).waitFor();
+  await page.locator('#character-file').setInputFiles(person);
+  await page.locator('#character-label').getByText(path.basename(person), { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
 });
 
 test('real rig, joint editing, camera, PNG and V3 shot through the visible mini-app',
