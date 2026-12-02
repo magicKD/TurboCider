@@ -182,6 +182,10 @@ void Session::set_diagnostic_block_observer(DiagnosticBlockObserver observer) {
     diagnostic_block_observer_ = std::move(observer);
 }
 LoadResult Session::load(const Event &event, std::atomic<bool> &cancelled) {
+    return load_weights(event, cancelled, std::nullopt);
+}
+LoadResult Session::load_weights(const Event &event, std::atomic<bool> &cancelled,
+                                 std::optional<bool> requested_convrot_w8a8) {
     require(!native_quarantined_, "native_qwen_process_quarantined: restart the process");
     checkpoint(cancelled);
     if(bf16_streaming_enabled()) {
@@ -191,13 +195,15 @@ LoadResult Session::load(const Event &event, std::atomic<bool> &cancelled) {
     }
     if(transformer_gguf_)transformer_gguf_->bank->check_unchanged();
     const bool convrot=convrot_checkpoint(transformer_source_);
-    const bool convrot_w8a8=convrot && configured_convrot_w8a8(false,convrot_w8a8_available());
+    const bool convrot_w8a8 = convrot && (requested_convrot_w8a8
+        ? *requested_convrot_w8a8 : configured_convrot_w8a8(false, convrot_w8a8_available()));
     const bool packed_convrot=convrot && !convrot_w8a8 && configured_convrot_packed();
     require(!convrot_w8a8 || convrot_w8a8_available(),
         "ConvRot W8A8 requires an Apple GPU with INT8 Metal TensorOps support");
-    if(convrot && transformer_.bytes())
-        require(transformer_.convrot_w8a8()==convrot_w8a8 &&
-            (transformer_.at("transformer_blocks.0.img_mlp.gate_up.weight").dtype()==mx::uint32)==packed_convrot,
+    if (convrot && transformer_.bytes() && transformer_.convrot_w8a8() != convrot_w8a8)
+        unload();
+    if (convrot && transformer_.bytes())
+        require((transformer_.at("transformer_blocks.0.img_mlp.gate_up.weight").dtype()==mx::uint32)==packed_convrot,
             "ConvRot precision/packing recipe changed while weights/prefix owners are resident; unload before switching");
     if (!transformer_.bytes()) {
         emit(event, "load_qwen21_transformer", 0, 1);
@@ -233,7 +239,7 @@ void Session::clear_prefix_snapshot() {
     cached_snapshot_runtime_.clear();
 }
 void Session::prepare_transformer(const Request &r,const Event &event,std::atomic<bool> &cancelled,
-                                 bool experimental_adapter,bool fused_qkv,bool lora_fp16) {
+                                 bool experimental_adapter,bool fused_qkv,bool lora_fp16,bool convrot_w8a8) {
     const auto *adapter = r.loras.empty() ? nullptr : viggle_v021_adapter(std::filesystem::path(r.loras[0].path).filename().string());
     const bool pinned_student = adapter && !experimental_adapter;
     std::string identity;
@@ -274,7 +280,8 @@ void Session::prepare_transformer(const Request &r,const Event &event,std::atomi
     const bool bind=!r.loras.empty() && (active_lora_identity_!=identity || !transformer_.bytes());
     if(bind && pinned_student)require(sha256_file(r.loras[0].path)==adapter->sha256,
         "Viggle v0.2.1 r128/r256 LoRA hash does not match the pinned adapter");
-    load(event,cancelled);transformer_.set_runtime_lora_fp16(lora_fp16);
+    load_weights(event, cancelled, convrot_w8a8);
+    transformer_.set_runtime_lora_fp16(lora_fp16);
     if(bind) {
         lora_applied_projections_=adapter_lease ? transformer_.apply_loras_leased(r.loras,"transformer",event,cancelled,true,
             adapter_lease,adapter_ids,true) : transformer_.apply_loras(r.loras,"transformer",event,cancelled,true,true);
@@ -332,21 +339,24 @@ RunResult Session::generate(const Request &request, const Event &event, std::ato
 }
 RunResult Session::run(const Request &requested, const Event &event, std::atomic<bool> &cancelled,
                        bool warmup, bool prepare_only) try {
-    const bool vae_decode_only = stream_vae_decode_only_request(requested, prepare_only,
+    const bool w8a8_available = convrot_w8a8_available();
+    validate_checkpoint_recipe(requested, transformer_source_, w8a8_available);
+    Request r = requested;
+    r.model_variant = checkpoint_model_variant(transformer_source_);
+    const bool vae_decode_only = stream_vae_decode_only_request(r, prepare_only,
         std::getenv("TURBOCIDER_QWEN21_STREAM_VAE_DECODE_ONLY"));
-    validate_stream_timestep_cache_route(requested,std::getenv("TURBOCIDER_QWEN21_STREAM_TIMESTEP_CACHE"));
-    validate_checkpoint_recipe(requested,transformer_source_,convrot_w8a8_available());
-    if (requested.residency == "streamed") {
+    validate_stream_timestep_cache_route(r, std::getenv("TURBOCIDER_QWEN21_STREAM_TIMESTEP_CACHE"));
+    if (r.residency == "streamed") {
         require(!bf16_streaming_enabled(), "Qwen21 ConvRot streaming cannot combine with the BF16 streaming diagnostic");
         require(!memory_context_ && !diagnostic_prefill_observer_ && !diagnostic_block_observer_ &&
                     !diagnostic_async_step_observer_, "Qwen21 ConvRot streaming requires an ordinary GPU session");
-        return run_weight_streamed(requested, event, cancelled, warmup, prepare_only, vae_decode_only);
+        return run_weight_streamed(r, event, cancelled, warmup, prepare_only, vae_decode_only);
     }
     require(!turbo_checkpoint(transformer_source_) || !bf16_streaming_enabled(),
         "Qwen21 Turbo excludes the separate base BF16 streaming executor");
-    const bool corrected_qkv=configured_corrected_qkv_request(requested);
-    const bool lora_swiglu=configured_lora_swiglu_request(requested);
-    const bool async_step_pair=configured_async_step_pair_request(requested);
+    const bool corrected_qkv=configured_corrected_qkv_request(r);
+    const bool lora_swiglu=configured_lora_swiglu_request(r);
+    const bool async_step_pair=configured_async_step_pair_request(r);
     require(!diagnostic_async_step_observer_||async_step_pair,"async submit observer requires the bounded async request");
     const bool corrected_qkv_direct=corrected_qkv&&option_enabled(std::getenv("TURBOCIDER_QWEN21_CORRECTED_QKV_DIRECT"));
     std::optional<QwenCorrectedQkvMetrics> corrected_qkv_metrics;
@@ -357,16 +367,16 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
         transformer_source_.extension()==".safetensors"&&encoder_source_.extension()==".safetensors"&&
         !native_encoder_requested()&&native_encoder_ane_cache().empty()&&encoder_runtime::diagnostic_manifest().empty(),
         "corrected QKV requires a full unconstrained request with original BF16 components and ordinary encoder");
-    const bool tokenizer_reuse = configured_tokenizer_reuse_request(requested);
+    const bool tokenizer_reuse = configured_tokenizer_reuse_request(r);
     if (tokenizer_reuse)
         require(transformer_source_.extension() == ".safetensors" && encoder_source_.extension() == ".safetensors",
                 "Qwen21 standalone tokenizer reuse requires original BF16 components");
-    const bool student_five_step = configured_student_five_step_request(requested);
+    const bool student_five_step = configured_student_five_step_request(r);
     if (student_five_step)
         require(transformer_source_.extension() == ".safetensors" && encoder_source_.extension() == ".safetensors",
                 "Qwen21 student five-step sampler requires original BF16 model components");
-    const bool fp16_vae_decode = configured_fp16_vae_decode_request(requested);
-    const bool fused_vae_norm = configured_fused_vae_norm_request(requested);
+    const bool fp16_vae_decode = configured_fp16_vae_decode_request(r);
+    const bool fused_vae_norm = configured_fused_vae_norm_request(r);
     if (fp16_vae_decode || fused_vae_norm)
         require(transformer_source_.extension() == ".safetensors" && encoder_source_.extension() == ".safetensors",
                 "Qwen21 VAE FP16 pilot requires original BF16 model components");
@@ -374,30 +384,30 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
         require(!student_five_step, "Qwen21 student five-step sampler excludes the separate BF16 streaming executor");
         require(!fp16_vae_decode && !fused_vae_norm, "Qwen21 VAE optimization pilots exclude the separate BF16 streaming executor");
         const char* prefill=std::getenv("TURBOCIDER_QWEN21_NATIVE_PREFILL_ANE_CACHE");
-        require(!native_denoiser_requested(requested) && !native_encoder_requested() &&
+        require(!native_denoiser_requested(r) && !native_encoder_requested() &&
             native_encoder_ane_cache().empty() && encoder_runtime::diagnostic_manifest().empty() &&
             encoder_profile_path("TURBOCIDER_QWEN21_ENCODER_CALIBRATION_OUT").empty() &&
             encoder_profile_path("TURBOCIDER_QWEN21_ENCODER_S1_PROFILE").empty() && (!prefill || !*prefill),
             "BF16 streaming cannot silently override native Metal/ANE encoder, DiT or calibration routes");
-        return run_weight_streamed(requested,event,cancelled,warmup,prepare_only,vae_decode_only);
+        return run_weight_streamed(r,event,cancelled,warmup,prepare_only,vae_decode_only);
     }
     auto start = Clock::now();
     ScopedWiredResidency wired_residency;
-    Request r = requested;
     const bool tiny_encoder=r.tiny_vae && r.tiny_vae->encoder=="tiny";
     const bool tiny_decoder=r.tiny_vae && r.tiny_vae->decoder=="tiny";
     require(!(r.tiny_vae && r.tiny_vae->preview && (async_step_pair || native_denoiser_requested(r))),
             "tiny preview currently requires the synchronous MLX denoiser (disable async step pair/native DiT experiments)");
-    components::TinyPreview preview(r,event,cancelled);
     const bool turbo=turbo_checkpoint(transformer_source_);
     const bool convrot_transformer=convrot_checkpoint(transformer_source_);
     const bool convrot_encoder=convrot_encoder_checkpoint(encoder_source_);
-    const bool dit_convrot_w8a8=convrot_transformer && configured_convrot_w8a8(false,convrot_w8a8_available());
-    const bool encoder_convrot_w8a8=convrot_encoder && configured_convrot_w8a8(true,convrot_w8a8_available());
-    require(!(dit_convrot_w8a8 || encoder_convrot_w8a8) || convrot_w8a8_available(),
+    const bool dit_convrot_w8a8 = convrot_transformer && configured_convrot_dit_w8a8(r, w8a8_available);
+    const bool encoder_convrot_w8a8 = convrot_encoder && configured_convrot_w8a8(true, w8a8_available);
+    require(w8a8_available || !(dit_convrot_w8a8 || encoder_convrot_w8a8),
         "ConvRot W8A8 requires an Apple GPU with INT8 Metal TensorOps support");
+    if (convrot_transformer && transformer_.bytes() && transformer_.convrot_w8a8() != dit_convrot_w8a8)
+        unload();
+    components::TinyPreview preview(r,event,cancelled);
     const auto convrot_stats_start=convrot_w8a8_stats();
-    r.model_variant=turbo ? "qwen-image-2.1-turbo" : "qwen-image-2.1";
     const auto& encoder_manifest=encoder_runtime::diagnostic_manifest();
     const bool encoder_runtime_requested=!encoder_manifest.empty();
     const bool metal_encoder_requested=native_encoder_requested();
@@ -805,7 +815,8 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
     // This opt-in profile already commits to overlapping these resident
     // components. Admit against actual DiT/VAE/adapter payload, not a forecast.
     // Ordinary/request-local source requests retain their original ordering.
-    if(retain_encoder_weights)prepare_transformer(r,event,cancelled,fused_lora_ane || runtime_requested,fused_qkv,lora_fp16);
+    if (retain_encoder_weights)
+        prepare_transformer(r, event, cancelled, fused_lora_ane || runtime_requested, fused_qkv, lora_fp16, dit_convrot_w8a8);
     if(retain_encoder_weights && runtime_requested && ane::private_channel_count(12288)>=0) {
         // Fixed-share construction is independent of text rows. Observe its
         // real arena before retaining the source; do not guess a 2GiB payload.
@@ -1420,7 +1431,7 @@ RunResult Session::run(const Request &requested, const Event &event, std::atomic
         }
         if (ordinary_bindings && !bind_lora) ordinary_bindings->source->revalidate_after_drain();
     } else if(!retain_encoder_weights) {
-        prepare_transformer(r,event,cancelled,fused_lora_ane || runtime_requested,fused_qkv,lora_fp16);
+        prepare_transformer(r, event, cancelled, fused_lora_ane || runtime_requested, fused_qkv, lora_fp16, dit_convrot_w8a8);
     }
     size_t lora_fp32_factor_bytes = 0;
     if (prepare_lora_fp32_factors && !lora_fp16) {

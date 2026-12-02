@@ -6,6 +6,7 @@
 #include "../../models/relayvsr/pipeline.hpp"
 #include "../../models/qwen21/native_route.hpp"
 #include "../../models/qwen21/viggle_adapter.hpp"
+#include "../../models/flux2/denoise_schedule.hpp"
 #include <cstdlib>
 #include <string_view>
 #include "../../runtime/memory_execution.hpp"
@@ -98,8 +99,12 @@ static bool h3_qwen3_vl_encoder(const Request &request) {
 static bool ltx_gemma4_encoder(const Request &request) {
     return request.model == "ltx-2.5-distilled";
 }
+static bool flux_vae_only(const Request &request) {
+    return request.model.starts_with("flux2-klein-") && request.residency == "streamed" &&
+        flux2::denoise_start_step(request) == request.steps;
+}
 static NSString *encoder_backend_label(const Request &request, bool hybrid) {
-    if (request.model == "seedvr2-3b") return @"not_applicable";
+    if (request.model == "seedvr2-3b" || flux_vae_only(request)) return @"not_applicable";
     if (ltx_gemma4_encoder(request))
         return hybrid ? @"metal_mps+coreml" : @"metal_mps";
     return hybrid ? @"mlx_cpp_metal+coreml" : @"mlx_cpp_metal";
@@ -118,6 +123,7 @@ static NSString *executed_encoder_backend(const RunResult& result) {
     return encoder_backend_label(result);
 }
 static NSString *executed_encoder_precision(const RunResult& result) {
+    if (flux_vae_only(result.request)) return @"not_applicable";
     if(result.native_encoder)return @(result.native_encoder->precision.c_str());
     if (result.qwen_convrot_streaming)
         return @(result.qwen_convrot_streaming->encoder.matmul_mode.c_str());
@@ -127,6 +133,9 @@ static NSString *executed_encoder_precision(const RunResult& result) {
 }
 static NSString *encoder_gpu_graph_label(const Request &request, bool hybrid) {
     if (request.model == "seedvr2-3b") return @"embedded_conditioning_no_text_encoder";
+    if (flux_vae_only(request)) return @"not_applicable";
+    if (request.model.starts_with("flux2-klein-") && request.residency == "streamed")
+        return @"qwen3_gpu_layer_stream";
     if (request.model == "qwen-image-2.1")
         return hybrid ? @"qwen3_vl_language_runtime_ffn_gpu_complement" : @"qwen3_vl_deepstack_gpu_only";
     if (ltx_gemma4_encoder(request))
@@ -332,6 +341,7 @@ static NSString *encoder_weight_validation_label(const Request &request,
                                                   bool hybrid,
                                                   bool executed) {
     if (request.model == "seedvr2-3b") return @"embedded conditioning is part of the DiT checkpoint";
+    if (flux_vae_only(request)) return @"not_applicable";
     if (request.model == "qwen-image-2.1")
         return @"native Qwen3-VL language/vision/DeepStack checkpoint loaded directly";
     if (ltx_gemma4_encoder(request)) {
@@ -537,6 +547,7 @@ NSDictionary *to_dictionary(const ExecutionPlan &plan) {
         r.model == "llada-image-turbo" ? @"mlx_cpp_metal" :
             @"mlx_cpp_metal";
     int dw = r.width, dh = r.height;
+    const bool flux_streamed = r.model.starts_with("flux2-klein-") && r.residency == "streamed";
     NSMutableArray *stages = [NSMutableArray array];
     for (auto &s : recipe.stages) {
         NSMutableArray *deps = [NSMutableArray array];
@@ -545,7 +556,7 @@ NSDictionary *to_dictionary(const ExecutionPlan &plan) {
         [stages addObject:@{
             @"id" : @(s.id.c_str()),
             @"dependencies" : deps,
-            @"iterations" : @(s.id == "denoise" ? r.steps : s.iterations)
+            @"iterations" : @(s.id == "denoise" && !flux_streamed ? r.steps : s.iterations)
         }];
     }
     NSMutableArray *algorithm_approximations = [NSMutableArray array];
@@ -734,10 +745,10 @@ NSDictionary *to_dictionary(const ExecutionPlan &plan) {
         @"validation" : validation,
         @"backend" : backend,
         @"execution" : hybrid ? @"gpu_ane_experimental" : @"gpu",
-        @"encoder_execution" : r.model == "seedvr2-3b" ? @"not_applicable" : encoder_hybrid ? @"gpu_ane_experimental" : @"gpu",
+        @"encoder_execution" : r.model == "seedvr2-3b" || flux_vae_only(r) ? @"not_applicable" : encoder_hybrid ? @"gpu_ane_experimental" : @"gpu",
         @"encoder_backend" : encoder_backend_label(r, encoder_hybrid),
         @"encoder_gpu_graph" : encoder_gpu_graph_label(r, encoder_hybrid),
-        @"encoder_precision" : r.model == "seedvr2-3b" ? @"not_applicable" : encoder_hybrid ? @"bf16_gpu+coreml_mlp_fp16_io"
+        @"encoder_precision" : r.model == "seedvr2-3b" || flux_vae_only(r) ? @"not_applicable" : encoder_hybrid ? @"bf16_gpu+coreml_mlp_fp16_io"
                                                 : @"bf16",
         @"encoder_weight_validation" :
             encoder_weight_validation_label(r, encoder_hybrid, false),
@@ -759,6 +770,10 @@ NSDictionary *to_dictionary(const ExecutionPlan &plan) {
                                 : @"bf16_gpu+fp16_mlp_fp16_io")
                             : @"bf16_gpu+coreml_mlp_fp16_io") : @"bf16")),
         @"algorithm_approximations" : algorithm_approximations,
+        @"model_variant" : @(r.model_variant.c_str()),
+        @"steps" : @(r.steps),
+        @"seed" : @(r.seed),
+        @"fps" : @(r.fps),
         @"requested_shape" : @[ @(r.width), @(r.height), @(r.frames) ],
         @"decoded_shape" : @[ @(dw), @(dh), @(r.frames) ],
         @"stages" : stages,
@@ -1252,7 +1267,8 @@ static NSDictionary *runtime_plan(const RunResult &result) {
             plan[@"backend"] = @"native_metal_graph+mlx_encoder_vae";
         }
     }
-    plan[@"encoder_execution"] = encoder_hybrid ? @"gpu_ane_experimental" : @"gpu";
+    plan[@"encoder_execution"] = flux_vae_only(result.request) ? @"not_applicable" :
+        encoder_hybrid ? @"gpu_ane_experimental" : @"gpu";
     plan[@"encoder_backend"] = executed_encoder_backend(result);
     plan[@"encoder_gpu_graph"] =
         executed_encoder_gpu_graph(result);
@@ -1958,7 +1974,9 @@ NSDictionary *to_dictionary(const RunResult &result) {
     auto encoder_hybrid = result.encoder_hybrid
                               ? to_dictionary(*result.encoder_hybrid)
                               : @{};
-    auto encoder_execution = result.encoder_quantized_execution ? @"gguf_bounded_gpu_experimental" : executed_encoder_hybrid(result) ? @"gpu_ane_experimental" : @"gpu";
+    auto encoder_execution = flux_vae_only(r) ? @"not_applicable" :
+        result.encoder_quantized_execution ? @"gguf_bounded_gpu_experimental" :
+        executed_encoder_hybrid(result) ? @"gpu_ane_experimental" : @"gpu";
     auto encoder_backend = result.encoder_quantized_execution ? @"mlx_cpp_metal_gguf_bounded" : executed_encoder_backend(result);
     auto encoder_gpu_graph =
         result.encoder_quantized_execution ? @"each-layer-eager-submission" : executed_encoder_gpu_graph(result);

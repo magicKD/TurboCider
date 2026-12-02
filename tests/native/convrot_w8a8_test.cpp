@@ -683,7 +683,8 @@ void qwen_fused_b_cases() {
         return;
     }
     const auto *tf32 = std::getenv("MLX_ENABLE_TF32");
-    if ((tf32 && std::string_view(tf32) != "1") || std::getenv("MLX_METAL_GPU_ARCH") ||
+    const auto *architecture = std::getenv("MLX_METAL_GPU_ARCH");
+    if ((tf32 && std::string_view(tf32) != "1") || (architecture && *architecture) ||
         tc::device_info().gpu != "Apple M5 Pro") {
         check(!tc::dense_gpu::convrot_lora_fused_b_enabled(), "fused B was enabled outside its qualified MLX route");
         std::cout << "qwen_convrot_fused_b=SKIP unqualified MLX route\n";
@@ -754,6 +755,10 @@ int main(int argc,char** argv) { try {
 #endif
     const bool has_w8a8=cider::convrot_w8a8_available();
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
+    if (argc == 2 && std::string_view(argv[1]) == "--check-routing") {
+        std::cout << has_w8a8 << ' ' << tc::dense_gpu::convrot_lora_fused_b_enabled() << '\n';
+        return 0;
+    }
     if(argc==2) {
         qwen_lora_cases(argv[1],has_w8a8);
         qwen_prepared_lora_cases(argv[1],has_w8a8);

@@ -7,7 +7,7 @@ namespace tc::wan {
 // Pure tensor stages: ownership, sampling and cancellation belong to the
 // session. The explicit path is also the numerical oracle for graph fusion.
 class DiT {
-    const Checkpoint &weights_;
+    Checkpoint &weights_;
     std::function<std::vector<Tensor>(const std::vector<Tensor> &)> compiled_;
     std::vector<mx::Shape> signature_;
     Tensor normalize(const Tensor &) const;
@@ -19,7 +19,7 @@ class DiT {
 
   public:
     using SplitFFN = std::function<Tensor(int, const Tensor &, const Tensor &, const Tensor &)>;
-    explicit DiT(const Checkpoint &weights) : weights_(weights) {}
+    explicit DiT(Checkpoint &weights) : weights_(weights) {}
     DiT(const DiT &) = delete;
     DiT &operator=(const DiT &) = delete;
     Tensor patch_embed(const Tensor &) const;

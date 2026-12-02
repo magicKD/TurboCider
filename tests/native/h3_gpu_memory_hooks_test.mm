@@ -166,7 +166,7 @@ static void complete_hook(void *, void *opaque_token, int status) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 3);
     HookState state{2048};
     h3_gpu_memory_hooks hooks{};
     hooks.struct_size = sizeof(hooks);
@@ -326,6 +326,13 @@ int main(int argc, char **argv) {
     assert(state.retire_calls == 1 && state.complete_calls == 1);
 
     assert(state.peak == 1024);
+    if (h3_gpu_has_int8_mlp(gpu)) {
+        char fallback_error[256] = {};
+        h3_gpu *fallback = h3_gpu_create(argv[2], fallback_error, sizeof(fallback_error));
+        assert(fallback && !h3_gpu_has_int8_mlp(fallback));
+        h3_gpu_free(fallback);
+        std::puts("H3 retained BF16 with an unavailable INT8 kernel");
+    }
     h3_gpu_free(gpu);
     std::puts("H3 GPU memory hooks passed");
     return 0;

@@ -62,6 +62,13 @@ struct Qwen21Installation {
         checkpointName(at: path)?.hasPrefix("qwen_image_2.1_turbo_") == true
     }
 
+    static func isDualConvRotTurbo(at path: String) -> Bool {
+        guard checkpointName(at: path) == "qwen_image_2.1_turbo_int8_convrot.safetensors" else { return false }
+        let root = URL(fileURLWithPath: path).appendingPathComponent("text_encoders")
+        return isRegularFile(root.appendingPathComponent("qwen3vl_8b_int8_convrot.safetensors")) &&
+            !isRegularFile(root.appendingPathComponent("qwen3vl_8b_bf16.safetensors"))
+    }
+
     static func displayName(at path: String) -> String {
         guard checkpointName(at: path) != nil else { return "Qwen Image 2.1 / Turbo" }
         return isTurbo(at: path) ? turboName : "Qwen Image 2.1"

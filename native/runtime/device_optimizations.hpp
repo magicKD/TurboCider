@@ -19,15 +19,18 @@ struct DeviceOptimizations {
     bool z_image_int8_streaming = false;
     bool qwen21_layer_streaming = false;
 
-    // This gate is shared by the native request path and the typed reader.
-    // User profiles and experimental lookahead overrides cannot grant support.
-    bool supports_z_image_streaming(bool convrot) const {
-        return !convrot || z_image_int8_streaming;
+    // Single-layer GPU streaming has no device-specific kernels. The profile
+    // only authorizes the measured suffix and multi-layer optimizations.
+    void validate_z_image_stream_budget(bool convrot, uint64_t budget) const {
+        if (convrot && z_image_int8_streaming && !z_image_suffix_streaming &&
+            budget != 0 && budget != (6ull << 30) && budget != (8ull << 30))
+            throw std::invalid_argument("Z-Image INT8 streaming on Apple M5 16 GiB supports 6 or 8 GiB budgets");
     }
     unsigned z_image_stream_prefetch(bool convrot, bool hybrid, uint64_t budget,
                                      const char *override = nullptr) const {
-        if (!supports_z_image_streaming(convrot))
-            throw std::invalid_argument("Z-Image INT8 streaming is only enabled for qualified Apple M5 16 GiB or M5 Pro 24 GiB devices; use resident weights on this device");
+        if (hybrid && !z_image_suffix_streaming)
+            throw std::invalid_argument("Z-Image GPU+ANE streaming is only enabled for the measured M5 Pro 24 GiB device profile");
+        validate_z_image_stream_budget(convrot, budget);
         if (override) {
             if (!z_image_suffix_streaming)
                 throw std::invalid_argument("Z-Image prefetch overrides are only enabled for Apple M5 Pro 24 GiB");
@@ -39,6 +42,14 @@ struct DeviceOptimizations {
         return convrot && hybrid && z_image_int8_streaming && budget < (8ull << 30) ? 2 : 1;
     }
 };
+inline constexpr uint64_t z_image_stream_default_budget(uint64_t physical) {
+    constexpr uint64_t gib = 1ull << 30;
+    if (physical <= 3 * gib) return 0;
+    const uint64_t available = physical - 3 * gib;
+    const uint64_t floor = available < 6 * gib ? available : 6 * gib;
+    const uint64_t target = physical / 2 > floor ? physical / 2 : floor;
+    return target < 10 * gib ? target : 10 * gib;
+}
 inline constexpr DeviceOptimizations legacy_device_optimizations{};
 inline constexpr DeviceOptimizations measured_device_optimizations[] = {
     {"m4pro48-coreml-copy-v1", "Apple M4 Pro", 48ull << 30,

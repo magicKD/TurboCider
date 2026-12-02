@@ -295,8 +295,10 @@ struct AccelerationView: View {
             }
             if studio.draft.modelID == "qwen-image-2.1" {
                 if studio.draft.operation == "image.edit" {
-                    Qwen21ReferenceEncodingSettings(draft: studio.draft, locked: draftControlsLocked || store.externalServiceActive) {
-                        studio.setQwen21ReferenceSize($0)
+                    Qwen21ReferenceEncodingSettings(draft: studio.draft, locked: draftControlsLocked || store.externalServiceActive,
+                                                    showsSharedBudget: studio.draft.hasQwen21TurboCheckpoint) { size in
+                        if size == 0 { studio.enableQwen21SharedReferenceBudget() }
+                        else { studio.setQwen21ReferenceSize(size) }
                     }
                 }
                 if !studio.draft.usesQwen21InstalledRecipe {
@@ -728,7 +730,13 @@ struct ModelLoadingSettings<Supplemental: View>: View {
     }
 
     @ViewBuilder private var streamingControls: some View {
-        if studio.draft.publicStreamingModel {
+        if let issue = studio.selectedStreamingTargetIssue, !studio.streamingOptionsLoading {
+            Text(issue).font(.caption2).foregroundStyle(.orange)
+            Button("关闭校准档位") { studio.setStreamingSelection(.off) }
+                .disabled(locked)
+                .accessibilityIdentifier("disableUnavailableStreamingTarget")
+        }
+        if studio.draft.publicStreamingModel && studio.hasPublicStreamingPresets {
             loadingPicker(studio.draft.modelID == "ltx-2.5-distilled" ? "校准内存预设（可选）" : "流式内存档位", selection: Binding(
                 get: { studio.draft.streaming.selection },
                 set: { studio.setStreamingSelection($0) }), identifier: "publicStreamingSelection") {
@@ -789,6 +797,9 @@ struct ModelLoadingSettings<Supplemental: View>: View {
             if let error = studio.streamingOptionsError {
                 Text(error).font(.caption2).foregroundStyle(.orange)
             }
+        } else if studio.draft.publicStreamingModel, studio.draft.streaming.selection == .off {
+            Text("当前版本暂无公共校准内存档位。请使用下方的模型加载设置。")
+                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -805,9 +816,7 @@ struct ModelLoadingSettings<Supplemental: View>: View {
         }
         if studio.draft.modelID == "z-image-turbo", studio.draft.zImageRequiresResident, !studio.draft.usesPublicStreaming {
             LabeledContent("模型加载方式", value: "常驻")
-            Text(studio.draft.zImageVariant?.id == "int8-convrot"
-                 ? "INT8 流式加载仅在 Apple M5、16 GiB 或 Apple M5 Pro、24 GiB 的机器上启用；当前设备使用常驻加载。"
-                 : "此权重版本使用常驻加载。")
+            Text("此权重版本使用常驻加载。Comfy BF16 和 INT8 ConvRot 权重支持 GPU 流式加载。")
                 .font(.caption2).foregroundStyle(.secondary)
         } else if studio.draft.modelID == "z-image-turbo" && !studio.draft.usesPublicStreaming {
             loadingPicker("模型加载方式", selection: Binding(get: { studio.draft.residency }, set: { value in
@@ -818,10 +827,9 @@ struct ModelLoadingSettings<Supplemental: View>: View {
             }.disabled(locked)
             if studio.draft.residency == "streamed" {
                 loadingPicker("采样内存预算", selection: $studio.draft.zImageStreamingBudgetGiB, identifier: "zImageStreamingBudget") {
-                    ForEach(studio.draft.zImageVariant?.id == "int8-convrot" &&
-                            AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming") &&
-                            !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming")
-                            ? [6, 8] : [6, 8, 10, 12], id: \.self) { Text("\($0) GiB").tag($0) }
+                    ForEach(studio.draft.zImageStreamingBudgets(), id: \.self) { budget in
+                        Text(budget == 0 ? "自动" : "\(budget) GiB").tag(budget)
+                    }
                 }.disabled(locked)
                 Text(AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming")
                      ? "支持 Comfy BF16 / INT8 ConvRot，不支持 LoRA。本机已启用 M5 ANE 流式优化：只加载 GPU 负责的 MLP 权重，首次准备需要整理权重。预算不包含 ANE，也不是整个应用的内存硬上限。"
@@ -831,6 +839,21 @@ struct ModelLoadingSettings<Supplemental: View>: View {
                     Text("INT8 权重能全部放入预算时会自动保留，避免重复读取。")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
+            }
+        } else if studio.draft.hasQwen21TurboCheckpoint && studio.draft.operation == "image.edit" {
+            loadingPicker("模型加载方式", selection: Binding(get: { studio.draft.residency }, set: {
+                studio.setQwen21TurboEditResidency($0)
+            }), identifier: "qwenTurboEditResidency") {
+                Text("分阶段释放").tag("component_staged")
+                Text("常驻").tag("resident")
+                if studio.draft.hasQwen21ConvrotStreamingSources || studio.draft.residency == "streamed" {
+                    Text("流式加载").tag("streamed").disabled(!studio.draft.activeLoRAs.isEmpty)
+                }
+            }.disabled(locked)
+            if studio.draft.residency == "streamed" {
+                Qwen21WeightCacheView(studio: studio, locked: locked)
+                Text("流式编辑使用共享参考图预算，总画布最多 393,216 像素。使用 LoRA 时请选择分阶段加载。")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         } else if studio.draft.supportsQwen21ConvrotStreaming {
             loadingPicker("模型加载方式", selection: $studio.draft.residency, identifier: "qwenConvrotResidency") {
@@ -848,12 +871,12 @@ struct ModelLoadingSettings<Supplemental: View>: View {
                 .font(.caption)
         } else if studio.draft.modelID == "ltx-2.5-distilled" && !studio.draft.usesPublicStreaming {
             Picker("模型加载", selection: Binding(get: { studio.draft.residency }, set: { studio.setLTXResidency($0) })) {
-                Text("分块流式 · 12 GiB（默认）").tag("streamed")
+                Text("分块流式 · \(studio.draft.ltxStreamingBudgetGiB()) GiB（默认）").tag("streamed")
                 Text("常驻").tag("resident")
                 Text("分阶段释放").tag("component_staged")
             }.disabled(locked).accessibilityIdentifier("ltxResidency")
             if studio.draft.residency == "streamed" {
-                Text("按预算保留部分权重并预取后续块，支持文生视频、图生视频、首尾帧与同步音频。12 GiB 是采样预算，文本编码、VAE 和系统内存另计，不能保证没有 swap。任务使用独立进程，结束或取消后释放。")
+                Text("按预算保留部分权重并预取后续块。采样预算之外，文本编码、VAE 和系统也需要内存。任务使用独立进程，结束或取消后释放资源。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
         } else if studio.draft.modelID == "seedvr2-3b" {
@@ -869,7 +892,12 @@ struct ModelLoadingSettings<Supplemental: View>: View {
             loadingPicker("模型加载方式", selection: $studio.draft.residency, identifier: "imageModelResidency") {
                 Text("保留图像权重").tag("resident")
                 Text("分阶段释放").tag("component_staged")
+                if studio.draft.isFlux { Text("分块流式加载").tag("streamed") }
             }.disabled(locked)
+            if studio.draft.isFlux && studio.draft.residency == "streamed" {
+                Text("逐块读取 BF16 权重。支持纯 GPU 文生图、单图修改和参考编辑。画幅和参考图会增加内存用量。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 }

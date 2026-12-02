@@ -1885,7 +1885,11 @@ private:
 
 static bool ltx_mlx_requested(const Request& request) {
     if (request.ltx_backend == "cpp_mlx") return true;
-    if (request.ltx_backend == "c_metal") return false;
+    if (request.ltx_backend == "c_metal" || request.operation != "video.generate" ||
+        request.execution == "gpu_ane" || request.ltx_video_attention_batch ||
+        request.ltx_sol_stage1 || request.ltx_sol_stage2 || request.ltx_stage2_text_rows ||
+        request.streaming_selector || request.streaming.active() ||
+        request.memory_constrained.enabled) return false;
     const char* value = std::getenv("TURBOCIDER_LTX_MLX");
     return value && std::strcmp(value, "1") == 0;
 }
@@ -2566,12 +2570,12 @@ public:
             ltx_mlx_vocoder_clear_cache();
             ltx_mlx_bwe_clear_cache();
         }
-        const bool gpu_parallel_av = effective_execution == "gpu" &&
+        const bool gpu_parallel_av = !use_mlx && effective_execution == "gpu" &&
             request.ltx_fast_av &&
             !request.memory_constrained.enabled &&
             (public_stream_lease_ != nullptr ||
              ltx_gpu_parallel_av_requested());
-        const bool gpu_batch_audio = effective_execution == "gpu" &&
+        const bool gpu_batch_audio = !use_mlx && effective_execution == "gpu" &&
             request.ltx_fast_av &&
             !request.memory_constrained.enabled &&
             (public_stream_lease_ != nullptr ||
@@ -3024,8 +3028,10 @@ public:
                 options.fps = request.fps;
                 options.parallel_av =
                     (ane_config.parallel_av || gpu_parallel_av) ? 1 : 0;
-                options.video_attention_batch =
-                    request.ltx_video_attention_batch ? 1 : 0;
+                if (effective_execution == "gpu_ane" || public_stream_lease_)
+                    options.video_attention_batch = -1;
+                else
+                    options.video_attention_batch = request.ltx_video_attention_batch ? 1 : 0;
                 options.batch_audio_commands = gpu_batch_audio ? 1 : 0;
                 options.stream_blocks =
                     (!exact_streaming && streamed) ? 1 : 0;

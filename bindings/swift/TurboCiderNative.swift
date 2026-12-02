@@ -621,6 +621,13 @@ public final class NativeEngine: @unchecked Sendable {
     }
     public static func runtimeBuildIdentity() -> String { consume(tc_runtime_build_identity()) }
     public static func system() -> String { consume(tc_system_json()) }
+    public static var publicStreamingCatalogHasRecords: Bool {
+        struct CatalogStatus: Decodable {
+            let public_streaming_catalog_has_records: Bool
+        }
+        return (try? JSONDecoder().decode(CatalogStatus.self, from: Data(system().utf8)))?
+            .public_streaming_catalog_has_records == true
+    }
     public static func models() -> String { consume(tc_models_json()) }
     /// Shared UI/API metadata; never loads a model or reads image files.
     public static func workflows() -> Data { Data(consume(tc_workflows_json()).utf8) }

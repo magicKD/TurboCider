@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+#define H3_INT8_MIN_SEQUENCE_ROWS 128u
+
 typedef enum {
     H3_STREAM_PLAN_OK = 0,
     H3_STREAM_PLAN_INVALID_ARGUMENT,

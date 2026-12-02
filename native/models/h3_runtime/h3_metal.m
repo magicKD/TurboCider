@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "h3_metal.h"
+#include "../../platform/apple/metal_tensorops.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -10,6 +11,12 @@ static void h3_copy_string(char *destination, size_t size, NSString *value) {
     if (!destination || !size) return;
     const char *source = value ? value.UTF8String : "unknown";
     snprintf(destination, size, "%s", source ? source : "unknown");
+}
+
+int h3_metal_int8_tensorops_available(void) {
+    @autoreleasepool {
+        return tc_metal_int8_tensorops_available(MTLCreateSystemDefaultDevice());
+    }
 }
 
 int h3_metal_probe(h3_device_info *info, char *error, size_t error_size) {

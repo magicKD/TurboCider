@@ -1,17 +1,35 @@
 #include "pipeline.hpp"
 #include "../../components/diffusion/seeded_noise.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace tc::wan {
+namespace {
+// MLX's cache limit is process-wide and the session executes under the MLX
+// inference lease. Bound free buffers during streaming and restore its owner.
+class ScopedStreamCache {
+    size_t previous_;
+  public:
+    explicit ScopedStreamCache(uint64_t limit)
+        : previous_(mx::set_cache_limit(std::min<uint64_t>(limit, 256ull << 20))) { mx::clear_cache(); }
+    ~ScopedStreamCache() { mx::clear_cache(); mx::set_cache_limit(previous_); }
+    ScopedStreamCache(const ScopedStreamCache &) = delete;
+    ScopedStreamCache &operator=(const ScopedStreamCache &) = delete;
+};
+} // namespace
 
 Pipeline::Pipeline(const std::filesystem::path &dit_root,
                    const std::filesystem::path &text_root,
                    const std::filesystem::path &taehv_safetensors,
-                   const Event &event, std::atomic<bool> &cancelled)
-    : text_encoder_(text_weights_), decoder_(taehv_safetensors, 16), text_root_(text_root),
-      dit_root_(dit_root) {
-    dit_weights_.load(dit_root, event, cancelled);
+                   const Event &event, std::atomic<bool> &cancelled,
+                   std::shared_ptr<const streaming::SourceLease> stream_source)
+    : text_encoder_(text_weights_), text_root_(text_root), dit_root_(dit_root),
+      decoder_path_(taehv_safetensors), stream_source_(std::move(stream_source)) {
+    if (!stream_source_) {
+        decoder_.emplace(decoder_path_, 16);
+        dit_weights_.load(dit_root, event, cancelled);
+    }
     // Text weights are deliberately loaded through the shared Weights loader;
     // directory-backed shard discovery is deterministic and symlink-safe.
     require(text_root_.is_absolute() && std::filesystem::is_directory(text_root_),
@@ -41,6 +59,16 @@ Tensor Pipeline::generate(const Tokens &tokens, const GenerateOptions &options,
                 options.width >= 16 && options.width <= 832 && options.width % 16 == 0 &&
                 options.fps == 16 && options.timesteps == std::array<float, 3>{1000.f, 757.f, 522.f},
             "unsupported native Wan QAD request geometry or schedule");
+    std::optional<ScopedStreamCache> stream_cache;
+    std::optional<Checkpoint> staged_weights;
+    streaming_stats_ = {};
+    if (stream_source_) {
+        require(!options.compile_dit && options.hybrid_manifest.empty(),
+                "Wan block streaming needs the eager GPU DiT");
+        stream_cache.emplace(options.allocator_cache_bytes);
+        staged_weights.emplace();
+        staged_weights->index_stream(stream_source_, options.memory_budget_bytes, event, cancelled);
+    }
     std::unique_ptr<HybridFFN> hybrid;
     if (!options.hybrid_manifest.empty()) {
         require(!options.compile_dit, "Wan hybrid and whole-DiT compilation are mutually exclusive");
@@ -65,11 +93,36 @@ Tensor Pipeline::generate(const Tokens &tokens, const GenerateOptions &options,
             throw;
         }
     } else event("umt5_prompt_cache", 1, 1);
-    auto text = *cached_conditioning_;
+    Tensor latents = [&] {
+        if (!staged_weights)
+            return denoise(dit_weights_, *cached_conditioning_, hybrid.get(), options, event, cancelled);
+        mx::clear_cache();
+        staged_weights->load_streamed_fixed(event, cancelled);
+        auto result = denoise(*staged_weights, *cached_conditioning_, nullptr, options, event, cancelled);
+        streaming_stats_ = staged_weights->streaming_stats();
+        staged_weights.reset();
+        return result;
+    }();
+    std::optional<components::TAEHVDecoder> staged_decoder;
+    if (stream_source_) {
+        mx::clear_cache();
+        staged_decoder.emplace(decoder_path_, 16);
+    }
+    auto &decoder = staged_decoder ? *staged_decoder : *decoder_;
+    auto video = decoder.decode_ntchw(mx::transpose(latents, {0, 2, 1, 3, 4}), event, cancelled);
+    mx::eval(video);
+    if (stream_source_) stream_source_->revalidate_after_drain();
+    event("wan_generate", 1, 1);
+    return video;
+}
+
+Tensor Pipeline::denoise(Checkpoint &weights, const Tensor &text, HybridFFN *hybrid,
+                          const GenerateOptions &options, const Event &event,
+                          std::atomic<bool> &cancelled) const {
     auto frequencies = rotary(options);
     auto latents = noise(options);
     mx::random::KeySequence renoise_keys(options.seed);
-    DiT dit(dit_weights_);
+    DiT dit(weights);
     auto sigmas = components::wan_qad_sigmas({options.timesteps.begin(), options.timesteps.end()});
     for (size_t index = 0; index < sigmas.size(); ++index) {
         checkpoint(cancelled);
@@ -96,10 +149,7 @@ Tensor Pipeline::generate(const Tokens &tokens, const GenerateOptions &options,
             mx::astype(prediction, mx::float32), sigmas[index], next, fresh), mx::float16);
         mx::eval(latents);
     }
-    auto video = decoder_.decode_ntchw(mx::transpose(latents, {0, 2, 1, 3, 4}), event, cancelled);
-    mx::eval(video);
-    event("wan_generate", 1, 1);
-    return video;
+    return latents;
 }
 
 } // namespace tc::wan

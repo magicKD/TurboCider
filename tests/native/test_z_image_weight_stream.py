@@ -38,7 +38,6 @@ class WeightStreamTests(unittest.TestCase):
         result = lib.tc_system_json()
         try:
             profile = json.loads(C.string_at(result))["optimization_profile"]
-            cls.measured_device = profile.get("z_image_int8_streaming", False)
             cls.suffix_device = profile.get("z_image_suffix_streaming", False)
         finally:
             lib.tc_string_free(result)
@@ -95,8 +94,6 @@ class WeightStreamTests(unittest.TestCase):
         return subprocess.run([str(self.binary), str(path), *args], capture_output=True, text=True, timeout=60)
 
     def test_convrot_gpu_values_prefetch_depths_and_full_residency(self):
-        if not self.measured_device:
-            self.skipTest("INT8 streaming requires a qualified device")
         path = write_convrot_fixture(self.root)
         for depth in ((1, 2, 4, 8) if self.suffix_device else (1,)):
             for suffix in ((False, True) if self.suffix_device else (False,)):
@@ -106,20 +103,11 @@ class WeightStreamTests(unittest.TestCase):
                     self.assertIn("PASS: ConvRot", result.stdout)
 
     def test_convrot_rejects_incompatible_scale_layout(self):
-        if not self.measured_device:
-            self.skipTest("INT8 streaming requires a qualified device")
         path = write_convrot_fixture(self.root, lambda h: [v.update(shape=[1, v["shape"][0]]) for k, v in h.items()
                                              if k.endswith(".weight_scale")])
         result = self.run_probe(path, "--convrot-1-full")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scale geometry", result.stderr)
-
-    def test_convrot_unmeasured_device_is_rejected(self):
-        if self.measured_device:
-            self.skipTest("negative hardware path runs on unmeasured devices; policy matrix covers it on this host")
-        result = self.run_probe(write_convrot_fixture(self.root), "--convrot-1-full")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("only enabled for qualified Apple M5 16 GiB or M5 Pro 24 GiB", result.stderr)
 
     def test_compact_suffix_values_bytes_reuse_and_cancel(self):
         if not self.suffix_device:

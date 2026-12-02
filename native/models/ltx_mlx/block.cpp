@@ -89,6 +89,7 @@ void BasicAVTransformerBlock::load(const std::filesystem::path &checkpoint,
     clear();
     require(block_index >= 0 && block_index < 48,
             "LTX block index is outside the 48-block transformer");
+    const auto convrot_mode = configured_convrot_mode(convrot_w8a8_available());
     block_index_ = block_index;
     bf16_fences_ = std::getenv("TURBOCIDER_LTX_MLX_BF16_FENCES") != nullptr;
     weights_.set_metal_convrot(
@@ -96,15 +97,14 @@ void BasicAVTransformerBlock::load(const std::filesystem::path &checkpoint,
     const auto prefix = "model.diffusion_model.transformer_blocks." +
                         std::to_string(block_index) + ".";
     weights_.load_file(checkpoint, prefix);
-    weights_.set_convrot_w8a8(configured_convrot_w8a8(convrot_w8a8_available()));
+    weights_.set_convrot_w8a8(convrot_mode == LTX_CONVROT_W8A8);
     if (weights_.convrot_w8a8()) weights_.set_metal_convrot(true);
     // Keep a raw ConvRot route available while validating the operation graph.
     // The packed MLX path is selected by default once its group-layout probe is
     // verified; raw mode is useful for isolating quantizer and graph errors.
-    const bool raw_mode = std::getenv("TURBOCIDER_LTX_RAW_CONVROT") != nullptr;
-    const auto packed = (raw_mode || weights_.convrot_w8a8()) ? 0 :
-        static_cast<int>(weights_.pack_convrot_q8(convrot_group_size, mx::float32));
-    require(raw_mode || weights_.convrot_w8a8() || packed > 0, "LTX block contains no ConvRot INT8 projections");
+    if (convrot_mode == LTX_CONVROT_PACKED)
+        require(weights_.pack_convrot_q8(convrot_group_size, mx::float32) > 0,
+                "LTX block contains no ConvRot INT8 projections");
     weights_.materialize();
     require(weights_.has("scale_shift_table") &&
                 weights_.has("audio_scale_shift_table") &&

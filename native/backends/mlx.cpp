@@ -30,8 +30,9 @@ bool dense_gpu::convrot_lora_fused_b_enabled() {
         require(!value || std::string_view(value) == "0" || std::string_view(value) == "1",
             "ConvRot fused LoRA B requires 0 or 1");
         const auto *tf32 = std::getenv("MLX_ENABLE_TF32");
+        const auto *architecture = std::getenv("MLX_METAL_GPU_ARCH");
         return (!value || std::string_view(value) == "1") && (!tf32 || std::string_view(tf32) == "1") &&
-            !std::getenv("MLX_METAL_GPU_ARCH") && convrot_w8a8_available() && device_info().gpu == "Apple M5 Pro";
+            (!architecture || !*architecture) && convrot_w8a8_available() && device_info().gpu == "Apple M5 Pro";
     }();
     return enabled;
 }

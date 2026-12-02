@@ -34,8 +34,24 @@ void validate_flux_inputs(const Request &request) {
 }
 
 void validate_flux_residency_and_loras(const Request &request) {
-    require(request.residency == "resident" || request.residency == "component_staged",
+    require(request.residency == "resident" || request.residency == "component_staged" ||
+                request.residency == "streamed",
             "FLUX block streaming is not supported");
+    if (request.residency == "streamed") {
+        require((request.execution == "gpu" || request.execution == "auto") &&
+                    request.ane_manifest.empty() && request.encoder_ane_manifest.empty() &&
+                    request.hybrid_mlp_mode == "auto" && request.loras.empty() && !request.compile_gpu,
+                "FLUX streamed residency requires eager GPU without LoRA, ANE, or compiled blocks");
+        require(!request.streaming.active() &&
+                    (!request.streaming_selector || !request.streaming_selector->active()) &&
+                    !request.memory_constrained.enabled && !request.streaming_offload &&
+                    request.quantized_cache.empty() && !request.quantized_execution.active(),
+                "FLUX streamed residency cannot combine with another streaming, memory, or quantized execution mode");
+        require(request.allocator_cache_bytes <= (512ull << 20),
+                "FLUX streamed residency supports an allocator cache up to 512 MiB");
+        require(!std::getenv("TURBOCIDER_FLUX_DIRECT_STREAMING_BASELINE"),
+                "FLUX streamed residency does not use the benchmark direct executor");
+    }
     require(request.loras.size() <= 8, "at most eight LoRA adapters may be active");
     for (const auto &lora : request.loras) {
         require(lora.role == "transformer" || lora.role == "text_encoder",
@@ -73,6 +89,7 @@ ModelModule flux_module() {
                 d.parallel_strategy = "compiled GPU attention/MLP complement overlaps a Core ML ANE MLP prefix";
                 d.candidate_limitations = {
                     "compiled fused GPU blocks are automatic for the validated 4B geometry",
+                    "streamed BF16 denoiser supports GPU text-to-image, image transformation, and reference editing without LoRA",
                     "automatic GPU+ANE remains restricted to exact validated device and manifest geometry",
                     "LoRA GPU+ANE requires an artifact bound to the exact adapter path, content, role and strength"
                 };
@@ -127,6 +144,7 @@ ModelModule flux9_module() {
             d.default_audio = false;
             d.candidate_limitations = {
                 "9B runtime requires a matching 9B checkpoint",
+                "streamed BF16 denoiser supports GPU text-to-image, image transformation, and reference editing without LoRA",
                 "the 9B denoiser remains GPU-only; an explicit Qwen3 encoder GPU+ANE manifest is experimental"
             };
             return d;

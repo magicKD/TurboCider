@@ -263,6 +263,8 @@ enum Qwen21DiTCacheMode: String, CaseIterable, Identifiable, Codable {
 struct QwenEditOptimization: Codable, Equatable {
     var ditCache = "off"
     var referenceSize = 1024
+    var referencePixelBudget: Int?
+    var editResidency: String?
     var weightCacheMiB = 0
     var unavailable: [String] = []
 
@@ -271,6 +273,10 @@ struct QwenEditOptimization: Codable, Equatable {
     init(draft: StudioDraft) {
         ditCache = Qwen21DiTCacheMode(rawValue: draft.qwen21DiTCache)?.rawValue ?? "off"
         referenceSize = draft.qwen21ReferenceSize == 512 ? 512 : 1024
+        if draft.hasQwen21TurboCheckpoint && draft.operation == "image.edit" {
+            referencePixelBudget = draft.qwen21ReferencePixelBudget
+            editResidency = draft.residency
+        }
         weightCacheMiB = Int((try? draft.qwen21WeightCacheBytes()) ?? 0) >> 20
         if draft.usesANE {
             unavailable.append("ANE 编译分区和 Runtime ANE 需要匹配任务路线，人物工作室的 Qwen 编辑使用 GPU。")
@@ -295,6 +301,8 @@ struct QwenEditOptimization: Codable, Equatable {
     mutating func recordChanges(from old: Self, to current: Self) {
         if old.ditCache != current.ditCache { ditCache = current.ditCache }
         if old.referenceSize != current.referenceSize { referenceSize = current.referenceSize }
+        if old.referencePixelBudget != current.referencePixelBudget { referencePixelBudget = current.referencePixelBudget }
+        if old.editResidency != current.editResidency { editResidency = current.editResidency }
         if old.weightCacheMiB != current.weightCacheMiB { weightCacheMiB = current.weightCacheMiB }
         if old.unavailable != current.unavailable { unavailable = current.unavailable }
     }
@@ -308,6 +316,8 @@ enum StudioKeyframeRole: String, CaseIterable {
 struct StudioDraft: Codable, Sendable {
     static let ltxSteps = 11
     static let ltxFPS = 24
+    static func prefersCompactStarter(physicalMemory: UInt64) -> Bool { physicalMemory < (16 << 30) }
+    static func compactStarterSide(physicalMemory: UInt64) -> Int { physicalMemory < (12 << 30) ? 384 : 512 }
 
     var modelID = "flux2-klein-4b"
     var modelPaths: [String: String] = [:]
@@ -349,6 +359,8 @@ struct StudioDraft: Codable, Sendable {
     var qwen21DiTSmoothQuantConvRot = false
     // Editing preference; text-to-image always requests standard encoding.
     var qwen21ReferenceSize = 1024
+    // Optional approximate encoding for authored Turbo edit requests.
+    var qwen21ReferencePixelBudget: Int?
     var tinyVAEPaths: [String: String] = [:]
     var tinyVAEEncoder = "original"
     private var tinyVAEDecoderOverride: String?
@@ -364,7 +376,7 @@ struct StudioDraft: Codable, Sendable {
     var tinyPreviewInterval = 2
     var residency = "resident"
     var seedvr2VAE: NativeSeedVR2VAEConfig?
-    var zImageStreamingBudgetGiB = 10
+    var zImageStreamingBudgetGiB = 0
     var profilePath = ""
     var acceleration: StudioAcceleration?
     var loraStrategy = "auto"
@@ -380,7 +392,7 @@ struct StudioDraft: Codable, Sendable {
         case ltxVideoVAE, ltxPrunaVAEPath, ltxStreamingDefaultVersion
         case seedText, randomSeed, strength, dynamicText, streaming, promptEnhance, promptEnhanceEditExperimental, promptEnhancerPath, residency, zImageStreamingBudgetGiB, profilePath, acceleration
         case assets, loras, initImageID, lastImageID, keyframeBindingsVersion, loraStrategy, modelLoRAs, seedvr2VAE, upscaleAfterGeneration, upscaleModelPath, upscaleCompute, upscaleVariant, upscaleModelPaths, upscaleAutoPreload
-        case qwen21DiTCache, qwen21DiTW8A8, qwen21DiTSmoothQuantConvRot, qwen21ReferenceSize
+        case qwen21DiTCache, qwen21DiTW8A8, qwen21DiTSmoothQuantConvRot, qwen21ReferenceSize, qwen21ReferencePixelBudget
         case qwen21WeightCacheBudget, qwen21WeightCacheCustomMiB
         case tinyVAEPaths, tinyVAEEncoder, tinyPreviewInterval
         case tinyVAEDecoderOverride = "tinyVAEDecoder", tinyPreviewOverride = "tinyPreview"
@@ -428,6 +440,7 @@ struct StudioDraft: Codable, Sendable {
         qwen21DiTW8A8 = try c.decodeIfPresent(Bool.self, forKey: .qwen21DiTW8A8) ?? false
         qwen21DiTSmoothQuantConvRot = try c.decodeIfPresent(Bool.self, forKey: .qwen21DiTSmoothQuantConvRot) ?? false
         qwen21ReferenceSize = try c.decodeIfPresent(Int.self, forKey: .qwen21ReferenceSize) ?? 1024
+        qwen21ReferencePixelBudget = try c.decodeIfPresent(Int.self, forKey: .qwen21ReferencePixelBudget)
         tinyVAEPaths = try c.decodeIfPresent([String: String].self, forKey: .tinyVAEPaths) ?? [:]
         tinyVAEEncoder = try c.decodeIfPresent(String.self, forKey: .tinyVAEEncoder) ?? "original"
         tinyVAEDecoderOverride = try c.decodeIfPresent(String.self, forKey: .tinyVAEDecoderOverride)
@@ -435,7 +448,7 @@ struct StudioDraft: Codable, Sendable {
         tinyPreviewInterval = try c.decodeIfPresent(Int.self, forKey: .tinyPreviewInterval) ?? 2
         residency = try c.decodeIfPresent(String.self, forKey: .residency) ?? residency
         seedvr2VAE = try c.decodeIfPresent(NativeSeedVR2VAEConfig.self, forKey: .seedvr2VAE)
-        zImageStreamingBudgetGiB = try c.decodeIfPresent(Int.self, forKey: .zImageStreamingBudgetGiB) ?? 10
+        zImageStreamingBudgetGiB = try c.decodeIfPresent(Int.self, forKey: .zImageStreamingBudgetGiB) ?? 0
         profilePath = try c.decodeIfPresent(String.self, forKey: .profilePath) ?? profilePath
         acceleration = try c.decodeIfPresent(StudioAcceleration.self, forKey: .acceleration)
         loraStrategy = try c.decodeIfPresent(String.self, forKey: .loraStrategy) ?? loraStrategy
@@ -461,11 +474,44 @@ struct StudioDraft: Codable, Sendable {
         residency = "streamed"
         ltxStreamingDefaultVersion = 1
     }
+    func ltxStreamingBudgetGiB(physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int {
+        switch physicalMemory >> 30 {
+        case ...13: return 8
+        case 14...15: return 9
+        case 16...17: return 10
+        default: return 12
+        }
+    }
+    private static func ltxPhysicalMemory(systemJSON: String?) -> UInt64 {
+        struct DeviceMemory: Decodable { let physical_memory_bytes: UInt64 }
+        if let systemJSON,
+           let device = try? JSONDecoder().decode(DeviceMemory.self, from: Data(systemJSON.utf8)),
+           device.physical_memory_bytes > 0 {
+            return device.physical_memory_bytes
+        }
+        return ProcessInfo.processInfo.physicalMemory
+    }
+    var ltxGPUControlsAvailable: Bool {
+        let policy = acceleration?.policy ?? (profilePath.isEmpty ? "gpu" : "profile")
+        return ["auto", "c_metal"].contains(ltxBackend) && profilePath.isEmpty && ["gpu", "auto"].contains(policy)
+    }
+    var ltxBatchAvailable: Bool { ltxGPUControlsAvailable && ltxAccelerationMode == "quality" }
+    private var ltxPublicStreamingIssue: String? {
+        guard modelID == "ltx-2.5-distilled" else { return nil }
+        guard ltxGPUControlsAvailable, ltxAccelerationMode == "quality", ltxVideoVAE == "conv" else {
+            return "LTX 校准内存档位需要 C/Metal、画质优先和原始 Conv VAE。"
+        }
+        guard ltxFastAV, !ltxVideoAttentionBatch else {
+            return "LTX 校准内存档位需要开启 GPU 快速 A/V 调度，并关闭 Video Attention 批处理。"
+        }
+        return nil
+    }
     fileprivate mutating func normalizeLTXTiming() {
         guard modelID == "ltx-2.5-distilled" else { return }
         steps = Self.ltxSteps; fps = Self.ltxFPS
     }
-    mutating func applyModelDefaults(_ model: StudioModel) {
+    mutating func applyModelDefaults(_ model: StudioModel,
+                                     physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) {
         modelID = model.id
         operation = model.availableOperations.first ?? (model.isVideo ? "video.generate" : "image.generate")
         let square = !model.isVideo || modelID == "ltx-2.5-distilled"
@@ -480,9 +526,32 @@ struct StudioDraft: Codable, Sendable {
         streaming = StudioStreamingState()
         qwen21DiTCache = "off"; qwen21DiTW8A8 = false
         qwen21DiTSmoothQuantConvRot = false; qwen21ReferenceSize = 1024
+        qwen21ReferencePixelBudget = nil
         residency = model.default_residency ?? "resident"
-        if modelID == "ltx-2.5-distilled" { residency = "streamed"; ltxStreamingDefaultVersion = 1 }
+        if modelID == "ltx-2.5-distilled" {
+            residency = "streamed"; ltxStreamingDefaultVersion = 1
+            if (12...16).contains(physicalMemory >> 30) { frames = min(frames, 49) }
+        }
         profilePath = ""; acceleration = StudioAcceleration(policy: "gpu")
+        applyLowMemoryLoadingDefault(physicalMemory: physicalMemory)
+    }
+    var isFlux: Bool { modelID == "flux2-klein-4b" || modelID == "flux2-klein-9b" }
+    mutating func applyLowMemoryLoadingDefault(physicalMemory: UInt64) {
+        guard residency == "resident", streaming.selection == .off, profilePath.isEmpty,
+              (acceleration?.policy ?? "gpu") == "gpu", activeLoRAs.isEmpty else { return }
+        let gib: UInt64 = 1 << 30
+        if (modelID == "flux2-klein-4b" && physicalMemory >= 16 * gib && physicalMemory < 18 * gib) ||
+           (modelID == "flux2-klein-9b" && physicalMemory >= 24 * gib && physicalMemory < 35 * gib) {
+            residency = "streamed"
+            if modelID == "flux2-klein-9b", physicalMemory < 26 * gib {
+                width = min(width, 384); height = min(height, 384)
+            }
+        }
+        if modelID == "z-image-turbo", physicalMemory <= 16 * gib,
+           let variant = zImageVariant, !ZImageInstallation.requiresResident(variantID: variant.id) {
+            residency = "streamed"
+            zImageStreamingBudgetGiB = 0
+        }
     }
     var activeLoRAs: [StudioLoRA] { loras.filter(\.enabled) }
     func qwen21WeightCacheBytes() throws -> UInt64 {
@@ -504,7 +573,7 @@ struct StudioDraft: Codable, Sendable {
         guard modelID == "qwen-image-2.1", !modelPath.isEmpty else { return nil }
         let root = URL(fileURLWithPath: modelPath).appendingPathComponent("text_encoders")
         return ["qwen3vl_8b_bf16.safetensors", "qwen3vl_8b_int8_convrot.safetensors", "Qwen3-VL-8B-Instruct-Q4_K_M.gguf"].first {
-            FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
+            Qwen21Installation.isRegularFile(root.appendingPathComponent($0))
         }
     }
     var hasQwen21ConvrotCheckpoint: Bool {
@@ -533,9 +602,25 @@ struct StudioDraft: Codable, Sendable {
         guard canUseLoRA(lora.path) else { return false }
         return lora.registration.map { canUseLoRA($0) } ?? true
     }
-    var supportsQwen21ConvrotStreaming: Bool {
-        operation == "image.generate" && hasQwen21ConvrotCheckpoint &&
+    var hasQwen21ConvrotStreamingSources: Bool {
+        hasQwen21ConvrotCheckpoint &&
             qwen21CheckpointName?.hasSuffix(".safetensors") == true && qwen21EncoderCheckpointName?.hasSuffix(".safetensors") == true
+    }
+    var supportsQwen21ConvrotStreaming: Bool {
+        (operation == "image.generate" || (hasQwen21TurboCheckpoint && usesQwen21SharedReferenceBudget)) &&
+            hasQwen21ConvrotStreamingSources
+    }
+    var usesQwen21SharedReferenceBudget: Bool {
+        modelID == Qwen21Installation.modelID && operation == "image.edit" && qwen21ReferencePixelBudget != nil
+    }
+    static let qwen21DefaultSharedReferenceBudget = 512 * 512
+    static let qwen21StreamedReferenceCanvasPixels = 768 * 512
+    var qwen21SharedReferenceCanvasPixelLimit: Int? {
+        switch residency {
+        case "streamed": return Self.qwen21StreamedReferenceCanvasPixels
+        case "component_staged": return 768 * 1536
+        default: return nil
+        }
     }
     mutating func normalizeQwen21CheckpointRecipe(preferStreaming: Bool = true) {
         for index in loras.indices where !canUseLoRA(loras[index]) { loras[index].enabled = false }
@@ -544,8 +629,10 @@ struct StudioDraft: Codable, Sendable {
         streaming = StudioStreamingState()
         let maxSide = qwen21ConvrotStreamingMaxSide
         let streamingCanvas = supportsQwen21ConvrotStreaming && width <= maxSide && height <= maxSide
-        if operation == "image.edit" && hasQwen21ConvrotCheckpoint {
-            residency = "component_staged"
+        if operation == "image.edit" {
+            if residency == "streamed", !supportsQwen21ConvrotStreaming {
+                residency = "component_staged"
+            }
         } else {
             residency = streamingCanvas && (preferStreaming || residency != "resident") ? "streamed" : "resident"
         }
@@ -556,7 +643,9 @@ struct StudioDraft: Codable, Sendable {
         config.runtimeAneProfileID = nil; config.runtimeDescriptor = nil
         config.qwen21W8A8 = nil; config.compileGPU = nil
         acceleration = config
-        if hasQwen21TurboCheckpoint && !activeLoRAs.isEmpty && residency == "streamed" { residency = "component_staged" }
+        if hasQwen21TurboCheckpoint && operation != "image.edit" && !activeLoRAs.isEmpty && residency == "streamed" {
+            residency = "component_staged"
+        }
     }
     static let qwen21TurboAdapterNames: Set<String> = [
         "Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r128.safetensors",
@@ -746,12 +835,31 @@ struct StudioDraft: Codable, Sendable {
     }
     var usesPublicStreaming: Bool { publicStreamingModel && streaming.selection.targetBytes != nil }
     var modelPath: String { modelPaths[modelID] ?? "" }
+    static func hasReadableModelInstallation(at path: String?) -> Bool {
+        guard let path, path.hasPrefix("/") else { return false }
+        return FileManager.default.isReadableFile(atPath: path)
+    }
+    var hasReadableModelInstallation: Bool { Self.hasReadableModelInstallation(at: modelPath) }
+    var unsupportedPublicStreamingSelection: String? {
+        guard streaming.selection != .off, !publicStreamingModel else { return nil }
+        return "当前模型安装不支持已选的公共校准内存档位。请关闭该档位，或切换到兼容的安装。"
+    }
     var zImageVariant: ZImageVariant? {
         modelID == "z-image-turbo" && !modelPath.isEmpty
             ? ZImageInstallation.variant(URL(fileURLWithPath: modelPath)) : nil
     }
     var zImageRequiresResident: Bool {
-        ZImageInstallation.requiresResident(variantID: zImageVariant?.id)
+        if let variant = zImageVariant { return ZImageInstallation.requiresResident(variantID: variant.id) }
+        return !modelPath.isEmpty && FileManager.default.fileExists(atPath: modelPath + "/transformer")
+    }
+    func zImageStreamingBudgets(systemJSON: String = NativeEngine.system()) -> [Int] {
+        let pinnedInt8 = zImageVariant?.id == "int8-convrot" &&
+            AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming", systemJSON: systemJSON) &&
+            !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming", systemJSON: systemJSON)
+        let system = (try? JSONSerialization.jsonObject(with: Data(systemJSON.utf8))) as? [String: Any]
+        let installed = (system?["physical_memory_bytes"] as? NSNumber)?.uint64Value ?? ProcessInfo.processInfo.physicalMemory
+        let availableGiB = max(0, Int(installed >> 30) - 3)
+        return (pinnedInt8 ? [0, 6, 8] : [0, 6, 8, 10, 12]).filter { $0 <= availableGiB }
     }
     // Keep the UI and request validation on the same capability check. These
     // conflicts depend on settings, so editing the prompt cannot resolve them.
@@ -760,10 +868,8 @@ struct StudioDraft: Codable, Sendable {
         if usesPublicStreaming, let variant = zImageVariant, variant.id != "bf16" {
             return "当前流式档位仅支持 BF16 权重。切换常驻加载即可继续使用当前权重。"
         }
-        if ZImageInstallation.requiresResident(variantID: zImageVariant?.id, systemJSON: systemJSON) {
-            return zImageVariant?.id == "int8-convrot"
-                ? "当前设备的 INT8 权重仅支持常驻加载；INT8 流式加载需要 Apple M5、16 GiB 或 Apple M5 Pro、24 GiB。"
-                : "当前权重版本仅支持常驻加载。"
+        if zImageRequiresResident {
+            return "当前权重版本仅支持常驻加载。流式加载需要 Comfy BF16 或 INT8 ConvRot 权重。"
         }
         if !activeLoRAs.isEmpty {
             return "已启用 LoRA，无法使用流式加载。切换常驻加载即可保留并使用这些 LoRA。"
@@ -777,9 +883,8 @@ struct StudioDraft: Codable, Sendable {
         return nil
     }
     @discardableResult
-    mutating func normalizeZImageResidency(systemJSON: String = NativeEngine.system()) -> Bool {
-        guard residency == "streamed",
-              ZImageInstallation.requiresResident(variantID: zImageVariant?.id, systemJSON: systemJSON) else { return false }
+    mutating func normalizeZImageResidency() -> Bool {
+        guard modelID == "z-image-turbo", residency == "streamed", zImageRequiresResident else { return false }
         residency = "resident"
         return true
     }
@@ -790,10 +895,11 @@ struct StudioDraft: Codable, Sendable {
         let policy = acceleration?.policy ?? (profilePath.isEmpty ? "gpu" : "profile")
         if modelID == "ltx-2.5-distilled", ["gpu", "auto"].contains(policy) {
             if usesPublicStreaming { return "GPU · 校准内存预设 · \(streaming.selection.label)" }
-            if residency == "streamed" { return "GPU · 分块流式加载已开启 · 12 GiB 采样预算" }
+            if residency == "streamed" { return "GPU · 分块流式加载已开启 · \(ltxStreamingBudgetGiB()) GiB 采样预算" }
             if residency == "component_staged" { return "GPU · 分阶段加载 · 采样时仍加载完整权重" }
             return "GPU · 常驻加载 · 较高内存占用"
         }
+        if isFlux, residency == "streamed" { return "GPU · BF16 · 分块流式加载" }
         if policy == "gpu", hasQwen21ConvrotCheckpoint {
             return residency == "streamed" ? "GPU · ConvRot · 流式加载" : "GPU · ConvRot"
         }
@@ -819,16 +925,14 @@ struct StudioDraft: Codable, Sendable {
     var publicStreamingModel: Bool {
         // The public catalog currently accepts Z-Image BF16 only. INT8 ConvRot
         // uses the device-qualified GPU residency route below instead.
-        if modelID == "z-image-turbo", zImageVariant?.id == "int8-convrot" { return false }
+        if modelID == "z-image-turbo", zImageRequiresResident ||
+            (zImageVariant != nil && zImageVariant?.id != "bf16") { return false }
         return ["ltx-2.5-distilled", "minimax-h3-turbo", "z-image-turbo", "flux2-klein-9b", "flux2-klein-4b"].contains(modelID)
     }
     func publicStreamingRequest(output: URL,
                                 random: () -> Int = { Int.random(in: 0...2147483647) }) throws -> (legacy: NativeRequest, v2: NativeRequestV2?) {
         guard usesPublicStreaming, let target = streaming.selection.targetBytes else {
             return (try request(output: output, random: random), nil)
-        }
-        guard publicStreamingModel else {
-            throw NativeFailure(message: "当前模型尚未加入 public 流式加载目录，请选择 Off。")
         }
         try validate()
         // Public v1 is GPU-only and request-scoped.  Normalize legacy fields
@@ -855,11 +959,10 @@ struct StudioDraft: Codable, Sendable {
         }
         guard activeAssets.isEmpty, activeLoRAs.isEmpty, !audio,
               (acceleration?.policy ?? (profilePath.isEmpty ? "gpu" : "profile")) == "gpu",
-              acceleration?.compileGPU != true, profilePath.isEmpty,
-              ltxBackend != "cpp_mlx", ltxAccelerationMode == "quality",
-              modelID != "ltx-2.5-distilled" || ltxVideoVAE == "conv" else {
+              acceleration?.compileGPU != true, profilePath.isEmpty else {
             throw NativeFailure(message: "当前输入、LoRA 或加速模式不支持公共流式档位。")
         }
+        if let issue = ltxPublicStreamingIssue { throw NativeFailure(message: issue) }
         // Discovery is cheap; installed-model resolution validates metadata.
         // Use a valid public target even when the UI is currently Off so the
         // native query can return all five target statuses.
@@ -962,6 +1065,7 @@ struct StudioDraft: Codable, Sendable {
         result.promptEnhance = false; result.promptEnhanceEditExperimental = false
         result.qwen21DiTCache = "off"; result.qwen21DiTW8A8 = false
         result.qwen21DiTSmoothQuantConvRot = false; result.qwen21ReferenceSize = 1024
+        result.qwen21ReferencePixelBudget = nil
         result.tinyVAEEncoder = "original"; result.tinyVAEDecoder = "original"
         result.tinyPreview = false; result.tinyPreviewInterval = 2
         result.upscaleAfterGeneration = false
@@ -1000,6 +1104,7 @@ struct StudioDraft: Codable, Sendable {
 
     func validate(model: StudioModel, systemJSON: String? = nil) throws {
         guard !modelPath.isEmpty else { throw NativeFailure(message: "请先在模型中心选择模型文件夹。") }
+        if let issue = unsupportedPublicStreamingSelection { throw NativeFailure(message: issue) }
         guard isNativeUpscale || !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NativeFailure(message: "请输入描述画面或修改方式的提示词。") }
         if isRelayVSR {
             let kind = operation == "video.upscale" ? "video" : "image"
@@ -1021,13 +1126,40 @@ struct StudioDraft: Codable, Sendable {
         let dimensionMultiple = modelID == "qwen-image-2.1" ? 32 : 16
         guard (64...maxDimension).contains(width), (64...maxDimension).contains(height), width % dimensionMultiple == 0, height % dimensionMultiple == 0 else { throw NativeFailure(message: "宽高需为 64–\(maxDimension) 之间的 \(dimensionMultiple) 倍数。") }
         guard frames >= 1 && frames <= 362 else { throw NativeFailure(message: "帧数超出支持范围。") }
+        if isFlux, residency == "streamed", !usesPublicStreaming {
+            guard ["image.generate", "image.edit", "image.transform"].contains(operation), activeLoRAs.isEmpty,
+                  ["gpu", "auto"].contains(acceleration?.policy ?? "gpu"), acceleration?.compileGPU != true,
+                  profilePath.isEmpty else {
+                throw NativeFailure(message: "FLUX 分块流式加载支持 GPU 文生图、单图修改和参考编辑。请关闭 LoRA、GPU 编译与 ANE，或使用常驻加载。")
+            }
+        }
         if modelID == "qwen-image-2.1", width * height > 8_388_608 {
             throw NativeFailure(message: "Qwen Image 2.1 当前画布上限为 8 百万像素。")
+        }
+        if usesQwen21SharedReferenceBudget {
+            guard let budget = qwen21ReferencePixelBudget, qwen21ReferenceSize == 1024, budget > 0,
+                  budget <= Self.qwen21DefaultSharedReferenceBudget, budget % 1024 == 0,
+                  budget / 1024 >= activeAssets.count else {
+                throw NativeFailure(message: "共享参考图预算无效。请重新选择参考图编码方式。")
+            }
+            guard hasQwen21TurboCheckpoint,
+                  ["gpu", "auto"].contains(acceleration?.policy ?? "gpu"), profilePath.isEmpty,
+                  acceleration?.manifest.isEmpty != false, acceleration?.sourceManifest.isEmpty != false,
+                  let maximum = qwen21SharedReferenceCanvasPixelLimit else {
+                throw NativeFailure(message: "共享参考图预算需要八步 Turbo 的 GPU 分阶段或流式加载。")
+            }
+            guard width <= 2048, height <= 2048, width * height <= maximum else {
+                throw NativeFailure(message: "当前 Turbo 加载方式的共享参考图预算要求宽高各不超过 2048 像素，总画布不超过 \(maximum) 像素。")
+            }
         }
         if modelID == "qwen-image-2.1", residency == "streamed" {
             _ = try qwen21WeightCacheBytes()
             let maxSide = qwen21ConvrotStreamingMaxSide
-            guard supportsQwen21ConvrotStreaming, activeAssets.isEmpty, width <= maxSide, height <= maxSide else {
+            if operation == "image.edit", !supportsQwen21ConvrotStreaming {
+                throw NativeFailure(message: "Qwen 流式编辑需要八步 Turbo ConvRot 权重与共享参考图预算。")
+            }
+            guard supportsQwen21ConvrotStreaming,
+                  usesQwen21SharedReferenceBudget || (activeAssets.isEmpty && width <= maxSide && height <= maxSide) else {
                 let guidance = hasQwen21TurboCheckpoint && maxSide == 512
                     ? "启用 Tiny VAE 最终解码后可使用 1024×1024。" : "请调整尺寸或切换常驻加载。"
                 throw NativeFailure(message: "当前 Qwen ConvRot 流式文生图最高支持 \(maxSide)×\(maxSide)。" + guidance)
@@ -1048,10 +1180,7 @@ struct StudioDraft: Codable, Sendable {
                   acceleration?.compileGPU != true, profilePath.isEmpty else {
                 throw NativeFailure(message: "public 流式加载首版仅支持纯 GPU；ANE 请先选择 Off。")
             }
-            guard ltxBackend != "cpp_mlx", ltxAccelerationMode == "quality",
-                  modelID != "ltx-2.5-distilled" || ltxVideoVAE == "conv" else {
-                throw NativeFailure(message: "public 流式加载首版不支持 LTX MLX/近似模式。")
-            }
+            if let issue = ltxPublicStreamingIssue { throw NativeFailure(message: issue) }
             guard activeAssets.isEmpty, !audio else {
                 throw NativeFailure(message: "public 流式加载首版仅支持无输入、无音频的固定文生图/文生视频工作负载。")
             }
@@ -1078,6 +1207,21 @@ struct StudioDraft: Codable, Sendable {
             }
             if ltxBackend == "cpp_mlx" && operation == "video.image" {
                 throw NativeFailure(message: "LTX C++/MLX 当前只支持文生视频；图生视频请选择 C/Metal。")
+            }
+            if ltxBackend == "cpp_mlx" && acceleration?.policy == "gpu_ane" {
+                throw NativeFailure(message: "LTX C++/MLX 当前使用纯 GPU；启用 ANE 前请选择 C/Metal。")
+            }
+            if residency == "streamed", !usesPublicStreaming, profilePath.isEmpty {
+                let physical = Self.ltxPhysicalMemory(systemJSON: systemJSON)
+                guard physical > UInt64(8) << 30 else {
+                    throw NativeFailure(message: "LTX 分块加载最低需要 8 GiB 采样预算，文本编码、VAE 和系统还需要额外空间。当前内存不足，请选择其他模型。")
+                }
+                let budget = UInt64(ltxStreamingBudgetGiB(physicalMemory: physical)) << 30
+                let samplingFrames = frames + (operation == "video.keyframes" ? 8 : 0)
+                let activationReservation = (UInt64(4) << 30) + UInt64(width * height * samplingFrames) * 128
+                guard ltxBackend == "cpp_mlx" || activationReservation < budget else {
+                    throw NativeFailure(message: "当前尺寸和帧数的 LTX 采样预算不足，请减小画幅或缩短视频。")
+                }
             }
             if operation == "video.keyframes" {
                 guard firstKeyframe != nil, lastKeyframe != nil else {
@@ -1107,12 +1251,10 @@ struct StudioDraft: Codable, Sendable {
             }
             if residency == "streamed" {
                 if let conflict = zImageStreamingConflict() { throw NativeFailure(message: conflict) }
-                let m5Int8 = zImageVariant?.id == "int8-convrot" &&
-                    AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming") &&
-                    !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming")
-                guard (m5Int8 ? [6, 8] : [6, 8, 10, 12]).contains(zImageStreamingBudgetGiB) else {
-                    throw NativeFailure(message: m5Int8 ? "M5 16 GiB 的 INT8 流式加载请选择 6 或 8 GiB 预算。" :
-                        "请选择 6、8、10 或 12 GiB 的流式内存预算。")
+                let budgets = zImageStreamingBudgets(systemJSON: systemJSON ?? NativeEngine.system())
+                guard budgets.contains(zImageStreamingBudgetGiB) else {
+                    let choices = budgets.dropFirst().map(String.init).joined(separator: "、")
+                    throw NativeFailure(message: "请选择自动预算，或选择 \(choices) GiB。")
                 }
             }
             guard activeLoRAs.allSatisfy({ $0.role == "transformer" }) else {
@@ -1169,7 +1311,9 @@ struct StudioDraft: Codable, Sendable {
                 guard hasQwen21TurboCheckpoint ? steps == 8 : (20...40).contains(steps) else {
                     throw NativeFailure(message: "普通 Qwen LoRA 需沿用当前模型的采样步数。")
                 }
-                guard width == 512, height == 512 else {
+                let sharedStagedCanvas = usesQwen21SharedReferenceBudget && hasQwen21TurboCheckpoint &&
+                    residency == "component_staged"
+                guard (width == 512 && height == 512) || sharedStagedCanvas else {
                     throw NativeFailure(message: "普通 Qwen LoRA 需要 512×512 画布。")
                 }
                 if qwen21DiTCache != "off" || promptEnhance || residency == "streamed" {
@@ -1259,11 +1403,11 @@ struct StudioDraft: Codable, Sendable {
                 request.allow_approximation = true
             }
             if residency == "streamed" {
-                request.memory_budget_bytes = UInt64(12) << 30
+                request.memory_budget_bytes = UInt64(ltxStreamingBudgetGiB(
+                    physicalMemory: Self.ltxPhysicalMemory(systemJSON: systemJSON))) << 30
             }
-            request.ltx_fast_av = ltxFastAV
-            request.ltx_video_attention_batch =
-                ltxAccelerationMode == "quality" && ltxVideoAttentionBatch
+            request.ltx_fast_av = ltxBackend != "cpp_mlx" && acceleration?.policy != "gpu_ane" && ltxFastAV
+            request.ltx_video_attention_batch = ltxBatchAvailable && ltxVideoAttentionBatch
             if ltxAccelerationMode != "quality" {
                 request.allow_approximation = true
                 request.ltx_sol_stage2 = true
@@ -1294,13 +1438,19 @@ struct StudioDraft: Codable, Sendable {
         // Omit the inactive extension so the existing Runtime ANE worker wire stays compatible.
         request.qwen21_dit_w8a8 = modelID == "qwen-image-2.1" && qwen21DiTW8A8 ? true : nil
         request.qwen21_dit_smoothquant_convrot = modelID == "qwen-image-2.1" && qwen21DiTSmoothQuantConvRot ? true : nil
-        request.qwen21_reference_size = modelID == "qwen-image-2.1" ? effectiveQwen21ReferenceSize : nil
-        if hasQwen21ConvrotCheckpoint { request.allow_approximation = true }
+        if modelID == Qwen21Installation.modelID {
+            if usesQwen21SharedReferenceBudget {
+                request.qwen21_reference_pixel_budget = qwen21ReferencePixelBudget
+            } else {
+                request.qwen21_reference_size = effectiveQwen21ReferenceSize
+            }
+        }
+        if hasQwen21ConvrotCheckpoint || usesQwen21SharedReferenceBudget { request.allow_approximation = true }
         request.tiny_vae = try tinyVAEConfiguration()
         if request.tiny_vae?.encoder == "tiny" || request.tiny_vae?.decoder == "tiny" { request.allow_approximation = true }
         if usesQwen21FastReferenceEncoding { request.allow_approximation = true }
         if qwen21DiTCache != "off" { request.allow_approximation = true }
-        if modelID == "z-image-turbo", residency == "streamed" {
+        if modelID == "z-image-turbo", residency == "streamed", zImageStreamingBudgetGiB > 0 {
             request.memory_budget_bytes = UInt64(zImageStreamingBudgetGiB) << 30
         }
         request.lora_strategy = activeLoRAs.isEmpty ? "auto" : loraStrategy
@@ -1310,7 +1460,13 @@ struct StudioDraft: Codable, Sendable {
            modelID.hasPrefix("flux2-") || (usesImageAccelerationSettings && acceleration.compileGPU == false) {
             request.compile_gpu = acceleration.compileGPU
         }
-        if acceleration.policy != "profile" {
+        if acceleration.policy == "profile" {
+            if request.profile != nil {
+                request.execution = "profile"
+                request.residency = nil
+                request.memory_budget_bytes = nil
+            }
+        } else {
             request.profile = nil
             request.execution = acceleration.policy == "gpu_ane" && model.supports_gpu_ane != true
                 ? "gpu" : acceleration.policy
@@ -1694,6 +1850,7 @@ final class StudioState: ObservableObject {
     @Published private(set) var streamingOptionsLoading = false
     @Published private(set) var streamingOptionsError: String?
     @Published private(set) var streamingInstallationGeneration: UInt64 = 0
+    let hasPublicStreamingPresets = NativeEngine.publicStreamingCatalogHasRecords
     private var streamingQueryGeneration: UInt64 = 0
     private var streamingOptionsTask: Task<NativeStreamingOptions, Error>?
     typealias StreamingOptionsProvider = @Sendable (NativeRequestV2, URL?) async throws -> NativeStreamingOptions
@@ -1778,6 +1935,13 @@ final class StudioState: ObservableObject {
             draft = active
         } else if let creationDraft, isCreationDraft(creationDraft) {
             draft = creationDraft
+        } else if StudioDraft.prefersCompactStarter(physicalMemory: physicalMemoryBytes),
+                  let compact = models.first(where: { $0.id == Qwen21Installation.modelID && $0.executor }) {
+            draft.applyModelDefaults(compact)
+            draft.width = StudioDraft.compactStarterSide(physicalMemory: physicalMemoryBytes)
+            draft.height = draft.width
+        } else {
+            draft.applyLowMemoryLoadingDefault(physicalMemory: physicalMemoryBytes)
         }
         if let records = readState([String: QwenEditOptimization].self, at: qwenEditOptimizationsFile) {
             qwenEditOptimizations = records
@@ -1813,6 +1977,11 @@ final class StudioState: ObservableObject {
         }
         if draft.normalizeZImageResidency() {
             message = "此设备未启用当前权重的流式加载，已恢复常驻。"
+            save()
+        } else if draft.modelID == "z-image-turbo", draft.residency == "streamed",
+                  !draft.zImageStreamingBudgets().contains(draft.zImageStreamingBudgetGiB) {
+            draft.zImageStreamingBudgetGiB = 0
+            message = "已改用自动采样预算，以匹配本机内存和当前权重。"
             save()
         }
         draft.normalizeQwen21CheckpointRecipe(preferStreaming: false)
@@ -1854,8 +2023,18 @@ final class StudioState: ObservableObject {
         return streamingOptions?.targets.first { $0.target_request_memory_bytes == bytes }
     }
     var selectedStreamingTargetAvailable: Bool {
-        guard draft.streaming.selection != .off else { return true }
-        return streamingOption(for: draft.streaming.selection)?.status == "available"
+        selectedStreamingTargetIssue == nil
+    }
+    var selectedStreamingTargetIssue: String? {
+        let selection = draft.streaming.selection
+        guard selection != .off else { return nil }
+        if let issue = draft.unsupportedPublicStreamingSelection { return issue }
+        if streamingOption(for: selection)?.status == "available" { return nil }
+        if streamingOptions?.query_status == "catalog_empty" || !hasPublicStreamingPresets {
+            return "当前版本没有可选的公共校准内存档位。请关闭已选档位后继续。"
+        }
+        if streamingOptionsLoading { return "正在检查 \(selection.label) 是否可用。" }
+        return "当前安装、设备或任务无法使用 \(selection.label)。请选择可用档位，或关闭该档位后继续。"
     }
     func invalidateStreamingInstallation() {
         streamingInstallationGeneration &+= 1
@@ -1926,10 +2105,8 @@ final class StudioState: ObservableObject {
         // A saved public tier cannot execute INT8 and must not shadow the
         // device-qualified residency route when the user selects it.
         if draft.streaming.selection != .off { setStreamingSelection(.off) }
-        if AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming"),
-           !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming"),
-           ![6, 8].contains(draft.zImageStreamingBudgetGiB) {
-            draft.zImageStreamingBudgetGiB = 8
+        if !draft.zImageStreamingBudgets().contains(draft.zImageStreamingBudgetGiB) {
+            draft.zImageStreamingBudgetGiB = 0
         }
     }
     func setLTXResidency(_ value: String) {
@@ -1942,7 +2119,7 @@ final class StudioState: ObservableObject {
             draft.profilePath = ""
             var config = draft.acceleration ?? StudioAcceleration()
             config.policy = "gpu"; draft.acceleration = config
-            message = "已开启分块流式加载，采样预算 12 GiB；提示词、首尾帧与生成参数已保留。"
+            message = "已开启分块流式加载，采样预算 \(draft.ltxStreamingBudgetGiB()) GiB。"
         }
         save()
     }
@@ -1999,6 +2176,15 @@ final class StudioState: ObservableObject {
         if value.operation == "image.edit" {
             value.qwen21ReferenceSize = saved.referenceSize
             value.qwen21DiTCache = value.usesQwen21InstalledRecipe ? "off" : saved.ditCache
+            value.qwen21ReferencePixelBudget = value.hasQwen21TurboCheckpoint ? saved.referencePixelBudget : nil
+            if value.hasQwen21TurboCheckpoint, let residency = saved.editResidency {
+                value.residency = residency
+            } else if value.hasQwen21ConvrotCheckpoint {
+                value.residency = "component_staged"
+            }
+            if value.residency == "streamed", !value.supportsQwen21ConvrotStreaming {
+                value.residency = "component_staged"
+            }
         }
         if value.hasQwen21TurboCheckpoint && value.hasQwen21ConvrotCheckpoint {
             Self.applyQwenWeightCacheBudget(saved.weightCacheMiB, to: &value)
@@ -2142,6 +2328,9 @@ final class StudioState: ObservableObject {
             message = "此 Qwen 安装使用 GPU，当前 App 没有适用的 ANE 配置。"
             return
         }
+        guard !enabled || draft.modelID != "ltx-2.5-distilled" || draft.ltxBackend != "cpp_mlx" else {
+            message = "LTX C++/MLX 使用纯 GPU，启用 ANE 前请选择 C/Metal。"; return
+        }
         var config = draft.acceleration ?? StudioAcceleration()
         config.policy = enabled ? "gpu_ane" : "gpu"
         if !enabled { config.runtimeAneProfileID = nil; config.runtimeDescriptor = nil }
@@ -2161,9 +2350,47 @@ final class StudioState: ObservableObject {
         if size == 512, let reason = draft.qwen21FastReferenceUnavailableReason {
             message = reason; return false
         }
-        draft.qwen21ReferenceSize = size
+        var updated = draft
+        updated.qwen21ReferenceSize = size
+        if updated.usesQwen21SharedReferenceBudget && updated.residency == "streamed" {
+            updated.residency = "component_staged"
+            message = "已改用分阶段加载。流式编辑需要共享参考图预算。"
+        }
+        updated.qwen21ReferencePixelBudget = nil
+        draft = updated
         save()
         return true
+    }
+    func enableQwen21SharedReferenceBudget() {
+        guard !imageInputsBusy, draft.hasQwen21TurboCheckpoint, draft.operation == "image.edit" else { return }
+        var updated = draft
+        updated.qwen21ReferenceSize = 1024
+        updated.qwen21ReferencePixelBudget = StudioDraft.qwen21DefaultSharedReferenceBudget
+        if updated.residency == "resident" {
+            updated.residency = "component_staged"
+            message = "共享参考图预算使用分阶段或流式加载，已切换为分阶段。"
+        }
+        draft = updated
+        save()
+    }
+    func setQwen21TurboEditResidency(_ residency: String) {
+        guard !imageInputsBusy, draft.hasQwen21TurboCheckpoint, draft.operation == "image.edit",
+              ["resident", "component_staged", "streamed"].contains(residency) else { return }
+        var updated = draft
+        if residency == "streamed" {
+            guard updated.hasQwen21ConvrotStreamingSources, updated.activeLoRAs.isEmpty else {
+                message = "流式编辑需要 ConvRot 权重，且不能同时启用 LoRA。"
+                return
+            }
+            updated.qwen21ReferenceSize = 1024
+            updated.qwen21ReferencePixelBudget = updated.qwen21ReferencePixelBudget ?? StudioDraft.qwen21DefaultSharedReferenceBudget
+        } else if residency == "resident", updated.usesQwen21SharedReferenceBudget {
+            updated.qwen21ReferencePixelBudget = nil
+            message = "常驻编辑已恢复标准参考图编码。"
+        }
+        updated.residency = residency
+        draft = updated
+        save()
     }
     func useZImageResidentLoading() {
         guard draft.modelID == "z-image-turbo", draft.residency == "streamed" || draft.usesPublicStreaming else { return }
@@ -2379,6 +2606,12 @@ final class StudioState: ObservableObject {
             if draft.isRelayVSR { draft.audio = operation == "video.upscale" }
             draft.normalizeQwen21CheckpointRecipe()
             if operation == "image.edit" { restoreActiveQwenEditOptimization() }
+            if draft.modelID == "ltx-2.5-distilled", operation == "video.image",
+               draft.usesPublicStreaming || draft.ltxBackend == "cpp_mlx" {
+                if draft.usesPublicStreaming { setStreamingSelection(.off) }
+                draft.ltxBackend = "c_metal"
+                message = "LTX 图生视频使用 C/Metal 和普通模型加载。"
+            }
         }
         if draft.initImageID == nil { draft.initImageID = draft.assets.first?.id }
         if operation == "video.keyframes" {
@@ -2404,6 +2637,7 @@ final class StudioState: ObservableObject {
         changingInstallation = true
         defer { changingInstallation = false }
         let wasQwenTurbo = draft.hasQwen21TurboCheckpoint
+        let isFirstInstallation = draft.modelPath.isEmpty
         draft.modelPaths[modelID] = path
         draft.profilePath = ""
         var config = draft.acceleration ?? StudioAcceleration()
@@ -2415,6 +2649,11 @@ final class StudioState: ObservableObject {
         if config.policy == "profile" || draft.zImageVariant?.id == "nvfp4" { config.policy = "gpu" }
         draft.acceleration = config
         draft.normalizeZImageResidency()
+        if isFirstInstallation { draft.applyLowMemoryLoadingDefault(physicalMemory: physicalMemoryBytes) }
+        if modelID == "z-image-turbo", draft.residency == "streamed",
+           !draft.zImageStreamingBudgets().contains(draft.zImageStreamingBudgetGiB) {
+            draft.zImageStreamingBudgetGiB = 0
+        }
         if modelID == "qwen-image-2.1", let model = models.first(where: { $0.id == modelID }) {
             if wasQwenTurbo && !draft.hasQwen21TurboCheckpoint { draft.steps = model.default_steps }
             if draft.residency == "streamed", !draft.supportsQwen21ConvrotStreaming {
@@ -2436,8 +2675,8 @@ final class StudioState: ObservableObject {
         let id = model.id
         message = nil
         draft.modelLoRAs[draft.modelID] = draft.loras
-        draft.applyModelDefaults(model)
         draft.loras = draft.modelLoRAs[id] ?? []
+        draft.applyModelDefaults(model)
         draft.loraStrategy = "auto"
         if draft.qwen21TurboLoRA != nil { configureQwen21TurboPreset() }
         draft.normalizeQwen21CheckpointRecipe()
@@ -3223,8 +3462,8 @@ final class StudioState: ObservableObject {
             ? (request.ltx_stage2_text_rows == 256 ? "fast_approx" : "sol") : "quality"
         draft.residency = request.residency ?? "resident"; draft.profilePath = request.profile ?? ""
         draft.seedvr2VAE = request.seedvr2_vae
-        if request.model == "z-image-turbo", let budget = request.memory_budget_bytes {
-            draft.zImageStreamingBudgetGiB = Int(min(budget >> 30, 12))
+        if request.model == "z-image-turbo" {
+            draft.zImageStreamingBudgetGiB = Int(min((request.memory_budget_bytes ?? 0) >> 30, 12))
         }
         draft.acceleration = StudioAcceleration(policy: request.profile == nil ? request.execution : "profile", manifest: request.ane_manifest ?? "", compileGPU: request.compile_gpu, qwen21W8A8: request.qwen21_staged_fast ?? request.qwen21_w8a8)
         if let options = job.runtimeOptions {
@@ -3255,6 +3494,7 @@ final class StudioState: ObservableObject {
         // editing preference. Restore that field only for editing histories.
         if request.model != "qwen-image-2.1" || draft.operation == "image.edit" {
             draft.qwen21ReferenceSize = request.qwen21_reference_size ?? 1024
+            draft.qwen21ReferencePixelBudget = request.qwen21_reference_pixel_budget
         }
         // A snapshot is all-or-nothing: mismatched paths/order must not attach
         // another input's original baseline. Older histories retain the fallback.
@@ -3320,11 +3560,11 @@ final class StudioState: ObservableObject {
     }
     func applyLibraryInstallation(_ item: LibraryInstallation, replace: Bool) {
         if let variant = UpscaleVariant.from(modelID: item.modelID) {
-            guard replace || (draft.upscaleModelPaths[variant.rawValue] ?? "").isEmpty else { return }
+            guard replace || !StudioDraft.hasReadableModelInstallation(at: libraryModelPaths[item.modelID]) else { return }
             draft.upscaleModelPaths[variant.rawValue] = item.path
             if draft.upscaleVariant == variant { draft.upscaleModelPath = item.path }
-        } else if replace || (draft.modelPaths[item.modelID] ?? "").isEmpty {
-            if item.modelID == "qwen-image-2.1", draft.modelID == item.modelID {
+        } else if replace || !StudioDraft.hasReadableModelInstallation(at: draft.modelPaths[item.modelID]) {
+            if draft.modelID == item.modelID {
                 selectInstallation(modelID: item.modelID, path: item.path)
                 return
             }

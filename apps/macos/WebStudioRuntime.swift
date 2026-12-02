@@ -236,8 +236,9 @@ import UniformTypeIdentifiers
         var draft = StudioDraft()
         draft.applyModelDefaults(model)
         draft.modelPaths[model.id] = installation.path
+        draft.applyLowMemoryLoadingDefault(physicalMemory: studio.physicalMemoryBytes)
         draft.ltxPrunaVAEPath = library.prunaVAEPath ?? studio.draft.ltxPrunaVAEPath
-        draft.tinyVAEPaths = studio.draft.tinyVAEPaths
+        draft.tinyVAEPaths = studio.draft.tinyVAEPaths.filter { StudioDraft.isReadableTinyVAEPath($0.value) }
         for asset in TinyVAEAsset.all {
             if draft.tinyVAEPaths[asset.id] == nil { draft.tinyVAEPaths[asset.id] = library.tinyVAEPath(asset) }
         }
@@ -255,15 +256,21 @@ import UniformTypeIdentifiers
             if await ready(item) { installations.append(item) }
         }
         let managing = try canManage()
+        let hasPublicStreamingPresets = NativeEngine.publicStreamingCatalogHasRecords
         var models: [[String: Any]] = studio.models.filter(\.executor).map { model in
             let installRows: [[String: Any]] = installations.filter { $0.model == model.id }.map { item in
                 let draft = modelDraft(model, installation: item)
                 let loras = (index.loras ?? []).filter { draft.canUseLoRA($0) }
-                return ["id": item.id, "name": item.name, "configured": item.configured, "turbo": draft.hasQwen21TurboCheckpoint,
-                        "convrot": draft.hasQwen21ConvrotCheckpoint, "residency": draft.residency,
-                        "pruna": draft.resolvedPrunaVAEPath != nil, "steps": draft.steps,
-                        "tinyVAEDefault": draft.usesDefaultTinyVAE,
-                        "loras": loras.map(loraInfo)]
+                var row: [String: Any] = ["id": item.id, "name": item.name, "configured": item.configured,
+                    "turbo": draft.hasQwen21TurboCheckpoint, "convrot": draft.hasQwen21ConvrotCheckpoint, "residency": draft.residency,
+                    "pruna": draft.resolvedPrunaVAEPath != nil, "steps": draft.steps, "width": draft.width, "height": draft.height,
+                    "frames": draft.frames, "tinyVAEDefault": draft.usesDefaultTinyVAE,
+                    "publicStreaming": draft.publicStreamingModel && hasPublicStreamingPresets, "loras": loras.map(loraInfo)]
+                if draft.publicStreamingModel && !hasPublicStreamingPresets {
+                    row["publicStreamingMessage"] = "当前版本没有可选的公共校准内存档位。"
+                }
+                if model.id == "z-image-turbo" { row["zImageBudgets"] = draft.zImageStreamingBudgets() }
+                return row
             }
             let variants = LibraryRecipe.all.first { $0.modelID == model.id }?.downloadVariants ?? []
             let square = !model.isVideo || model.id == "ltx-2.5-distilled"
@@ -675,19 +682,24 @@ import UniformTypeIdentifiers
 
     private func reuse(_ job: NativeJob, device: LANWebServer.Device) throws -> [String: Any] {
         let request = job.request
-        let vae: [String: Any] = ["tinyEncoder": request.tiny_vae?.encoder == "tiny",
-                                  "tinyDecoder": request.tiny_vae?.decoder == "tiny",
-                                  "tinyPreview": request.tiny_vae?.preview == true,
-                                  "tinyPreviewInterval": request.tiny_vae?.interval ?? 2]
+        var recipeSettings: [String: Any] = ["tinyEncoder": request.tiny_vae?.encoder == "tiny",
+                                            "tinyDecoder": request.tiny_vae?.decoder == "tiny",
+                                            "tinyPreview": request.tiny_vae?.preview == true,
+                                            "tinyPreviewInterval": request.tiny_vae?.interval ?? 2]
+        if request.model == Qwen21Installation.modelID && request.operation == "image.edit" {
+            recipeSettings["qwenReference"] = (request.qwen21_reference_pixel_budget ?? 0) > 0
+                ? "budget" : (request.qwen21_reference_size == 512 ? "fast" : "standard")
+            recipeSettings["residency"] = request.residency
+        }
         if let raw = job.webOrigin?.recipe, let value = try JSONSerialization.jsonObject(with: raw) as? [String: Any] {
-            var replay = value.merging(vae) { _, actual in actual }
+            var replay = value.merging(recipeSettings) { _, actual in actual }
             replay.removeValue(forKey: "requestID")
             replay["seed"] = job.request.seed
             return try reuseReferences(replay, device: device)
         }
         var result: [String: Any] = ["prompt": request.prompt, "operation": request.operation ?? "image.generate", "width": request.width,
             "height": request.height, "steps": request.steps, "seed": request.seed, "frames": request.frames]
-        result.merge(vae) { _, actual in actual }
+        result.merge(recipeSettings) { _, actual in actual }
         result["fps"] = request.fps
         result["audio"] = request.audio
         if let path = job.modelPath {
@@ -791,27 +803,30 @@ import UniformTypeIdentifiers
             defer { unpinAssetFiles(pins) }
             let id = UUID()
             let output = outputURL(id, kind: draft.operation.hasPrefix("video.") ? "mp4" : "png")
-            let referenceMode = input.qwenReference ?? (draft.hasQwen21TurboCheckpoint ? "budget" : "standard")
-            let usesBudget = draft.hasQwen21TurboCheckpoint && draft.operation == "image.edit" && referenceMode == "budget"
-            if usesBudget && Double(draft.width) * Double(draft.height) > Double(768 * 512) {
-                throw failure(400, "Turbo 的共享参考图预算适用于总像素不超过 768×512 的画布。")
-            }
             // Acceleration discovery is shared with Studio. It reads only the
             // model/partition paths resolved by the host.
             draft = try await store.resolveAcceleration(draft)
             let resolved = draft
-            var pair = try await Task.detached { try resolved.publicStreamingRequest(output: output) }.value
-            if usesBudget {
-                pair.legacy.qwen21_reference_size = nil
-                pair.legacy.qwen21_reference_pixel_budget = 512 * 512
-                if input.residency != "resident", resolved.activeLoRAs.isEmpty,
-                   MiniAppRuntime.hasConvRotSources(URL(fileURLWithPath: installation.path)) {
-                    pair.legacy.residency = "streamed"
-                }
-            }
+            let pair = try await Task.detached { try resolved.publicStreamingRequest(output: output) }.value
             let runtimeOptions = try resolved.runtimeOptions(store: store.directory)
             let modelURL = URL(fileURLWithPath: installation.path)
-            if pair.v2 == nil && runtimeOptions == nil {
+            if let streaming = pair.v2 {
+                do {
+                    let resolution: NativeStreamingResolution
+                    if ["z-image-turbo", "flux2-klein-4b"].contains(streaming.model) {
+                        resolution = try await PublicImageQueryRunner.shared.resolve(streaming, model: modelURL)
+                    } else {
+                        let engine = try await NativeEngine.open(modelURL: modelURL, modelID: streaming.model)
+                        resolution = try await engine.resolveStreaming(streaming)
+                    }
+                    _ = try resolution.binding(streaming)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    let detail = MiniAppRuntime.redact(error.localizedDescription)
+                    throw failure(400, "所选公共流式内存档位不适用于当前安装、设备或任务。请关闭该档位，或选择匹配的已校准档位。\(detail)")
+                }
+            } else if runtimeOptions == nil {
                 let request = pair.legacy
                 _ = try await Task.detached { try NativeEngine.plan(request, installation: modelURL) }.value
             }
@@ -952,6 +967,12 @@ import UniformTypeIdentifiers
             draft.residency = residency
         }
         if let selection = input.streaming {
+            guard selection == .off || draft.publicStreamingModel else {
+                throw failure(400, "当前模型安装不支持公共流式内存档位。请选择关闭。")
+            }
+            guard selection == .off || NativeEngine.publicStreamingCatalogHasRecords else {
+                throw failure(400, "当前版本没有可选的公共校准内存档位。请将公共流式内存档位设为关闭。")
+            }
             draft.streaming.selection = selection
             draft.streaming.userSelected = true
         }
@@ -976,12 +997,22 @@ import UniformTypeIdentifiers
         draft.tinyPreviewInterval = input.tinyPreviewInterval ?? draft.tinyPreviewInterval
 
         if model.id == Qwen21Installation.modelID {
-            if let reference = input.qwenReference {
-                guard ["budget", "standard", "fast"].contains(reference), reference != "budget" || draft.hasQwen21TurboCheckpoint else {
-                    throw failure(400, "仅八步 Turbo 支持参考图共享像素预算。")
-                }
-                draft.qwen21ReferenceSize = reference == "fast" ? 512 : 1024
+            let sharedBudgetDefault = draft.hasQwen21TurboCheckpoint && draft.operation == "image.edit" &&
+                input.residency != "resident" && ["gpu", "auto"].contains(input.execution ?? "gpu") && input.anePartition == nil
+            let reference = input.qwenReference ?? (sharedBudgetDefault ? "budget" : "standard")
+            guard ["budget", "standard", "fast"].contains(reference) else {
+                throw failure(400, "参考图编码方式无效。")
             }
+            if reference == "budget", draft.operation == "image.edit" {
+                draft.qwen21ReferencePixelBudget = StudioDraft.qwen21DefaultSharedReferenceBudget
+                if input.residency == nil {
+                    let canStreamCanvas = (64...2048).contains(draft.width) && (64...2048).contains(draft.height) &&
+                        draft.width * draft.height <= StudioDraft.qwen21StreamedReferenceCanvasPixels
+                    draft.residency = draft.supportsQwen21ConvrotStreaming && draft.activeLoRAs.isEmpty && canStreamCanvas
+                        ? "streamed" : "component_staged"
+                }
+            }
+            draft.qwen21ReferenceSize = reference == "fast" ? 512 : 1024
             draft.qwen21DiTCache = input.qwenCache?.rawValue ?? draft.qwen21DiTCache
             draft.qwen21WeightCacheBudget = input.qwenWeightCache ?? draft.qwen21WeightCacheBudget
             draft.qwen21WeightCacheCustomMiB = input.qwenWeightCacheMiB ?? draft.qwen21WeightCacheCustomMiB

@@ -13,6 +13,7 @@ class LTXPrecisionTests(unittest.TestCase):
 #include "native/models/ltx_mlx/precision.hpp"
 #include <cassert>
 using tc::ltx_mlx::configured_convrot_w8a8;
+using tc::ltx_mlx::configured_convrot_mode;
 int main() {
     unsetenv("TURBOCIDER_LTX_CONVROT_W8A8");
     unsetenv("TURBOCIDER_LTX_RAW_CONVROT");
@@ -21,6 +22,8 @@ int main() {
     setenv("TURBOCIDER_LTX_CONVROT_W8A8", "0", 1);
     assert(!configured_convrot_w8a8(true));
     setenv("TURBOCIDER_LTX_CONVROT_W8A8", "1", 1);
+    setenv("TURBOCIDER_LTX_RAW_CONVROT", "0", 1);
+    assert(configured_convrot_mode(true) == LTX_CONVROT_W8A8);
     bool rejected = false;
     try { configured_convrot_w8a8(false); }
     catch (const std::invalid_argument&) { rejected = true; }
@@ -32,6 +35,17 @@ int main() {
     assert(rejected);
     unsetenv("TURBOCIDER_LTX_CONVROT_W8A8");
     assert(!configured_convrot_w8a8(true));
+    assert(configured_convrot_mode(true) == LTX_CONVROT_RAW);
+    assert(configured_convrot_mode(false) == LTX_CONVROT_RAW);
+    setenv("TURBOCIDER_LTX_RAW_CONVROT", "0", 1);
+    assert(configured_convrot_mode(true) == LTX_CONVROT_W8A8);
+    assert(configured_convrot_mode(false) == LTX_CONVROT_PACKED);
+    setenv("TURBOCIDER_LTX_RAW_CONVROT", "invalid", 1);
+    rejected = false;
+    try { configured_convrot_mode(true); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    assert(rejected);
+    unsetenv("TURBOCIDER_LTX_RAW_CONVROT");
     setenv("TURBOCIDER_LTX_CONVROT_W8A8", "invalid", 1);
     rejected = false;
     try { configured_convrot_w8a8(true); }

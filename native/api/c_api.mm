@@ -18,6 +18,8 @@
 #include "../runtime/streaming/public_result.hpp"
 #include "../runtime/streaming/public_request_validation.hpp"
 #include "../runtime/streaming/resolved_request.hpp"
+#include "../models/flux2/flux.hpp"
+#include "../models/z_image/z_image.hpp"
 #include "../models/ltx_runtime/ltx_gemma_tokenizer.h"
 #include "../models/ltx_runtime/ltx_weights.h"
 #include "../models/qwen21/checkpoint_recipe.hpp"
@@ -620,6 +622,19 @@ int tc_plan_for_installation_json(const char *r, const char *model_root, char **
         try {
             tc::require(r && out && model_root && *model_root, "missing installed plan inputs");
             auto request = tc::request_from_json(tc::parse_json(r));
+            if ((request.model == "flux2-klein-4b" || request.model == "flux2-klein-9b") &&
+                request.residency == "streamed") {
+                auto plan = tc::make_plan(request);
+                (void)tc::validate_flux_streamed_installation(plan, model_root, tc::device_info().physical_memory);
+                *out = copy(tc::json(tc::to_dictionary(plan)));
+                return 0;
+            }
+            if (request.model == "z-image-turbo" && request.residency == "streamed") {
+                const auto plan = tc::make_plan(request);
+                tc::validate_z_image_streamed_installation(plan.request, model_root);
+                *out = copy(tc::json(tc::to_dictionary(plan)));
+                return 0;
+            }
             if (request.model != "qwen-image-2.1") return tc_plan_json(r, out, error);
             namespace qwen = tc::qwen21;
             const std::filesystem::path root(model_root);
@@ -629,6 +644,11 @@ int tc_plan_for_installation_json(const char *r, const char *model_root, char **
             tc::require(std::filesystem::is_regular_file(vae) &&
                         std::filesystem::is_regular_file(root / "processor/tokenizer.json"),
                         "missing Qwen21 VAE or tokenizer");
+            if (request.residency == "streamed") {
+                tc::require(dit.extension() == ".safetensors" && encoder.extension() == ".safetensors" &&
+                                (qwen::convrot_checkpoint(dit) || qwen::convrot_encoder_checkpoint(encoder)),
+                            "Qwen21 ConvRot streaming needs original safetensors and at least one ConvRot component");
+            }
             const auto variant = qwen::turbo_checkpoint(dit) ? "qwen-image-2.1-turbo" : "qwen-image-2.1";
             tc::require(request.model_variant == "auto" || request.model_variant == variant,
                         "Qwen21 requested model variant differs from the selected installation");

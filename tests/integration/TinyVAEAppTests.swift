@@ -32,6 +32,15 @@ import ImageIO
         automatic.tinyVAEPaths["taeqi2_1"] = temporary.appendingPathComponent("missing.safetensors").path
         let unavailable = try automatic.tinyVAEConfiguration()
         try check(unavailable == nil, "missing optional Tiny VAE blocked automatic defaults")
+        try check(automatic.hasUnreadableTinyVAESelection, "missing explicit Tiny VAE path was not marked for repair")
+        let adjacent = temporary.appendingPathComponent("tiny-vae/taeqi2_1.safetensors")
+        try FileManager.default.createDirectory(at: adjacent.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0]).write(to: adjacent)
+        automatic.modelPaths[automatic.modelID] = temporary.path
+        automatic.useAutomaticTinyVAEPath()
+        try check(!automatic.hasUnreadableTinyVAESelection && automatic.availableTinyVAEPath != nil &&
+                  automatic.tinyVAEPaths[automatic.tinyArchitecture] == nil,
+                  "restoring automatic discovery did not recover an available Tiny VAE")
         automatic.tinyVAEPaths["taeqi2_1"] = weights.path
         let defaultConfig = try automatic.tinyVAEConfiguration()
         try check(defaultConfig?.decoder == "tiny" && defaultConfig?.preview == true && defaultConfig?.interval == 2,

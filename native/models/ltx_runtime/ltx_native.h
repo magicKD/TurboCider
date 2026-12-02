@@ -17,7 +17,7 @@ typedef struct {
     int parallel_av;
     /* Exact Video self/text attention command batching. It is opt-in because
      * complete-request gains vary with device scheduling. */
-    int video_attention_batch;
+    int video_attention_batch; /* 1 enables, 0 allows the legacy env override, -1 disables. */
     /* Queue the dependent Audio self/text attention and FFN command buffers
      * before waiting. This removes per-operation host fences while preserving
      * the same command order and BF16 kernels. */

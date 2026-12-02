@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = Path(os.environ.get('TURBOCIDER_TEST_NATIVE_DIR', ROOT / 'build/native')).resolve()
 lib = C.CDLL(str(NATIVE / 'libturbocider.dylib'))
 lib.tc_plan_json.argtypes = [C.c_char_p, C.POINTER(C.c_void_p), C.POINTER(C.c_void_p)]
+lib.tc_plan_for_installation_json.argtypes = [C.c_char_p, C.c_char_p, C.POINTER(C.c_void_p), C.POINTER(C.c_void_p)]
 lib.tc_string_free.argtypes = [C.c_void_p]
 lib.tc_engine_create.argtypes = [C.c_char_p,C.POINTER(C.c_void_p),C.POINTER(C.c_void_p)]
 lib.tc_engine_create_model.argtypes = [C.c_char_p,C.c_char_p,C.POINTER(C.c_void_p),C.POINTER(C.c_void_p)]
@@ -46,6 +47,12 @@ def plan(r):
     a,b=consume(out),consume(err)
     return status,json.loads(a) if a else None,b
 
+def installed_plan(r, root):
+    out, err = C.c_void_p(), C.c_void_p()
+    status = lib.tc_plan_for_installation_json(json.dumps(r).encode(), os.fsencode(root), C.byref(out), C.byref(err))
+    value, error = consume(out), consume(err)
+    return status, json.loads(value) if value else None, error
+
 def qwen21_streaming_device():
     system = json.loads(consume(C.c_void_p(lib.tc_system_json())))
     return system["gpu"] == "Apple M5 Pro" and system["physical_memory_bytes"] == 24 << 30
@@ -62,6 +69,42 @@ def qwen21_staged_environment(overrides=None):
 
 
 class ContractTests(unittest.TestCase):
+    def test_device_profile_fills_omissions_and_preserves_explicit_budget(self):
+        system = json.loads(consume(C.c_void_p(lib.tc_system_json())))
+        if not system['gpu_available']:
+            self.skipTest('device-profile match requires a Metal GPU')
+        request = dict(model='z-image-turbo', operation='image.generate',
+                       prompt='A fox', width=512, height=512, steps=8,
+                       frames=1, audio=False, execution='gpu',
+                       residency='streamed', memory_budget_bytes=8 << 30)
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / 'device.json'
+            defaults = {'policy': 'auto', 'residency': 'resident'}
+            record = {'schema_version': 1, 'enabled': True,
+                      'match': {'gpu_name': system['gpu'], 'memory_bytes': system['physical_memory_bytes']},
+                      'models': {'z-image-turbo': defaults}}
+            profile.write_text(json.dumps(record))
+            code, result, error = plan({**request, 'profile': str(profile)})
+            self.assertEqual(code, 0, error)
+            self.assertEqual(result['residency'], 'streamed')
+            self.assertEqual(result['memory_budget_bytes'], 8 << 30)
+            defaults['memory_budget_bytes'] = 6 << 30
+            profile.write_text(json.dumps(record))
+            schema2 = dict(schema_version=2, model='z-image-turbo', operation='image.generate',
+                           inputs=[dict(kind='text', role='prompt', text='A fox')],
+                           outputs=[dict(kind='image', path='output.png', width=512, height=512)],
+                           sampling=dict(steps=8),
+                           execution=dict(policy='gpu', profile=str(profile), residency='streamed', memory_budget_bytes=0))
+            code, result, error = plan(schema2)
+            self.assertEqual(code, 0, error)
+            self.assertEqual(result['residency'], 'streamed')
+            self.assertIsNone(result['memory_budget_bytes'])
+            schema2['execution'] = dict(policy='profile', profile=str(profile))
+            code, result, error = plan(schema2)
+            self.assertEqual(code, 0, error)
+            self.assertEqual(result['residency'], 'resident')
+            self.assertEqual(result['memory_budget_bytes'], 6 << 30)
+
     def test_relayvsr_source_derived_streamed_contract(self):
         for kind in ("image", "video"):
             request = {
@@ -2753,11 +2796,9 @@ class ContractTests(unittest.TestCase):
                   'ane_manifest': '/tmp/z-image-compiled.json'}
         code, result, error = plan(hybrid)
         system = json.loads(consume(C.c_void_p(lib.tc_system_json())))
-        if system['optimization_profile']['id'] == 'm5-16-z-int8-gpu-stream-v1':
-            for budget_gib in (7, 10):
-                budget_code, _, budget_error = plan({**request, 'memory_budget_bytes': budget_gib << 30})
-                self.assertNotEqual(budget_code, 0)
-                self.assertIn('supports 6 or 8 GiB budgets', budget_error)
+        for budget_gib in (7, 10, 12):
+            budget_code, _, budget_error = plan({**request, 'memory_budget_bytes': budget_gib << 30})
+            self.assertEqual(budget_code, 0, budget_error)
         if system['optimization_profile']['z_image_suffix_streaming']:
             self.assertEqual(code, 0, error)
             self.assertEqual(result['execution'], 'gpu_ane_experimental')
@@ -2775,7 +2816,7 @@ class ContractTests(unittest.TestCase):
                     'policy': 'gpu_ane', 'residency': 'streamed', 'allow_approximation': True,
                     'ane_manifest': '/tmp/z-image-compiled.json', 'memory_budget_bytes': 10 << 30}}
             }))
-            profile_code, _, profile_error = plan({**request, 'profile': str(profile)})
+            profile_code, _, profile_error = plan({**request, 'profile': str(profile), 'execution': 'profile'})
             self.assertEqual(profile_code == 0,
                              system['optimization_profile']['z_image_suffix_streaming'], profile_error)
             config = json.loads(profile.read_text())
@@ -2802,6 +2843,38 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertEqual(result['residency'], 'streamed')
         self.assertEqual(result['memory_budget_bytes'], 8 << 30)
+
+    def test_z_image_installed_streaming_checks_format_and_system_headroom(self):
+        system = json.loads(consume(C.c_void_p(lib.tc_system_json())))
+        physical = system['physical_memory_bytes']
+        if physical <= 3 << 30:
+            self.skipTest('testing a streamed installation requires system headroom')
+        base = dict(model='z-image-turbo', operation='image.generate',
+                    prompt='A fox', width=512, height=512, steps=8,
+                    frames=1, audio=False, execution='gpu', residency='streamed')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = root / 'split_files/diffusion_models'
+            models.mkdir(parents=True)
+            bf16 = models / 'z_image_turbo_bf16.safetensors'
+            int8 = models / 'z_image_turbo_int8_convrot.safetensors'
+            nvfp4 = models / 'z_image_turbo_nvfp4.safetensors'
+            nvfp4.touch()
+            code, _, error = installed_plan(base, root)
+            self.assertNotEqual(code, 0)
+            self.assertIn('requires Comfy BF16 or INT8 ConvRot', error)
+            int8.touch()
+            code, result, error = installed_plan(base, root)
+            self.assertEqual(code, 0, error)
+            self.assertEqual(result['residency'], 'streamed')
+            bf16.touch()
+            code, _, error = installed_plan({**base, 'memory_budget_bytes': max(6 << 30, physical)}, root)
+            self.assertNotEqual(code, 0)
+            self.assertIn('for macOS', error)
+            if physical >= 15 << 30:
+                code, result, error = installed_plan({**base, 'memory_budget_bytes': 12 << 30}, root)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(result['memory_budget_bytes'], 12 << 30)
 
     def test_ltx_sparse_patterns_are_explicit_stage2_only(self):
         request = {
@@ -3005,6 +3078,49 @@ class ContractTests(unittest.TestCase):
                     self.assertNotEqual(code, 0)
                     self.assertEqual(error, expected)
 
+    def test_flux_native_streamed_residency_without_a_catalog(self):
+        reference = dict(kind="image", role="reference", path="/tmp/flux-reference.png")
+        for model in ("flux2-klein-4b", "flux2-klein-9b"):
+            base = dict(model=model, width=256, height=256, execution="gpu", audio=False)
+            code, resident, error = plan({**base, "residency": "resident"})
+            self.assertEqual(code, 0, error)
+            for request in (dict(operation="image.generate", execution="auto"),
+                            dict(operation="image.edit", inputs=[reference])):
+                code, streamed, error = plan({**base, **request, "residency": "streamed"})
+                self.assertEqual(code, 0, error)
+                self.assertEqual(streamed["residency"], "streamed")
+                self.assertLess(streamed["memory_estimate_bytes"], resident["memory_estimate_bytes"])
+            conflicts = (
+                (dict(loras=[dict(path="/tmp/adapter.safetensors", role="transformer", strength=1)]), "eager GPU"),
+                (dict(execution="auto", ane_manifest="/tmp/manifest.json"), "eager GPU"),
+                (dict(encoder_ane_manifest="/tmp/encoder.json", allow_approximation=True), "eager GPU"),
+                (dict(compile_gpu=True), "eager GPU"),
+            )
+            for changes, message in conflicts:
+                with self.subTest(model=model, changes=changes):
+                    code, _, error = plan({**base, **changes, "residency": "streamed"})
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(message, error)
+
+    def test_flux_streamed_transform_plans_its_effective_stages(self):
+        source = dict(kind="image", role="init_image", path="/tmp/flux-init.png")
+        for model in ("flux2-klein-4b", "flux2-klein-9b"):
+            for steps, strength, remaining in ((4, 0, 4), (4, .01, 3), (4, .5, 2),
+                                               (4, .75, 1), (4, 1, 0), (1, .01, 0)):
+                with self.subTest(model=model, steps=steps, strength=strength):
+                    code, result, error = plan(dict(
+                        model=model, operation="image.transform", width=256, height=256,
+                        steps=steps, inputs=[{**source, "strength": strength}],
+                        residency="streamed", execution="gpu", audio=False))
+                    self.assertEqual(code, 0, error)
+                    stages = {stage["id"]: stage for stage in result["stages"]}
+                    self.assertEqual("image_encode" in stages, strength > 0)
+                    self.assertEqual("text_encode" in stages, remaining > 0)
+                    self.assertEqual("denoise" in stages, remaining > 0)
+                    if remaining:
+                        self.assertEqual(stages["denoise"]["iterations"], remaining)
+                    self.assertIn("vae_decode", stages)
+                    self.assertIn("export", stages)
 
     def test_z_image_native_contract_and_separate_lora(self):
         request={
@@ -3448,6 +3564,13 @@ class ContractTests(unittest.TestCase):
                                  'ane_manifest':'/tmp/ltx.json'})[0], 0)
         self.assertNotEqual(plan({**streamed,
                                  'memory_budget_bytes':7*(1<<30)})[0], 0)
+        for budget in (8, 9, 10):
+            code, result, error = plan({
+                **streamed, 'width':512, 'height':512, 'frames':49,
+                'memory_budget_bytes':budget*(1<<30),
+            })
+            self.assertEqual(code, 0, error)
+            self.assertEqual(result['memory_budget_bytes'], budget*(1<<30))
 
     def test_ltx_first_last_frame_contract(self):
         images = [dict(kind='image', role=role, path='/tmp/' + role + '.png', strength=1.0)
@@ -3795,6 +3918,9 @@ class ContractTests(unittest.TestCase):
             profile.write_text(json.dumps(base))
             code,p,error=plan(request)
             self.assertEqual(code,0,error)
+            code, _, error = plan({**request, 'ltx_backend':'cpp_mlx'})
+            self.assertNotEqual(code, 0)
+            self.assertIn('C++/MLX requires GPU execution without ANE', error)
             profile.write_text(json.dumps({**base,'variant':'fp16'}))
             code,p,error=plan(request)
             self.assertEqual(code,0,error)
@@ -4233,15 +4359,23 @@ class ContractTests(unittest.TestCase):
                  'height':512,'steps':4,'residency':'streamed',
                  'quantized_cache':'/tmp/h3-quantized-cache',
                  'allow_approximation':True}
+        capability = lib.h3_metal_int8_tensorops_available
+        capability.argtypes = []
+        capability.restype = C.c_int
+        supported = bool(capability())
         code,p,error=plan(request)
-        self.assertEqual(code,0,error)
-        self.assertEqual(p['precision'],
-                         'int8_weight_bf16_activation_streamed')
-        self.assertEqual(p['algorithm_approximations'],
-                         ['row_symmetric_int8_weight_quantization'])
-        self.assertEqual(p['quantized_cache'],
-                         '/tmp/h3-quantized-cache')
-        self.assertTrue(p['streaming_offload'])
+        if supported:
+            self.assertEqual(code,0,error)
+            self.assertEqual(p['precision'],
+                             'int8_weight_bf16_activation_streamed')
+            self.assertEqual(p['algorithm_approximations'],
+                             ['row_symmetric_int8_weight_quantization'])
+            self.assertEqual(p['quantized_cache'],
+                             '/tmp/h3-quantized-cache')
+            self.assertTrue(p['streaming_offload'])
+        else:
+            self.assertNotEqual(code,0)
+            self.assertIn('requires Metal INT8 TensorOps and macOS 26.4+',error)
         code,_,error=plan({**request,'residency':'resident'})
         self.assertNotEqual(code,0)
         self.assertIn('requires streamed residency',error)
@@ -4250,7 +4384,11 @@ class ContractTests(unittest.TestCase):
         self.assertIn('allow_approximation=true',error)
         minimum=(4 << 30)+2*385617408
         code,_,error=plan({**request,'memory_budget_bytes':minimum})
-        self.assertEqual(code,0,error)
+        if supported:
+            self.assertEqual(code,0,error)
+        else:
+            self.assertNotEqual(code,0)
+            self.assertIn('requires Metal INT8 TensorOps and macOS 26.4+',error)
         code,_,error=plan({**request,'memory_budget_bytes':minimum-1})
         self.assertNotEqual(code,0)
         self.assertIn('two-slot minimum',error)
@@ -5188,7 +5326,10 @@ class ContractTests(unittest.TestCase):
         base={'schema_version':2,'model':'flux2-klein-4b','operation':'image.edit','inputs':[{'kind':'text','role':'prompt','text':'编辑图像'},{'kind':'image','role':'reference','path':'/tmp/reference.png'}],'outputs':[{'kind':'image','path':'/tmp/out.png','width':256,'height':256}]}
         code,p,error=plan(base);self.assertEqual(code,0,error)
         stages={s['id']:s for s in p['stages']};self.assertIn('image_encode',stages['denoise']['dependencies'])
-        for change in [{'operation':'image.generate'},{'outputs':[{'kind':'video'}]},{'inputs':base['inputs']+[base['inputs'][0]]},{'execution':{'residency':'streamed'}},{'inputs':[{'kind':'image','role':'reference','path':'/tmp/ref','strength':1.1}]}]:
+        code, streamed, error = plan({**base, 'execution': {'residency': 'streamed'}})
+        self.assertEqual(code, 0, error)
+        self.assertEqual(streamed['residency'], 'streamed')
+        for change in [{'operation':'image.generate'},{'outputs':[{'kind':'video'}]},{'inputs':base['inputs']+[base['inputs'][0]]},{'execution':{'residency':'streamed','policy':'gpu_ane'}},{'inputs':[{'kind':'image','role':'reference','path':'/tmp/ref','strength':1.1}]}]:
             self.assertNotEqual(plan({**base,**change})[0],0)
     def test_disabled_profile_and_hardware_guard(self):
         with tempfile.TemporaryDirectory() as d:

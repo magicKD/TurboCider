@@ -644,7 +644,13 @@ public:
             check(pending_.size()<32,"job queue is full");check(jobs_.size()<10000,"job history limit reached");
             check([request[@"request"] isKindOfClass:NSDictionary.class],"request must be object");
             NSMutableDictionary *inference=[request[@"request"] mutableCopy];if(!inference[@"model"])inference[@"model"]=@"flux2-klein-4b";
-            char *plan=nullptr,*error=nullptr;auto text=encode(inference);auto status=tc_plan_json(text.c_str(),&plan,&error);auto message=take(error),prepared=take(plan);check(status==0,message.c_str());
+            const auto path = field(request, @"model_path");
+            check(!path.empty(), "model path required");
+            char *plan = nullptr, *error = nullptr;
+            const auto text = encode(inference);
+            const auto status = tc_plan_for_installation_json(text.c_str(), path.c_str(), &plan, &error);
+            const auto message = take(error), prepared = take(plan);
+            check(status == 0, message.c_str());
             id plan_value=decode(prepared);
             /* Route from the effective plan. A constrained request may be
              * normalized from resident/component_staged to streamed, so the
@@ -654,7 +660,6 @@ public:
             bool resident_candidate=route.resident_candidate;
             check([plan_value[@"executable"] boolValue] || external_worker ||
                   resident_candidate,"model executor unavailable");
-            auto path=field(request,@"model_path");check(!path.empty(),"model path required");
             auto id=std::string(NSUUID.UUID.UUIDString.UTF8String);
             Job job{[@{@"schema_version":@1,@"id":@(id.c_str()),@"state":@"queued",@"created_at":@(NSDate.date.timeIntervalSince1970),@"model_path":@(path.c_str()),@"request":inference,@"service_route":@(route.name.c_str())} mutableCopy]};
             job.external_worker=external_worker;

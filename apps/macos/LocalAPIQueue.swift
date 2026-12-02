@@ -89,8 +89,17 @@ import Foundation
             ]
             var summary = value
             for (key, fallback) in defaults where summary[key] == nil { summary[key] = fallback }
+            summary["model"] = modelID
+            summary["operation"] = operation
+            summary["width"] = shape[0]
+            summary["height"] = shape[1]
+            summary["frames"] = shape[2]
+            for key in ["model_variant", "steps", "seed", "fps", "audio"] {
+                if let resolved = info[key] { summary[key] = resolved }
+            }
+            if let execution = info["requested_execution"] as? String { summary["execution"] = execution }
             summary["residency"] = info["residency"]
-            if let budget = info["memory_budget_bytes"] as? NSNumber { summary["memory_budget_bytes"] = budget }
+            summary["memory_budget_bytes"] = info["memory_budget_bytes"]
             if let inputs = value["inputs"] as? [[String: Any]] {
                 if let prompt = inputs.first(where: { $0["kind"] as? String == "text" })?["text"] as? String {
                     summary["prompt"] = prompt

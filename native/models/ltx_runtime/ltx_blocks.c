@@ -5216,8 +5216,8 @@ int ltx_native_run(ltx_native_denoiser *ctx,int stage,uint64_t seed,
      * exact-arithmetic optimization available for diagnostics, but do not
      * pay its extra command-buffer lifecycle cost by default. */
     const char *video_batch = getenv("TURBOCIDER_LTX_VIDEO_ATTENTION_BATCH");
-    video_attention_batch = ctx->options.video_attention_batch ||
-        (video_batch && video_batch[0] &&
+    video_attention_batch = ctx->options.video_attention_batch > 0 ||
+        (ctx->options.video_attention_batch == 0 && video_batch && video_batch[0] &&
          strcmp(video_batch, "0") != 0 &&
          strcmp(video_batch, "false") != 0 &&
          strcmp(video_batch, "off") != 0);

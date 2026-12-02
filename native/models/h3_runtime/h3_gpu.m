@@ -6,6 +6,7 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
 #include "h3_gpu.h"
+#include "../../platform/apple/metal_tensorops.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -530,13 +531,8 @@ h3_gpu *h3_gpu_create_with_options(const char *shader_source_path,
             MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
             options.mathMode = MTLMathModeSafe;
             const char *nax = h3_runtime_getenv("H3_NAX");
-            BOOL m5 = [gpu.device.name rangeOfString:@"M5"].location !=
-                      NSNotFound;
-            const char *forceNAX = h3_runtime_getenv("H3_NAX_FORCE");
-            BOOL forceTensorOps = forceNAX && *forceNAX &&
-                                  strcmp(forceNAX, "0") != 0;
             BOOL wantsTensorOps =
-                (m5 || forceTensorOps) &&
+                tc_metal_int8_tensorops_available(gpu.device) &&
                 (!nax || !*nax || strcmp(nax, "0") != 0);
             BOOL wantsSol = h3_runtime_getenv("H3_SOL_ATTN") != NULL;
             NSMutableDictionary<NSString *, NSString *> *macros =
@@ -638,6 +634,8 @@ h3_gpu *h3_gpu_create_with_options(const char *shader_source_path,
             @"h3_taeh3_tgrow_bf16",
             @"h3_taeh3_output_f32"
         ] mutableCopy];
+        NSMutableDictionary<NSString *, NSNumber *> *tensorRequirements =
+            [NSMutableDictionary dictionary];
         if (h3_runtime_getenv("H3_SOL_ATTN")) {
             [names addObject:@"h3_sol_reduce_summaries_bf16"];
             [names addObject:@"h3_sol_thresholds_diag_bf16"];
@@ -646,55 +644,45 @@ h3_gpu *h3_gpu_create_with_options(const char *shader_source_path,
             [names addObject:@"h3_sol_route_mask_bf16"];
             [names addObject:@"h3_sol_attention_bf16"];
             if (gpu.tensorOpsEnabled)
-                [names addObject:@"h3_sdpa_bf16_nax_bq64_all_exact"];
+                tensorRequirements[@"h3_sdpa_bf16_nax_bq64_all_exact"] = @256;
         }
         if (gpu.tensorOpsEnabled) {
-            [names addObject:@"h3_linear_bf16_nax_r128"];
-            [names addObject:@"h3_linear_bf16_nax_r128_morton"];
-            [names addObject:@"h3_linear_bf16_nax_r128_morton4"];
-            [names addObject:
-                @"h3_qkv_project_split_bf16_nax_r128_morton4"];
-            [names addObject:@"h3_qk_rope_bf16_nax_inplace"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton4"];
-            [names addObject:@"h3_quantize_bf16_int8_rows"];
-            [names addObject:@"h3_quantize_bf16_int8_rows_scalar"];
-            [names addObject:
-                @"h3_quantize_bf16_int8_head_major_to_rows_cached"];
-            [names addObject:@"h3_quantize_bf16_int8_groups"];
-            [names addObject:@"h3_quantize_bf16_int8_groups_scalar"];
-            [names addObject:@"h3_quantize_bf16_int8_groups_scalar128"];
-            [names addObject:
-                @"h3_quantize_bf16_int8_groups_scalar128_cached"];
-            [names addObject:
-                @"h3_qkv_project_split_int8_nax_r128_morton4"];
-            [names addObject:
-                @"h3_qkv_project_split_int8_rope_nax_r128_morton4"];
-            [names addObject:
-                @"h3_qkv_project_split_int8_rope_nax_r128_k5376_morton4"];
-            [names addObject:
-                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4"];
-            [names addObject:
-                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_k5376_morton4"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128_k5376"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128_full_k5376"];
-            [names addObject:@"h3_fc1_swiglu_int8_local_nax_r128"];
-            [names addObject:@"h3_linear_int8_nax_r128"];
-            [names addObject:
-                @"h3_linear_int8_nax_r128_full_k14336"];
-            [names addObject:
-                @"h3_linear_int8_nax_r128x256_full_k14336"];
-            [names addObject:@"h3_linear_int8_local_scales_nax_r128"];
-            [names addObject:@"h3_linear_int8_local_scales_nax_r128_k7168"];
-            [names addObject:@"h3_gate_adaln_quantize_int8"];
-            [names addObject:@"h3_gate_adaln_quantize_int8_scalar"];
-            [names addObject:@"h3_linear_int8_grouped_nax_r128x64"];
-            [names addObject:
-                @"h3_linear_int8_grouped_local_nax_r128x64"];
-            [names addObject:
-                @"h3_linear_int8_grouped_local_nax_r128x128"];
+            [tensorRequirements addEntriesFromDictionary:@{
+                @"h3_linear_bf16_nax_r128": @128,
+                @"h3_linear_bf16_nax_r128_morton": @128,
+                @"h3_linear_bf16_nax_r128_morton4": @128,
+                @"h3_qkv_project_split_bf16_nax_r128_morton4": @128,
+                @"h3_qk_rope_bf16_nax_inplace": @128,
+                @"h3_fc1_swiglu_bf16_nax_r128": @128,
+                @"h3_fc1_swiglu_bf16_nax_r128_morton": @128,
+                @"h3_fc1_swiglu_bf16_nax_r128_morton4": @128,
+                @"h3_quantize_bf16_int8_rows": @256,
+                @"h3_quantize_bf16_int8_rows_scalar": @256,
+                @"h3_quantize_bf16_int8_head_major_to_rows_cached": @256,
+                @"h3_quantize_bf16_int8_groups": @256,
+                @"h3_quantize_bf16_int8_groups_scalar": @256,
+                @"h3_quantize_bf16_int8_groups_scalar128": @128,
+                @"h3_quantize_bf16_int8_groups_scalar128_cached": @128,
+                @"h3_qkv_project_split_int8_nax_r128_morton4": @256,
+                @"h3_qkv_project_split_int8_rope_nax_r128_morton4": @256,
+                @"h3_qkv_project_split_int8_rope_nax_r128_k5376_morton4": @256,
+                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4": @256,
+                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_k5376_morton4": @256,
+                @"h3_fc1_swiglu_int8_nax_r128": @256,
+                @"h3_fc1_swiglu_int8_nax_r128_k5376": @256,
+                @"h3_fc1_swiglu_int8_nax_r128_full_k5376": @256,
+                @"h3_fc1_swiglu_int8_local_nax_r128": @256,
+                @"h3_linear_int8_nax_r128": @256,
+                @"h3_linear_int8_nax_r128_full_k14336": @256,
+                @"h3_linear_int8_nax_r128x256_full_k14336": @512,
+                @"h3_linear_int8_local_scales_nax_r128": @256,
+                @"h3_linear_int8_local_scales_nax_r128_k7168": @256,
+                @"h3_gate_adaln_quantize_int8": @256,
+                @"h3_gate_adaln_quantize_int8_scalar": @256,
+                @"h3_linear_int8_grouped_nax_r128x64": @128,
+                @"h3_linear_int8_grouped_local_nax_r128x64": @256,
+                @"h3_linear_int8_grouped_local_nax_r128x128": @256
+            }];
         }
         NSMutableDictionary *pipelines = [NSMutableDictionary dictionary];
         for (NSString *name in names) {
@@ -712,6 +700,31 @@ h3_gpu *h3_gpu_create_with_options(const char *shader_source_path,
                 return NULL;
             }
             pipelines[name] = pipeline;
+        }
+        if (gpu.tensorOpsEnabled) {
+            NSMutableDictionary *tensorPipelines = [NSMutableDictionary dictionary];
+            for (NSString *name in tensorRequirements) {
+                id<MTLFunction> function = [gpu.library newFunctionWithName:name];
+                NSError *pipelineError = nil;
+                id<MTLComputePipelineState> pipeline =
+                    function ? [gpu.device newComputePipelineStateWithFunction:function
+                                                                           error:&pipelineError] : nil;
+                NSUInteger threads = [tensorRequirements[name] unsignedIntegerValue];
+                if (!pipeline || pipeline.threadExecutionWidth != 32 ||
+                    pipeline.maxTotalThreadsPerThreadgroup < threads) {
+                    if (h3_runtime_getenv("H3_NAX_DIAGNOSTIC"))
+                        fprintf(stderr, "h3: cannot build TensorOps kernel %s: %s\n",
+                                name.UTF8String,
+                                pipelineError.localizedDescription.UTF8String ?:
+                                    "missing function or unsupported threadgroup");
+                    gpu.tensorOpsEnabled = NO;
+                    gpu.tensorOpsMode = 0;
+                    break;
+                }
+                tensorPipelines[name] = pipeline;
+            }
+            if (gpu.tensorOpsEnabled)
+                [pipelines addEntriesFromDictionary:tensorPipelines];
         }
         gpu.pipelines = pipelines;
         return (__bridge_retained h3_gpu *)gpu;

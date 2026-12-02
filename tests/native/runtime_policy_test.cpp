@@ -360,7 +360,6 @@ int main() {
         catch (const std::invalid_argument &) { return true; }
         return false;
     };
-    assert(optimized.supports_z_image_streaming(true));
     assert(optimized.z_image_stream_prefetch(true, true, 6ull << 30) == 2);
     assert(optimized.z_image_stream_prefetch(true, true, 8ull << 30) == 1);
     assert(optimized.z_image_stream_prefetch(true, true, 10ull << 30) == 1);
@@ -368,19 +367,29 @@ int main() {
     assert(optimized.z_image_stream_prefetch(false, true, 6ull << 30) == 1);
     const auto &m5_16 = device_optimizations("Apple M5", 16ull << 30);
     assert(std::string_view(m5_16.id) == "m5-16-z-int8-gpu-stream-v1");
-    assert(m5_16.z_image_int8_streaming && m5_16.supports_z_image_streaming(true));
+    assert(m5_16.z_image_int8_streaming);
     assert(!m5_16.z_image_suffix_streaming && !m5_16.z_image_hybrid_segments &&
            !m5_16.z_image_memory_lifecycle && !m5_16.z_image_smallest_partition &&
            !m5_16.external_automatic_partitions && !m5_16.coreml_output_copy &&
            !m5_16.qwen21_layer_streaming);
     assert(m5_16.z_image_stream_prefetch(true, false, 6ull << 30) == 1);
     assert(m5_16.z_image_stream_prefetch(true, false, 8ull << 30) == 1);
+    for (const auto budget : {7ull << 30, 10ull << 30, 12ull << 30}) {
+        assert(m5_16.z_image_stream_prefetch(false, false, budget) == 1);
+        assert(rejects_stream([&] { m5_16.z_image_stream_prefetch(true, false, budget); }));
+    }
+    assert(z_image_stream_default_budget(8ull << 30) == (5ull << 30));
+    assert(z_image_stream_default_budget(12ull << 30) == (6ull << 30));
+    assert(z_image_stream_default_budget(16ull << 30) == (8ull << 30));
+    assert(z_image_stream_default_budget(24ull << 30) == (10ull << 30));
     assert(rejects_stream([&] { m5_16.z_image_stream_prefetch(true, false, 6ull << 30, "2"); }));
     for (const char *value : {"1", "2", "4", "8"})
         assert(optimized.z_image_stream_prefetch(true, true, 6ull << 30, value) == unsigned(value[0] - '0'));
     for (const char *value : {"", "0", "9", "12", "auto"})
         assert(rejects_stream([&] { optimized.z_image_stream_prefetch(true, true, 6ull << 30, value); }));
     for (const auto &device : std::vector<DeviceInfo>{
+             {"Apple M1", 8ull << 30}, {"Apple M2", 16ull << 30}, {"Apple M3", 16ull << 30},
+             {"Apple M6", 24ull << 30},
              {"Apple M4 Pro", 24ull << 30}, {"Apple M4 Pro", 64ull << 30},
              {"Apple M4 Max", 64ull << 30}, {"Apple M5", 24ull << 30},
              {"Apple M5", (16ull << 30) - 1}, {"Apple M5", (16ull << 30) + 1},
@@ -412,11 +421,10 @@ int main() {
             assert(explicit_off.suffix_bits == 0 && explicit_off.attention_bits == 0 && !explicit_off.qk_norm_rope);
             assert(unsetenv(name) == 0);
         }
-        assert(legacy.supports_z_image_streaming(false));
-        assert(!legacy.supports_z_image_streaming(true));
         assert(legacy.z_image_stream_prefetch(false, false, 6ull << 30) == 1);
+        assert(legacy.z_image_stream_prefetch(true, false, 6ull << 30) == 1);
+        assert(rejects_stream([&] { legacy.z_image_stream_prefetch(true, true, 6ull << 30); }));
         for (bool hybrid : {false, true}) {
-            assert(rejects_stream([&] { legacy.z_image_stream_prefetch(true, hybrid, 6ull << 30); }));
             for (const char *value : {"1", "2", "4", "8"})
                 assert(rejects_stream([&] { legacy.z_image_stream_prefetch(true, hybrid, 6ull << 30, value); }));
         }

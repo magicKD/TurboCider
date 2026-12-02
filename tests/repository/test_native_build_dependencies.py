@@ -65,6 +65,42 @@ Load command 2
     minos 99.0
 """
 
+class MakePythonSelectionTests(unittest.TestCase):
+    def test_versioned_python_wins_over_system_python(self):
+        with tempfile.TemporaryDirectory(prefix="tc-make-python-") as directory:
+            root = Path(directory)
+
+            def install(name):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/bin/sh\n")
+                path.chmod(0o755)
+                return path
+
+            generic = install("bin/python3")
+            make = shutil.which("make")
+            self.assertIsNotNone(make)
+            environment = {**os.environ, "PATH": str(generic.parent)}
+            for name in ("PYTHON", "MAKEFLAGS", "MFLAGS"):
+                environment.pop(name, None)
+
+            def selected(*extra):
+                return subprocess.check_output(
+                    [make, "-f", str(ROOT / "Makefile"), "-f", "-", "print-python", *extra],
+                    input='print-python:\n\t@printf "%s\\n" "$(PYTHON)"\n',
+                    cwd=root, env=environment, text=True).strip()
+
+            self.assertEqual(selected(), str(generic))
+            self.assertEqual(selected("PYTHON=explicit-python"), "explicit-python")
+            install(".deps/bin/python3")
+            self.assertEqual(selected(), ".deps/bin/python3")
+            versioned = install("bin/python3.11")
+            self.assertEqual(selected(), str(versioned))
+            install(".deps/bin/python3.11")
+            self.assertEqual(selected(), ".deps/bin/python3.11")
+            install(".venv/bin/python3")
+            self.assertEqual(selected(), ".venv/bin/python3")
+
 
 class NativeBuildDependenciesTests(unittest.TestCase):
     def setUp(self):

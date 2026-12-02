@@ -19,7 +19,7 @@ void parse_streaming_input(NSDictionary *, StreamingConfig &,
                            std::optional<StreamingSelector> &, const char *origin);
 NSDictionary *streaming_config_dictionary(const StreamingConfig &);
 NSDictionary *streaming_selector_dictionary(const StreamingSelector &);
-void resolve_profile(Request &);
+void resolve_profile(Request &, NSDictionary *request_execution, NSString *policy_key);
 NSDictionary *to_dictionary(const ExecutionPlan &);
 NSDictionary *to_dictionary(const LoadResult &);
 NSDictionary *to_dictionary(const RunResult &);

@@ -81,6 +81,14 @@ enum StudioStreamingQueryTests {
         await empty.refreshStreamingOptions()
         precondition(empty.streamingOptions?.execution_container == "cli_worker" && empty.streamingOptions?.query_status == "catalog_empty")
         precondition(empty.draft.streaming.selection == .off)
+        empty.draft.prompt = "keep this prompt"
+        empty.draft.residency = "streamed"
+        empty.setStreamingSelection(.tier10)
+        precondition(empty.draft.streaming.selection == .tier10 &&
+            empty.selectedStreamingTargetIssue?.contains("当前版本") == true)
+        empty.setStreamingSelection(.off)
+        precondition(empty.selectedStreamingTargetAvailable && empty.draft.prompt == "keep this prompt" &&
+            empty.draft.residency == "streamed")
         print("PASS: Studio worker discovery, superseded/cancelled query propagation, stale-key/installation generation rejection and default Off")
     }
 }

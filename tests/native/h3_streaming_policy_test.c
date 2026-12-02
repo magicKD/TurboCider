@@ -112,6 +112,20 @@ int main(void) {
         }
         assert(common.estimated_working_set_bytes <= budget);
     }
+    /* The shorter LTX default also fits the native refill floor when a
+     * conservative synthetic block is used for the policy check. */
+    const uint64_t ltx_short_reserve = reserve + UINT64_C(512) * 512 * 49 * 128;
+    tc_block_residency_plan ltx_short;
+    for (uint64_t budget_gib = 8; budget_gib <= 10; ++budget_gib) {
+        assert(tc_block_residency_plan_build(
+                   budget_gib * gib, ltx_short_reserve, ltx_block, 48u,
+                   0u, 3u, 1, 1, &ltx_short) == TC_BLOCK_RESIDENCY_OK);
+        assert(ltx_short.refill_slots && ltx_short.estimated_working_set_bytes <= budget_gib * gib);
+    }
+    const uint64_t ltx_large_reserve = reserve + UINT64_C(1280) * 704 * 97 * 128;
+    assert(tc_block_residency_plan_build(
+               8 * gib, ltx_large_reserve, ltx_block, 48u, 0u, 3u, 1, 1,
+               &ltx_short) == TC_BLOCK_RESIDENCY_BUDGET_TOO_SMALL);
     puts("PASS: shared H3/LTX block residency policy");
     return 0;
 }

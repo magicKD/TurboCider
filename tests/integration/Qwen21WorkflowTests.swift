@@ -290,6 +290,7 @@ import ImageIO
                       "Cache integration changed the existing uncached 2+-step low-memory ANE route")
         }
         try await verifyTurboAndEditing(root: root, fixture: fixture, assets: original)
+        try verifyTurboSharedReferenceLoading(root: root, asset: original[0])
         try verifyDiTCacheAndOrdinaryLoRA(root: root, fixture: fixture, assets: original)
         let expectedCanvases = [(2048, 2048), (2400, 1792), (1792, 2400),
                                 (2528, 1696), (1696, 2528), (2752, 1536), (1536, 2752)]
@@ -609,6 +610,62 @@ import ImageIO
         studio.reuse(oldJob)
         try check(studio.draft.qwen21DiTCache == "off", "Old history reused stale cache approximation")
         print("PASS Qwen DiT mode serialization/persistence/history/capabilities and ordinary-vs-Viggle LoRA (CPU only)")
+    }
+
+    @MainActor static func verifyTurboSharedReferenceLoading(root: URL, asset: StudioAsset) throws {
+        let installation = root.appendingPathComponent("shared-reference-turbo")
+        for path in ["diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+                     "text_encoders/qwen3vl_8b_int8_convrot.safetensors"] {
+            let target = installation.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0]).write(to: target)
+        }
+        let state = root.appendingPathComponent("shared-reference-state")
+        let studio = StudioState(directory: state)
+        studio.selectInstallation(modelID: Qwen21Installation.modelID, path: installation.path)
+        studio.changeOperation("image.edit")
+        studio.draft.prompt = "Change the background."
+        studio.draft.assets = [asset]
+        studio.setQwen21TurboEditResidency("streamed")
+        let output = root.appendingPathComponent("shared-reference-unused.png")
+        let streamed = try studio.draft.request(output: output)
+        guard streamed.residency == "streamed", streamed.qwen21_reference_pixel_budget == 512 * 512,
+              streamed.qwen21_reference_size == nil, streamed.allow_approximation == true else {
+            throw NativeFailure(message: "Turbo streamed edit lost its shared reference budget")
+        }
+        studio.changeOperation("image.generate")
+        studio.changeOperation("image.edit")
+        guard studio.draft.residency == "streamed", studio.draft.usesQwen21SharedReferenceBudget else {
+            throw NativeFailure(message: "Switching operations lost the explicit Turbo edit route")
+        }
+        studio.save()
+        let reopened = StudioState(directory: state)
+        guard reopened.draft.residency == "streamed", reopened.draft.usesQwen21SharedReferenceBudget else {
+            throw NativeFailure(message: "Restoring the draft lost the explicit Turbo edit route")
+        }
+        studio.draft.width = 640; studio.draft.height = 640
+        do {
+            _ = try studio.draft.request(output: output)
+            throw NativeFailure(message: "Streamed edit accepted a canvas above its limit")
+        } catch let error as NativeFailure {
+            guard error.message.contains("393216") else { throw error }
+        }
+        studio.setQwen21TurboEditResidency("component_staged")
+        let staged = try studio.draft.request(output: output)
+        guard staged.residency == "component_staged", staged.qwen21_reference_pixel_budget == 512 * 512 else {
+            throw NativeFailure(message: "Staged edit lost its larger shared-budget canvas")
+        }
+        studio.setQwen21TurboEditResidency("resident")
+        let resident = try studio.draft.request(output: output)
+        guard resident.residency == "resident", resident.qwen21_reference_pixel_budget == nil,
+              resident.qwen21_reference_size == 1024 else {
+            throw NativeFailure(message: "Resident edit kept a shared reference budget it cannot execute")
+        }
+        let history = NativeJob(id: UUID(), createdAt: Date(), request: streamed,
+            state: "failed", phase: "complete", completed: 0, total: 8, elapsed: 0, modelPath: installation.path)
+        guard studio.reuse(history), studio.draft.residency == "streamed", studio.draft.usesQwen21SharedReferenceBudget else {
+            throw NativeFailure(message: "History reuse lost the executed Turbo streamed edit settings")
+        }
     }
 
     @MainActor static func verifyTurboAndEditing(root: URL, fixture: URL, assets: [StudioAsset]) async throws {

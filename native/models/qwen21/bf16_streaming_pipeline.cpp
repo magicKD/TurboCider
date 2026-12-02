@@ -58,7 +58,6 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         require(safetensors && (convrot_encoder || convrot_dit),
                 "Qwen21 ConvRot streaming needs original safetensors and at least one ConvRot component");
         if (!runtime_ane) r.execution = "gpu";
-        r.model_variant = turbo ? "qwen-image-2.1-turbo" : "qwen-image-2.1";
         require(!r.prompt.empty(), "Qwen21 streaming requires a prompt");
         if (!warmup && !prepare_only)
             require(!r.output.empty() && std::filesystem::path(r.output).extension() == ".png",
@@ -122,6 +121,7 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     result.checkpoint = transformer_source_.filename().string();
     result.selection = convrot ? "ConvRot encoder and DiT weight streaming with two refill slots and phase-local weights" :
         "Private original-BF16 component-staged encoder and DiT with two refill slots";
+    const bool tiny_encoder = r.tiny_vae && r.tiny_vae->encoder == "tiny";
     const bool tiny_decoder = r.tiny_vae && r.tiny_vae->decoder == "tiny";
     result.precision = std::string(convrot_dit ? (dit_w8a8 ? "w8a8_convrot_dit" : "int8_convrot_dit") : "bf16_dit") + "+" +
         (convrot_encoder ? (encoder_w8a8 ? "w8a8_convrot_text" : "int8_convrot_text") : "bf16_text") + "+" +
@@ -178,16 +178,23 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         const auto image_start = Clock::now();
         bf16_stream_scope([&] {
             Weights vae;
-            emit("load_qwen21_vae", 0, 1);
-            vae.load_file(root_ / "vae/qwen_image_2.1_vae_bf16.safetensors");
-            vae.materialize();
-            emit("load_qwen21_vae", 1, 1);
-            VAE encoder(vae);
+            std::unique_ptr<VAE> encoder;
+            std::unique_ptr<components::TinyAutoencoder> tiny;
+            if (tiny_encoder) {
+                tiny = std::make_unique<components::TinyAutoencoder>(r.tiny_vae->path, r.model, true, false);
+            } else {
+                emit("load_qwen21_vae", 0, 1);
+                vae.load_file(root_ / "vae/qwen_image_2.1_vae_bf16.safetensors");
+                vae.materialize();
+                emit("load_qwen21_vae", 1, 1);
+                encoder = std::make_unique<VAE>(vae);
+            }
             for (size_t i = 0; i < r.inputs.size(); ++i) {
                 checkpoint(cancelled);
                 const int quota = reference_grid_quota(r.qwen21_reference_pixel_budget, int(r.inputs.size()), int(i));
                 auto image = resize_budgeted_reference(load_rgba_image_tensor(r.inputs[i].path), quota);
-                auto latent = encoder.encode(mx::transpose(image * 2.f - 1.f, {0, 3, 1, 2}), event, cancelled);
+                auto latent = tiny ? tiny->encode(mx::transpose(image, {0, 3, 1, 2}), event, cancelled) :
+                    encoder->encode(mx::transpose(image * 2.f - 1.f, {0, 3, 1, 2}), event, cancelled);
                 latent = mx::astype(mx::reshape(mx::transpose(latent, {0, 2, 3, 1}), {1, -1, 64}), mx::bfloat16);
                 mx::eval(latent);
                 references.push_back({latent, {image.shape(1) / 16, image.shape(2) / 16, 0}});
@@ -195,6 +202,7 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
                 images.push_back(std::move(image));
             }
         });
+        if (tiny_encoder) result.selection += "; TAEQI2.1 reference encode";
         require(result.reference_tokens <= r.qwen21_reference_pixel_budget / reference_latent_pixels,
                 "Qwen21 encoded reference tokens exceed the shared pixel budget");
         mx::clear_cache();

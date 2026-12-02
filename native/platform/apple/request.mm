@@ -292,6 +292,7 @@ Request request_from_json(NSDictionary *d) {
     int version = number(d, @"schema_version", 1);
     require(version == 1 || version == 2, "unsupported schema_version");
     Request r;
+    NSDictionary *request_execution = d;
     if (version == 1) {
         keys_with_ltx_options(d, @[
             @"compile_gpu",  @"schema_version", @"model",
@@ -410,6 +411,7 @@ Request request_from_json(NSDictionary *d) {
         r.seed = number(sampling, @"seed", 42);
         r.steps = number(sampling, @"steps", [descriptor[@"default_steps"] intValue]);
         auto execution = d[@"execution"] ? dictionary(d[@"execution"], "execution") : @{};
+        request_execution = execution;
         keys_with_ltx_options(
             execution,
             @[ @"policy", @"profile", @"ane_manifest", @"encoder_ane_manifest", @"allow_approximation",
@@ -549,7 +551,7 @@ Request request_from_json(NSDictionary *d) {
     if (r.streaming.specified()) r.streaming_requested = r.streaming;
     if (r.streaming_selector)
         r.streaming_selector_requested = r.streaming_selector;
-    resolve_profile(r);
+    resolve_profile(r, request_execution, version == 1 ? @"execution" : @"policy");
     require(!(r.streaming.specified() && r.streaming_selector.has_value()),
             "streaming_config_conflict: manual and selector are mutually exclusive");
     if (r.streaming.specified()) validate_streaming_config(r.streaming);

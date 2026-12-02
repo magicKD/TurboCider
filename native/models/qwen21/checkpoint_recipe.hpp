@@ -21,6 +21,9 @@ inline bool turbo_checkpoint(const std::filesystem::path& path) {
     const auto name=path.filename().string();
     return name=="qwen_image_2.1_turbo_bf16.safetensors" || name=="qwen_image_2.1_turbo_int8_convrot.safetensors";
 }
+inline const char *checkpoint_model_variant(const std::filesystem::path &path) {
+    return turbo_checkpoint(path) ? "qwen-image-2.1-turbo" : "qwen-image-2.1";
+}
 inline bool convrot_checkpoint(const std::filesystem::path& path) {
     const auto name=path.filename().string();
     return name=="qwen_image_2.1_int8_convrot.safetensors" || name=="qwen_image_2.1_turbo_int8_convrot.safetensors";
@@ -99,6 +102,19 @@ inline void validate_turbo_request(const Request& r) {
 }
 inline constexpr uint64_t convrot_stream_weight_budget_bytes = uint64_t(4) << 30;
 
+inline bool resident_convrot_runtime_ane_requested(const Request &r) {
+    return r.residency == "resident" && r.execution == "gpu_ane" && r.hybrid_mlp_mode == "runtime";
+}
+inline bool configured_convrot_dit_w8a8(const Request &r, bool hardware_supported) {
+    // A resident Runtime ANE request keeps the qualified packed GPU fallback.
+    // An explicit W8A8 override still takes part in conflict validation.
+    return configured_convrot_w8a8(false, hardware_supported && !resident_convrot_runtime_ane_requested(r));
+}
+inline void validate_tiny_reference_encoding(const Request &r) {
+    if (r.tiny_vae && r.tiny_vae->encoder == "tiny" && (r.operation != "image.edit" || r.inputs.empty()))
+        throw std::invalid_argument("Qwen21 Tiny VAE reference encoding requires at least one reference image");
+}
+
 inline bool convrot_stream_ane_requested(const Request &r) {
     if (r.residency != "streamed" || r.execution != "gpu_ane" || r.hybrid_mlp_mode != "runtime")
         return false;
@@ -111,9 +127,9 @@ inline bool convrot_stream_ane_requested(const Request &r) {
 #endif
 }
 
-inline void validate_convrot_stream_request(const Request &r) {
+inline void validate_convrot_stream_request(const Request &r, bool turbo) {
     const bool runtime_ane = convrot_stream_ane_requested(r);
-    const bool turbo_gpu = r.model_variant == "qwen-image-2.1-turbo" && !runtime_ane && r.steps == 8;
+    const bool turbo_gpu = turbo && !runtime_ane && r.steps == 8;
     const bool generation = r.operation == "image.generate" && r.inputs.empty();
     const bool edit = turbo_gpu && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
     const bool tiny_generation = turbo_gpu && generation && r.tiny_vae && r.tiny_vae->decoder == "tiny";
@@ -140,15 +156,17 @@ inline void validate_convrot_stream_request(const Request &r) {
 }
 
 inline void validate_checkpoint_recipe(const Request& r,const std::filesystem::path& source,bool w8a8_available=false) {
-    const bool turbo=turbo_checkpoint(source);
-    if(r.model_variant!="auto" && r.model_variant!=(turbo ? "qwen-image-2.1-turbo" : "qwen-image-2.1"))
+    const auto variant = checkpoint_model_variant(source);
+    const bool turbo = std::string_view(variant) == "qwen-image-2.1-turbo";
+    if(r.model_variant!="auto" && r.model_variant!=variant)
         throw std::invalid_argument("Qwen21 requested model_variant differs from selected checkpoint; use a separate matching model root");
+    validate_tiny_reference_encoding(r);
     if(turbo)validate_turbo_request(r);
-    if (r.residency == "streamed") validate_convrot_stream_request(r);
+    if (r.residency == "streamed") validate_convrot_stream_request(r, turbo);
     if(convrot_checkpoint(source)) {
         const auto check=[](bool ok,const char* error){if(!ok)throw std::invalid_argument(error);};
         const bool packed=configured_convrot_packed();
-        const bool w8a8=configured_convrot_w8a8(false,w8a8_available);
+        const bool w8a8 = configured_convrot_dit_w8a8(r, w8a8_available);
         check(r.allow_approximation && (r.residency=="resident" || r.residency=="streamed" || r.residency=="component_staged") &&
             (r.loras.empty() || (turbo && standard_gpu_lora_route(r) && ordinary_adapter_list(r))) && r.qwen21_denoiser_backend=="mlx" &&
             !r.qwen21_w8a8 && !r.qwen21_gpu_w8a16 && r.qwen21_dit_cache=="off" &&

@@ -10,6 +10,8 @@
 
 namespace tc {
 
+void validate_z_image_streamed_installation(const Request &, const std::filesystem::path &);
+
 namespace components { class Qwen3GgufEncoder;class Qwen3GgufPreparedSource; }
 
 class ZImageExactStream;

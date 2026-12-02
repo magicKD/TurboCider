@@ -29,6 +29,11 @@ struct TinyVAEControls: View {
                             }
                         }.accessibilityIdentifier("tinyVAEChooseModel")
                     }
+                    if draft.hasUnreadableTinyVAESelection {
+                        Text("已选 Tiny VAE 位置不可读取。").font(.caption2).foregroundStyle(.orange)
+                        Button("恢复自动查找") { draft.useAutomaticTinyVAEPath() }
+                            .accessibilityIdentifier("tinyVAEUseAutomaticPath")
+                    }
                     if draft.modelID == "qwen-image-2.1" && draft.operation == "image.edit" {
                         Picker("参考图编码", selection: $draft.tinyVAEEncoder) {
                             Text("原始 VAE（质量优先）").tag("original")

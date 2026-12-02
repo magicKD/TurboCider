@@ -430,6 +430,10 @@ import Darwin
         controller.refresh(studio: studio)
         try await wait("refresh without overwriting explicit model selection", timeout: .seconds(10)) { !controller.busy }
         try check(studio.draft.modelPaths[modelID] == missing.path, "Refresh overrode an explicit model selection")
+        studio.draft.prompt = "preserve the open draft"
+        studio.applyLibraryInstallation(ready, replace: false)
+        try check(studio.draft.modelPaths[modelID] == ready.path && studio.draft.prompt == "preserve the open draft",
+                  "Finishing a usable installation could not replace a missing model binding")
         print("PASS: first refresh skips unavailable registrations, persists the reachable model, and preserves explicit selections")
 
         studio.draft.modelPaths[modelID] = ready.path

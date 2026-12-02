@@ -1,7 +1,8 @@
 .DEFAULT_GOAL := help
-# Prefer the project environment, then fallback to active environment (uv/conda/pyenv)
-LOCAL_PYTHON := $(firstword $(wildcard .venv/bin/python3 .deps/bin/python3))
-PYTHON ?= $(if $(LOCAL_PYTHON),$(LOCAL_PYTHON),$(shell which python3 2>/dev/null || echo python3.11))
+# Prefer the project environment and Python 3.11 before a generic python3.
+LOCAL_PYTHON := $(firstword $(wildcard .venv/bin/python3 .deps/bin/python3.11))
+PYTHON ?= $(or $(LOCAL_PYTHON),$(shell command -v python3.11 2>/dev/null),\
+ $(wildcard .deps/bin/python3),$(shell command -v python3 2>/dev/null),python3.11)
 export PATH := $(CURDIR)/.venv/bin:$(CURDIR)/.deps/bin:$(PATH)
 .PHONY: help setup build build-app build-vision-quality package test test-qwen21 test-app test-reference-preparation test-editing-canvas test-model doctor h3-quant-cache test-library test-api test-video-preview
 .PHONY: test-streaming-host test-streaming-contract test-streaming-metal test-streaming-campaign test-streaming-catalog-builder test-streaming-source-identity test-streaming-source-lease test-streaming-audit test-streaming-pager test-ltx-streaming-lifecycle test-ltx-streaming-lifecycle-faults test-process-tree-sampler
@@ -120,6 +121,7 @@ test:
 	@"$(PYTHON)" -B tests/native/test_video_quality_gate.py
 	@"$(PYTHON)" -B tests/native/test_video_timing.py
 	@"$(PYTHON)" -B tests/native/test_wan_benchmark.py
+	@"$(PYTHON)" -B tests/native/test_wan_streaming.py
 	@"$(PYTHON)" -B tests/native/test_native_gguf.py
 	@"$(PYTHON)" -B tests/native/test_nvfp4.py
 	@"$(PYTHON)" -B tests/native/test_h3_streaming_policy.py

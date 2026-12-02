@@ -20,6 +20,7 @@ ModelModule qwen21_module() {
     return {"qwen-image-2.1",
         [] { return model_detail::image_recipe("qwen-image-2.1", 40); },
         [](const Request &r) {
+            qwen21::validate_tiny_reference_encoding(r);
             if (r.qwen21_reference_pixel_budget) {
                 const bool staged_gpu = r.residency == "component_staged" && qwen21::plain_gpu_reference_route(r);
                 const bool streamed_gpu = r.residency == "streamed" && (r.execution == "gpu" || r.execution == "auto");
@@ -642,7 +643,8 @@ ModelModule qwen21_module() {
                             r.qwen21_gpu_full_ffn_blocks.empty(),
                         "Qwen21 ANE manifests require execution=gpu_ane");
             }
-            if (r.residency == "streamed") qwen21::validate_convrot_stream_request(r);
+            if (r.residency == "streamed")
+                qwen21::validate_convrot_stream_request(r, r.model_variant == "qwen-image-2.1-turbo");
             else require(r.residency == "resident" || r.residency == "component_staged",
                          "Qwen21 supports resident, component_staged or ConvRot streamed residency");
             require(!r.streaming_offload && r.quantized_cache.empty(), "Qwen21 streaming/quantized cache are not implemented");

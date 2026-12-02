@@ -100,9 +100,12 @@ ModelModule ltx_module() {
                             r.ltx_backend == "c_metal" ||
                             r.ltx_backend == "cpp_mlx",
                         "LTX backend must be auto, c_metal, or cpp_mlx");
-                if (r.ltx_backend == "cpp_mlx")
+                if (r.ltx_backend == "cpp_mlx") {
                     require(r.operation == "video.generate",
                             "LTX C++/MLX currently supports text-to-video only");
+                    require(r.execution != "gpu_ane",
+                            "LTX C++/MLX requires GPU execution without ANE");
+                }
                 if (r.ltx_video_attention_batch) {
                     require(r.ltx_backend != "cpp_mlx",
                             "LTX Video attention batching requires C/Metal");

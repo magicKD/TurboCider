@@ -2,13 +2,9 @@ import Foundation
 
 /// App-owned directory bindings keep user checkpoints in their original location.
 struct ZImageInstallation {
-    static func requiresResident(variantID: String?, systemJSON: String = NativeEngine.system()) -> Bool {
+    static func requiresResident(variantID: String?) -> Bool {
         guard let variantID else { return false }
-        if variantID == "bf16" { return false }
-        if variantID == "int8-convrot" {
-            return !AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming", systemJSON: systemJSON)
-        }
-        return true
+        return variantID != "bf16" && variantID != "int8-convrot"
     }
     struct Choice: Identifiable {
         var path: String

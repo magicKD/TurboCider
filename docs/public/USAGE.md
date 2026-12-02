@@ -112,6 +112,22 @@ seed 0–2147483647 and 1–50 steps. Model-specific limits may be narrower.
 FLUX dynamic text is capped at 512 encoded tokens, including template tokens;
 Z-Image supports up to 1024 encoded text tokens.
 
+FLUX.2 Klein 4B and 9B BF16 support `residency="streamed"` for GPU text-to-image,
+init-image transformations and reference editing. Use
+`turbocider plan-installation MODEL_DIRECTORY REQUEST.json` to check installed
+components and estimated memory. The text encoder and denoiser load weights a
+layer at a time. The image VAE runs in a separate phase. LoRA and ANE require
+compatible resident or component-staged execution. On a 16 GiB Mac, the App
+starts Klein 4B at 512×512 with block streaming. Below 16 GiB, Qwen Image 2.1
+Turbo INT8 is the first-run recommendation when an installed Klein 4B cannot
+be used.
+
+An enabled device profile supplies defaults for omitted request fields. Explicit
+request fields take precedence, including a zero memory budget. Use
+`execution="profile"` in schema 1 or `execution.policy="profile"` in schema 2
+to select the profile's execution policy. Profiles still require a matching GPU
+name and installed memory capacity.
+
 stdout contains final JSON; stderr contains progress events. Ctrl-C cancels at
 a safe boundary, with exit code 2 for cancellation. Once an output has been
 atomically committed, the operation succeeds. Choose unique output paths.
@@ -303,6 +319,12 @@ A complete Diffusers directory works directly. A compatible Comfy directory
 contains `models/diffusion_models/z_image_turbo_bf16.safetensors` and
 `models/vae/ae.safetensors`. Missing text components can be linked from a
 compatible Qwen3 installation using the model center.
+
+Comfy BF16 and INT8 ConvRot support native GPU block streaming. Select automatic
+budget to leave room for macOS. Encoder and VAE memory depend on the installation,
+prompt, and canvas. The named M5 Pro 24 GiB profile adds GPU+ANE suffix streaming
+and multi-layer prefetch. The M5 16 GiB profile's 6 or 8 GiB manual options apply
+only to INT8 ConvRot.
 
 Both Z-Image formats default to 9 steps when omitted. Set `steps` in schema 1
 or `sampling.steps` in schema 2. The App exposes the same 1–50 range and reset

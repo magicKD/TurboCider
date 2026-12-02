@@ -2977,6 +2977,36 @@ streaming::ExecutionCounters ZImageExactStream::counters() const {
     return impl_->finished ? impl_->final_counters : impl_->executor->counters();
 }
 
+namespace {
+std::filesystem::path z_image_comfy_transformer(const std::filesystem::path &root) {
+    if (const char *path = std::getenv("TURBOCIDER_Z_IMAGE_TRANSFORMER"); path && *path)
+        return std::filesystem::canonical(path);
+    const auto directory = root / "split_files/diffusion_models";
+    const auto bf16 = directory / "z_image_turbo_bf16.safetensors";
+    if (std::filesystem::is_regular_file(bf16)) return bf16;
+    const auto int8 = directory / "z_image_turbo_int8_convrot.safetensors";
+    if (std::filesystem::is_regular_file(int8)) return int8;
+    return directory / "z_image_turbo_nvfp4.safetensors";
+}
+
+void validate_z_image_streaming_memory(const Request &r, uint64_t physical) {
+    require(physical > (3ull << 30) && r.memory_budget_bytes <= physical - (3ull << 30),
+            "Z-Image streaming budget leaves less than 3 GiB for macOS; use automatic budget or a smaller budget");
+}
+} // namespace
+
+void validate_z_image_streamed_installation(const Request &r, const std::filesystem::path &root) {
+    const auto path = z_image_comfy_transformer(root);
+    const auto filename = path.filename().string();
+    require(std::filesystem::is_regular_file(path) && path.extension() == ".safetensors" &&
+                filename.find("nvfp4") == std::string::npos,
+            "Z-Image streaming requires Comfy BF16 or INT8 ConvRot weights");
+    const auto device = device_info();
+    validate_z_image_streaming_memory(r, device.physical_memory);
+    device.optimizations().validate_z_image_stream_budget(filename.find("convrot") != std::string::npos,
+                                                         r.memory_budget_bytes);
+}
+
 ZImage::ZImage(const std::filesystem::path &root)
     : ZImage(root, "z-image-turbo", {}) {}
 
@@ -3074,16 +3104,7 @@ ZImage::ZImage(const std::filesystem::path &root, std::string model_id,
     }
     const bool gguf_encoder = z_qwen3_gguf_path() != nullptr;
     auto comfy_text = root / "split_files/text_encoders/qwen_3_4b.safetensors";
-    auto comfy_transformer =
-        root / "split_files/diffusion_models/z_image_turbo_bf16.safetensors";
-    if (!std::filesystem::is_regular_file(comfy_transformer)) {
-        auto int8 = root / "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors";
-        if (std::filesystem::is_regular_file(int8)) comfy_transformer = int8;
-        else comfy_transformer = root / "split_files/diffusion_models/z_image_turbo_nvfp4.safetensors";
-    }
-    if (const char *override_path = std::getenv("TURBOCIDER_Z_IMAGE_TRANSFORMER");
-        override_path && *override_path)
-        comfy_transformer = std::filesystem::canonical(override_path);
+    auto comfy_transformer = z_image_comfy_transformer(root);
     convrot_transformer_ = comfy_transformer.filename().string().find("convrot") !=
                            std::string::npos;
     nvfp4_transformer_ = std::filesystem::is_regular_file(comfy_transformer) &&
@@ -3949,16 +3970,23 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
     const bool tight_exact = exact_streaming && exact_slot_count == 1;
     const bool legacy_streamed = r.residency == "streamed";
     const bool streamed = exact_streaming || legacy_streamed || quantized;
+    const uint64_t physical_memory = device_info().physical_memory;
+    const bool release_legacy_before_vae = legacy_streamed && !load_only &&
+        r.execution == "gpu" && physical_memory <= (16ull << 30);
+    if (legacy_streamed) {
+        require(!gguf_transformer_ && !nvfp4_transformer_ && !diffusers_layout_,
+                "Z-Image streaming requires Comfy BF16 or INT8 ConvRot weights");
+        validate_z_image_streaming_memory(r, physical_memory);
+    }
     const bool constrained_memory =
         optimizations_.z_image_memory_lifecycle &&
-        !ResidencyPolicy::for_request(
-            r, device_info().physical_memory).retain_images_during_text;
+        !ResidencyPolicy::for_request(r, physical_memory).retain_images_during_text;
     const auto budget = public_stream_target_bytes_
         ? public_stream_target_bytes_
         : (r.memory_budget_bytes
                ? r.memory_budget_bytes
-               : std::min<uint64_t>(10ull << 30,
-                                     device_info().physical_memory / 2));
+               : legacy_streamed ? z_image_stream_default_budget(physical_memory)
+                                 : std::min<uint64_t>(10ull << 30, physical_memory / 2));
     const unsigned prefetch_layers = legacy_streamed ? optimizations_.z_image_stream_prefetch(
         convrot_transformer_, r.execution == "gpu_ane", budget,
         std::getenv("TURBOCIDER_Z_STREAM_PREFETCH")) : 1;
@@ -4161,8 +4189,6 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
 #endif
         exact_stream_->start();
     } else if (legacy_streamed) {
-        require(!gguf_transformer_ && !nvfp4_transformer_ && !diffusers_layout_,
-                "Z-Image streaming requires Comfy BF16 or INT8 ConvRot weights");
         require(!hybrid_ || !std::getenv("TURBOCIDER_Z_HYBRID_VALIDATE"),
                 "full-MLP hybrid validation requires resident weights");
         if (!weight_stream_)
@@ -4172,7 +4198,7 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
                 prefetch_layers);
         else weight_stream_->reset_metrics();
     }
-    if (tight_exact || quantized) {
+    if (tight_exact || quantized || release_legacy_before_vae) {
         // K1 is the minimum-memory exact layout.  Its fixed/prefix tensors are
         // already materialized by ZImageWeightStream; loading the VAE here
         // would keep another 320+ MiB resident throughout all denoise passes.
@@ -4642,13 +4668,24 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
     }
     profile.phase("denoise_end");
     checkpoint(cancelled);
-    if (tight_exact || quantized) {
+    std::optional<BlockResidencyMetrics> released_legacy_metrics;
+    if (release_legacy_before_vae) {
+        mx::eval(z);
+        mx::synchronize();
+        released_legacy_metrics = weight_stream_->metrics();
+        weight_stream_.reset();
+        transformer_.clear();
+        stream_configuration_.clear();
+        mx::clear_cache();
+    }
+    const bool tiny_decoder = r.tiny_vae && r.tiny_vae->decoder == "tiny";
+    if ((tight_exact || quantized || release_legacy_before_vae) && !tiny_decoder) {
         load_vae(event, cancelled);
         vae_.materialize();
     }
     auto decode_start = Clock::now();
     auto decoded = [&] {
-        if(r.tiny_vae && r.tiny_vae->decoder=="tiny") {
+        if (tiny_decoder) {
             components::TinyAutoencoder tiny(r.tiny_vae->path,r.model,false,true);
             return mx::clip(tiny.decode(mx::reshape(z,{1,16,z.shape(2),z.shape(3)}),event,cancelled),Tensor(0.f),Tensor(1.f))*2.f-1.f;
         }
@@ -4805,8 +4842,8 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
         result.block_residency = *exact_metrics;
         result.streaming_runtime = *exact_runtime;
         result.streaming_receipt = std::move(exact_receipt);
-    } else if (weight_stream_) {
-        const auto metrics = weight_stream_->metrics();
+    } else if (released_legacy_metrics || weight_stream_) {
+        const auto metrics = released_legacy_metrics ? *released_legacy_metrics : weight_stream_->metrics();
         result.block_residency = metrics;
         StreamingRuntimeMetrics runtime;
         runtime.implementation = "mlx_specialized_double_buffer_v1";
@@ -4819,12 +4856,12 @@ RunResult ZImage::run(const Request &requested, const Event &event, std::atomic<
         runtime.pass_count = uint32_t(r.steps);
         runtime.startup_policy = "prefetch_window_before_prefix";
         runtime.pass_transition = "reload";
-        runtime.retention = "engine";
+        runtime.retention = released_legacy_metrics ? "request" : "engine";
         runtime.reader_revision = 1;
-        runtime.weight_format = "comfy-bf16-single-file";
+        runtime.weight_format = convrot_transformer_ ? "comfy-int8-convrot-single-file" : "comfy-bf16-single-file";
         runtime.kernel_revision = kZImageKernelRevision;
         runtime.conditioning_recipe = "qwen3-simple-flow-shift3-v1";
-        runtime.upsample_boundary =
+        runtime.upsample_boundary = released_legacy_metrics ? "no-upsample;release-before-vae" :
             "no-upsample;denoiser-pool-retained-through-vae";
         result.streaming_runtime = std::move(runtime);
     }

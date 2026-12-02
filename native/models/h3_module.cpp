@@ -1,4 +1,5 @@
 #include "../runtime/session.hpp"
+#include "h3_runtime/h3_metal.h"
 namespace tc {
 std::unique_ptr<ModelSession> create_h3(const std::filesystem::path &);
 std::unique_ptr<ModelSession> create_h3_candidate(const std::filesystem::path &);
@@ -80,6 +81,8 @@ ModelModule h3_module() {
                     require(first || last, "video.keyframes requires first/last frame");
                 if (r.operation == "video.reference")
                     require(refs, "video.reference requires references");
+                require(r.quantized_cache.empty() || h3_metal_int8_tensorops_available(),
+                        "H3 quantized SSD streaming requires Metal INT8 TensorOps and macOS 26.4+");
             },
             create_h3,
             [] {

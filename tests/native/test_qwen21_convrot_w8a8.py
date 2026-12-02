@@ -38,6 +38,21 @@ class OriginalConvrotW8A8Tests(unittest.TestCase):
             env = os.environ.copy()
             fused_b = "TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B"
             env.pop(fused_b, None)
+            route_env = {**env, "MLX_ENABLE_TF32": "1"}
+            route_env.pop("MLX_METAL_GPU_ARCH", None)
+
+            def route(environment):
+                result = subprocess.check_output(
+                    [str(binary), "--check-routing"], cwd=ROOT, text=True,
+                    timeout=10, env=environment)
+                return tuple(result.split())
+
+            hardware, fused = route(route_env)
+            for architecture in ("", "applegpu_g16p", "applegpu_g17p", "bogus"):
+                with self.subTest(architecture=architecture):
+                    self.assertEqual(route({**route_env, "MLX_METAL_GPU_ARCH": architecture}),
+                                     (hardware, "0" if architecture else fused))
+
             result = subprocess.run([str(binary), str(Path(directory) / "synthetic-lora.safetensors")],
                                     cwd=ROOT, capture_output=True, text=True, timeout=120, env=env)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

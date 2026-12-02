@@ -12,7 +12,7 @@ static bool profile_number(id value) {
     return [value isKindOfClass:NSNumber.class] &&
            CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID();
 }
-void resolve_profile(Request &r) {
+void resolve_profile(Request &r, NSDictionary *request_execution, NSString *policy_key) {
     if (r.profile.empty())
         return;
     auto path = std::filesystem::absolute(r.profile);
@@ -26,6 +26,7 @@ void resolve_profile(Request &r) {
             "profile enabled must be boolean");
     if (![d[@"enabled"] boolValue]) {
         require(r.execution != "gpu_ane", "hybrid profile is disabled");
+        if (r.execution == "profile") r.execution = "gpu";
         return;
     }
     NSDictionary *match = d[@"match"];
@@ -86,31 +87,38 @@ void resolve_profile(Request &r) {
         parse_memory_constrained(model[@"memory_constrained"], effective_memory);
     overlay_memory_config(effective_memory, request_memory);
     r.memory_constrained = effective_memory;
-    r.execution = string_value(model, @"policy", "gpu");
-    r.residency = string_value(model, @"residency", r.residency);
-    auto quantized_cache = string_value(model, @"quantized_cache");
-    if (!quantized_cache.empty())
-        r.quantized_cache = (path.parent_path() / quantized_cache)
-                                .lexically_normal().string();
+    const auto policy = string_value(model, @"policy", "gpu");
+    require(policy == "gpu" || policy == "auto" || policy == "gpu_ane",
+            "unknown profile execution mode");
+    if (!request_execution[policy_key] || r.execution == "profile") r.execution = policy;
+    const auto residency = string_value(model, @"residency", r.residency);
+    if (!request_execution[@"residency"]) r.residency = residency;
+    auto path_default = [&](NSString *key, std::string &value) {
+        const auto configured = string_value(model, key);
+        if (!request_execution[key] && !configured.empty())
+            value = (path.parent_path() / configured).lexically_normal().string();
+    };
+    path_default(@"quantized_cache", r.quantized_cache);
     if (model[@"streaming_offload"]) {
         require(CFGetTypeID((__bridge CFTypeRef)model[@"streaming_offload"]) ==
                     CFBooleanGetTypeID(),
                 "profile streaming_offload must be boolean");
-        r.streaming_offload = [model[@"streaming_offload"] boolValue];
+        if (!request_execution[@"streaming_offload"])
+            r.streaming_offload = [model[@"streaming_offload"] boolValue];
     }
     if (model[@"allow_approximation"]) {
         require(CFGetTypeID((__bridge CFTypeRef)model[@"allow_approximation"]) ==
                     CFBooleanGetTypeID(),
                 "profile approximation must be boolean");
-        r.allow_approximation = [model[@"allow_approximation"] boolValue];
+        if (!request_execution[@"allow_approximation"])
+            r.allow_approximation = [model[@"allow_approximation"] boolValue];
     }
-    auto artifact = string_value(model, @"ane_manifest");
-    if (!artifact.empty())
-        r.ane_manifest = (path.parent_path() / artifact).lexically_normal().string();
-    auto encoder_artifact = string_value(model, @"encoder_ane_manifest");
-    if (!encoder_artifact.empty())
-        r.encoder_ane_manifest =
-            (path.parent_path() / encoder_artifact).lexically_normal().string();
+    // A profile's denoiser partition belongs to its policy. An explicit GPU
+    // request can still use a separately requested encoder partition.
+    if (r.execution != "gpu" && r.allow_approximation) path_default(@"ane_manifest", r.ane_manifest);
+    else (void)string_value(model, @"ane_manifest");
+    if (r.allow_approximation) path_default(@"encoder_ane_manifest", r.encoder_ane_manifest);
+    else (void)string_value(model, @"encoder_ane_manifest");
     auto bounded = [&](NSString *key, uint64_t fallback, uint64_t upper) {
         id value = model[key];
         if (!value)
@@ -123,10 +131,12 @@ void resolve_profile(Request &r) {
         require(x >= 0 && x <= double(upper) && double(n) == x, "invalid profile budget");
         return n;
     };
-    r.memory_budget_bytes = bounded(@"memory_budget_bytes", 0, physical);
+    const auto memory_budget = bounded(@"memory_budget_bytes", r.memory_budget_bytes, physical);
+    if (!request_execution[@"memory_budget_bytes"]) r.memory_budget_bytes = memory_budget;
     r.allocator_cache_bytes =
         bounded(@"allocator_cache_bytes", r.allocator_cache_bytes, physical / 4);
-    r.warmup_iterations = int(bounded(@"warmup_iterations", 0, 8));
+    const auto warmup = int(bounded(@"warmup_iterations", r.warmup_iterations, 8));
+    if (!request_execution[@"warmup_iterations"]) r.warmup_iterations = warmup;
     auto content = json(d);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(content.data(), CC_LONG(content.size()), digest);

@@ -1258,7 +1258,10 @@ final class NativeJobStore: ObservableObject {
         if streamingRequest == nil && runtimeOptions == nil && automationPayload == nil {
             let planRequest = generationRequest
             let installation = modelURL
-            if queuedJob?.miniAppOrigin != nil || queuedJob?.webOrigin != nil || planRequest.model == "qwen-image-2.1" && planRequest.model_variant != nil {
+            let checksInstalledStream = planRequest.residency == "streamed" &&
+                ["flux2-klein-4b", "flux2-klein-9b", "z-image-turbo"].contains(planRequest.model)
+            if queuedJob?.miniAppOrigin != nil || queuedJob?.webOrigin != nil ||
+                planRequest.model == "qwen-image-2.1" || checksInstalledStream {
                 _ = try await Task.detached { try NativeEngine.plan(planRequest, installation: installation) }.value
             } else {
                 _ = try await Task.detached { try NativeEngine.plan(planRequest) }.value

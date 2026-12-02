@@ -1,6 +1,7 @@
 #include "bridge.hpp"
 #include "platform.hpp"
 #include "sha256_fd.hpp"
+#include "../../runtime/streaming/preset_catalog.hpp"
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <vector>
@@ -138,6 +139,7 @@ NSDictionary *system_info() {
         @"abi" : @1,
         @"engine_version" : @"0.2.0-native-dev",
         @"gpu_available" : @(d != nil),
+        @"public_streaming_catalog_has_records" : @(!streaming::production_streaming_preset_catalog().records.empty()),
         @"gpu" : d.name ?: @"unavailable",
         @"optimization_profile" : @{
             @"id" : @(optimizations.id),

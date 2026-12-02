@@ -725,6 +725,11 @@ static int configure_token_reduction(h3_dit *dit, int requested,
     return 1;
 }
 
+static int int8_sequence_supported(const h3_dit *dit) {
+    return dit->sequence >= H3_INT8_MIN_SEQUENCE_ROWS &&
+        (!dit->token_reduction || dit->reduced_sequence >= H3_INT8_MIN_SEQUENCE_ROWS);
+}
+
 static int configure_first_block_cache(h3_dit *dit, char *error,
                                        size_t error_size) {
     const char *value = h3_runtime_getenv("H3_FBC_THRESHOLD");
@@ -5770,6 +5775,23 @@ static h3_dit *load_dit(const char *weight_directory,
         !configure_first_block_cache(dit, error, error_size) ||
         !configure_tea_cache(dit, error, error_size) ||
         !configure_sol_attention(dit, error, error_size)) goto failed;
+    if (dit->ssd_quantized) {
+        if (!int8_sequence_supported(dit)) {
+            fail(error, error_size,
+                 "H3 quantized SSD streaming requires at least %u packed rows throughout denoising",
+                 H3_INT8_MIN_SEQUENCE_ROWS);
+            goto failed;
+        }
+        if (!dit->fused_mlp || use_slower_bf16_mlp || use_slower_bf16_qkv ||
+            use_slower_bf16_attention_output ||
+            h3_runtime_getenv("H3_DISABLE_INT8_MLP") ||
+            h3_runtime_getenv("H3_DISABLE_INT8_QKV") ||
+            h3_runtime_getenv("H3_DISABLE_INT8_ATTENTION_OUT")) {
+            fail(error, error_size,
+                 "H3 quantized SSD cache requires the INT8 MLP, QKV, and attention-output routes");
+            goto failed;
+        }
+    }
     if (dit->first_block_cache && h3_runtime_getenv("H3_PROFILE"))
         fprintf(stderr,
                 "h3: FirstBlockCache enabled at threshold %.6g; "
@@ -5807,6 +5829,14 @@ static h3_dit *load_dit(const char *weight_directory,
         goto failed;
     }
     dit->sigmas = *sigmas;
+    dit->gpu = h3_gpu_create_with_options(
+        shader_source_path, gpu_options, error, error_size);
+    if (!dit->gpu) goto failed;
+    const int int8_kernels = h3_gpu_has_int8_mlp(dit->gpu);
+    if ((dit->ssd_quantized || use_int8_row_fc2) && !int8_kernels) {
+        fail(error, error_size, "H3 could not initialize the required Metal INT8 TensorOps kernels");
+        goto failed;
+    }
     dit->weights = h3_weight_store_open(
         dit->weight_directory, error, error_size);
     if (!dit->weights) goto failed;
@@ -5827,22 +5857,19 @@ static h3_dit *load_dit(const char *weight_directory,
     }
     if (prepare_gate_cache_identity(dit, sigmas))
         (void)configure_cached_gate_skip(dit);
-    dit->gpu = h3_gpu_create_with_options(
-        shader_source_path, gpu_options, error, error_size);
-    if (!dit->gpu) goto failed;
     dit->nax_mlp = dit->fused_mlp && h3_gpu_has_nax_mlp(dit->gpu);
     dit->int8_mlp = (!dit->ssd_streaming || dit->ssd_quantized) &&
                     dit->fused_mlp &&
                     !use_slower_bf16_mlp &&
-                    h3_gpu_has_int8_mlp(dit->gpu);
+                    int8_kernels;
     dit->int8_qkv = (!dit->ssd_streaming || dit->ssd_quantized) &&
                     !use_slower_bf16_qkv &&
-                    dit->sequence >= 128 &&
-                    h3_gpu_has_int8_mlp(dit->gpu);
+                    dit->sequence >= H3_INT8_MIN_SEQUENCE_ROWS &&
+                    int8_kernels;
     dit->int8_attention_out = (!dit->ssd_streaming || dit->ssd_quantized) &&
                               !use_slower_bf16_attention_output &&
-                              dit->sequence >= 128 &&
-                              h3_gpu_has_int8_mlp(dit->gpu);
+                              dit->sequence >= H3_INT8_MIN_SEQUENCE_ROWS &&
+                              int8_kernels;
     if (private_ane_mlp_enabled()) {
         const char *gpu_precision =
             h3_runtime_getenv("H3_PRIVATE_ANE_MLP_GPU_PRECISION");
@@ -8466,7 +8493,15 @@ int h3_dit_reprepare(h3_dit *dit,
              "resident DiT token-reduction policy changed; full reload required");
         return 0;
     }
-    if ((dit->sequence >= 128) != (request.sequence >= 128)) {
+    if (dit->ssd_quantized && !int8_sequence_supported(&request)) {
+        h3_layout_free(&request.layout);
+        fail(error, error_size,
+             "H3 quantized SSD streaming requires at least %u packed rows throughout denoising",
+             H3_INT8_MIN_SEQUENCE_ROWS);
+        return 0;
+    }
+    if ((dit->sequence >= H3_INT8_MIN_SEQUENCE_ROWS) !=
+        (request.sequence >= H3_INT8_MIN_SEQUENCE_ROWS)) {
         h3_layout_free(&request.layout);
         fail(error, error_size,
              "resident DiT crossed a sequence-dependent backend boundary");

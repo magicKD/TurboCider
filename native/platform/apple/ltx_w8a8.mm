@@ -1,4 +1,5 @@
 #include "ltx_w8a8.h"
+#include "metal_tensorops.h"
 #include "qwen21_cider_kernels_generated.hpp"
 
 #import <Foundation/Foundation.h>
@@ -31,14 +32,7 @@
 @end
 
 int ltx_w8a8_supported(void *opaque) {
-    if (@available(macOS 26.4, *)) {
-        id<MTLDevice> device = (__bridge id<MTLDevice>)opaque;
-        unsigned generation = 0;
-        // Same architecture generation gate as MLX/Cider; includes future M chips.
-        const char *name = device.architecture.name.UTF8String;
-        return name && sscanf(name, "applegpu_g%u", &generation) == 1 && generation >= 17;
-    }
-    return 0;
+    return tc_metal_int8_tensorops_available((__bridge id<MTLDevice>)opaque);
 }
 
 void *ltx_w8a8_create(void *opaque, char *error, size_t error_size) {

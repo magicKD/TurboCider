@@ -5,6 +5,7 @@
 //         Per-channel: single scale per row, no group switching overhead.
 
 #include "w8a8_primitive.h"
+#include "../../platform/apple/metal_tensorops.h"
 #include "qwen21_cider_kernels_generated.hpp"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
@@ -154,11 +155,10 @@ std::atomic<uint64_t> convrot_quantizations{0}, convrot_quantized_rows{0};
 }
 
 bool convrot_w8a8_available() {
-  // Integer TensorOps arrived in macOS 26.4 (floating NAX predates it).
-  // MLX's internal capability helper is not exported by its release dylib.
-  if (@available(macOS 26.4, *))
-    return metal::device(Device::gpu).get_architecture_gen() >= 17;
-  return false;
+  // MLX_METAL_GPU_ARCH changes kernel selection. Probe the physical Metal GPU.
+  static const bool available =
+      tc_metal_int8_tensorops_available(MTLCreateSystemDefaultDevice());
+  return available;
 }
 ConvrotW8A8Stats convrot_w8a8_stats() {
   return {convrot_projections.load(std::memory_order_relaxed),

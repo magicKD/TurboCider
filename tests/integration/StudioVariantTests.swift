@@ -24,31 +24,53 @@ import Foundation
         }
         let bf16 = try installation("bf16", filename: "z_image_turbo_bf16.safetensors")
         let int8 = try installation("int8", filename: "z_image_turbo_int8_convrot.safetensors")
-        let int8Streaming = AccelerationDiscovery.optimizationEnabled("z_image_int8_streaming")
         var migrated = StudioDraft()
         migrated.modelID = "z-image-turbo"
         migrated.modelPaths["z-image-turbo"] = int8.path
         migrated.residency = "streamed"
         migrated.prompt = "keep this prompt"
-        try check(migrated.normalizeZImageResidency(systemJSON: "{}") && migrated.residency == "resident" &&
-                  migrated.prompt == "keep this prompt", "Draft moved to an unsupported device did not restore resident loading")
+        try check(!migrated.normalizeZImageResidency() && migrated.residency == "streamed" &&
+                  migrated.prompt == "keep this prompt", "Moving a ConvRot draft lost its GPU streaming settings")
+        let m5Base = #"{"physical_memory_bytes":17179869184,"optimization_profile":{"z_image_int8_streaming":true,"z_image_suffix_streaming":false}}"#
+        try check(migrated.zImageStreamingBudgets(systemJSON: m5Base) == [0, 6, 8],
+                  "M5 16 GiB ConvRot should retain its qualified budgets")
         migrated.modelPaths["z-image-turbo"] = bf16.path
         migrated.residency = "streamed"
-        try check(!migrated.normalizeZImageResidency(systemJSON: "{}") && migrated.residency == "streamed",
+        try check(!migrated.normalizeZImageResidency() && migrated.residency == "streamed",
                   "Draft normalization disabled legacy BF16 streaming")
-        for systemJSON in ["{}", #"{"optimization_profile":{"id":"legacy","z_image_int8_streaming":false}}"#,
-                           #"{"optimization_profile":{"id":"m5pro24-v1","z_image_suffix_streaming":true}}"#] {
-            try check(ZImageInstallation.requiresResident(variantID: "int8-convrot", systemJSON: systemJSON),
-                      "INT8 streaming was enabled without the native feature flag")
-            try check(!ZImageInstallation.requiresResident(variantID: "bf16", systemJSON: systemJSON),
-                      "Device restriction removed legacy BF16 GPU streaming")
+        try check(migrated.zImageStreamingBudgets(systemJSON: m5Base) == [0, 6, 8, 10, 12],
+                  "M5 16 GiB incorrectly applies ConvRot budget limits to BF16")
+        try check(migrated.zImageStreamingBudgets(systemJSON: #"{"physical_memory_bytes":8589934592}"#) == [0],
+                  "8 GiB host offered manual budgets without room for macOS")
+        var basic = StudioDraft()
+        basic.applyLowMemoryLoadingDefault(physicalMemory: 16 << 30)
+        try check(basic.residency == "streamed" && basic.width == 512,
+                  "A 16 GiB FLUX starter did not switch to streaming")
+        try check(StudioDraft.prefersCompactStarter(physicalMemory: 8 << 30) &&
+                  !StudioDraft.prefersCompactStarter(physicalMemory: 16 << 30) &&
+                  StudioDraft.compactStarterSide(physicalMemory: 8 << 30) == 384 &&
+                  StudioDraft.compactStarterSide(physicalMemory: 12 << 30) == 512,
+                  "The starter policy did not distinguish the minimum FLUX and compact routes")
+        var flux = basic
+        flux.operation = "image.transform"
+        flux.prompt = "use this source image"
+        flux.modelPaths[flux.modelID] = root.path
+        let input = root.appendingPathComponent("source.png")
+        try Data("readable image fixture".utf8).write(to: input)
+        let asset = StudioAsset(path: input.path, name: input.lastPathComponent, width: 512, height: 512)
+        flux.assets = [asset]; flux.initImageID = asset.id
+        for strength in [0.0, 0.75, 1.0] {
+            flux.strength = strength
+            let request = try flux.request(output: root.appendingPathComponent("flux-transform.png"))
+            try check(request.residency == "streamed" && request.operation == "image.transform" &&
+                      request.inputs?.count == 1 && request.inputs?.first?.role == "init_image" &&
+                      request.inputs?.first?.strength == strength, "FLUX transform lost streaming or source strength")
         }
-        try check(!ZImageInstallation.requiresResident(variantID: "int8-convrot",
-            systemJSON: #"{"optimization_profile":{"id":"m5pro24-v1","z_image_int8_streaming":true}}"#),
-                  "Measured device did not expose INT8 streaming")
-        try check(!ZImageInstallation.requiresResident(variantID: "int8-convrot",
-            systemJSON: #"{"optimization_profile":{"id":"m5-16-z-int8-gpu-stream-v1","z_image_int8_streaming":true,"z_image_suffix_streaming":false}}"#),
-                  "M5 16 GiB GPU streaming was hidden in the App")
+        flux.acceleration = StudioAcceleration(policy: "gpu", compileGPU: true)
+        do {
+            _ = try flux.request(output: root.appendingPathComponent("flux-transform.png"))
+            throw NativeFailure(message: "FLUX transform streamed with compiled blocks")
+        } catch { try check(error.localizedDescription.contains("GPU 编译"), "FLUX transform gave an unrelated compilation error") }
         let alias = root.appendingPathComponent("current-int8")
         try fm.createSymbolicLink(at: alias, withDestinationURL: URL(fileURLWithPath: int8.path))
         var other = bf16; other.modelID = "flux2-klein-4b"; other.path = root.appendingPathComponent("flux").path
@@ -91,8 +113,8 @@ import Foundation
         studio.draft.loras = [StudioLoRA(path: "/test/adapter.safetensors", strength: 0.5)]
         studio.draft.acceleration = StudioAcceleration(policy: "gpu_ane", manifest: bf16Manifest)
         studio.selectInstallation(modelID: "z-image-turbo", path: int8.path)
-        try check(studio.draft.modelPath == int8.path && studio.draft.residency == (int8Streaming ? "streamed" : "resident"),
-                  "INT8 residency did not follow native hardware support")
+        try check(studio.draft.modelPath == int8.path && studio.draft.residency == "streamed",
+                  "Changing weights lost ordinary GPU stream support")
         try check(studio.draft.prompt == "preserve this prompt" && studio.draft.steps == 8 && studio.draft.width == 768 && studio.draft.height == 512 && studio.draft.seedText == "123" && !studio.draft.randomSeed, "Version switching reset generation parameters")
         try check(studio.draft.loras.count == 1 && studio.draft.loras[0].strength == 0.5, "Version switching lost LoRA settings")
         try check(studio.draft.usesANE && studio.draft.acceleration?.manifest.isEmpty == true && studio.draft.acceleration?.knownManifests?.contains(bf16Manifest) == true, "Version switching reused the previous checkpoint's selected partition")
@@ -114,24 +136,18 @@ import Foundation
         studio.draft.streaming.userSelected = true
         try check(!studio.draft.publicStreamingModel && !studio.draft.usesPublicStreaming,
                   "Unsupported public INT8 tier hid the GPU residency picker")
+        try check(studio.selectedStreamingTargetIssue?.contains("不支持") == true,
+                  "Current installation did not report its stale calibration selection")
+        do {
+            _ = try studio.draft.publicStreamingRequest(output: root.appendingPathComponent("streamed.png"))
+            throw NativeFailure(message: "Unsupported calibration choice silently fell back to ordinary streaming")
+        } catch { try check(error.localizedDescription.contains("公共校准"), "Unsupported tier gave the wrong error") }
         studio.setZImageResidency("streamed")
         try check(studio.draft.streaming.selection == .off,
                   "Selecting INT8 GPU streaming retained a stale public tier")
-        if int8Streaming {
-            if !AccelerationDiscovery.optimizationEnabled("z_image_suffix_streaming") {
-                try check(studio.draft.zImageStreamingBudgetGiB == 8,
-                          "M5 INT8 streaming did not choose the supported default budget")
-            }
-            let pair = try studio.draft.publicStreamingRequest(output: root.appendingPathComponent("streamed.png"))
-            try check(pair.v2 == nil, "INT8 GPU streaming was incorrectly sent to the public BF16 selector")
-            let streamed = pair.legacy
-            try check(streamed.residency == "streamed", "INT8 streaming request was not preserved")
-        } else {
-            do {
-                _ = try studio.draft.request(output: root.appendingPathComponent("streamed.png"))
-                throw NativeFailure(message: "Unsupported device accepted INT8 streaming")
-            } catch { try check(error.localizedDescription.contains("Apple M5 Pro"), "Wrong INT8 device restriction") }
-        }
+        let pair = try studio.draft.publicStreamingRequest(output: root.appendingPathComponent("streamed.png"))
+        try check(pair.v2 == nil, "INT8 GPU streaming was incorrectly sent to the public BF16 selector")
+        try check(pair.legacy.residency == "streamed", "INT8 streaming request was not preserved")
         let nvfp4 = try installation("nvfp4", filename: "z_image_turbo_nvfp4.safetensors")
         var unsupported = studio.draft
         unsupported.modelPaths["z-image-turbo"] = nvfp4.path
@@ -160,7 +176,10 @@ import Foundation
         studio.draft.prompt = "preserve Qwen prompt"
         studio.draft.steps = 40; studio.draft.promptEnhance = true
         studio.draft.residency = "component_staged"; studio.draft.qwen21DiTCache = "conservative"
-        studio.draft.loras = [StudioLoRA(path: "/test/base-adapter.safetensors")]
+        let baseAdapter = LibraryLoRA(id: "qwen-base-only", modelID: Qwen21Installation.modelID,
+            path: "/test/base-adapter.safetensors", name: "Qwen base only",
+            targets: [.init(modelID: Qwen21Installation.modelID, variants: [Qwen21Installation.modelID], weightFormats: ["bf16"])])
+        studio.draft.loras = [StudioLoRA(path: baseAdapter.path, registration: baseAdapter)]
         studio.draft.acceleration = StudioAcceleration(policy: "gpu_ane", manifest: "/test/base.json")
         let turboInstall = LibraryInstallation(id: "turbo", modelID: "qwen-image-2.1", name: "Turbo INT8",
             path: qwen.path, managed: true, components: [:], createdAt: Date())
@@ -284,13 +303,70 @@ import Foundation
         ltxDraft.width = 704; ltxDraft.height = 448; ltxDraft.frames = 97; ltxDraft.steps = 11; ltxDraft.fps = 24
         ltxDraft.modelPaths[ltxDraft.modelID] = root.path; ltxDraft.prompt = "keep LTX prompt"
         ltxDraft.residency = "streamed"
-        let ltxStreamedRequest = try ltxDraft.request(output: root.appendingPathComponent("ltx.mp4"))
+        func ltxSystem(_ gib: UInt64) -> String {
+            "{\"physical_memory_bytes\":\(gib << 30)}"
+        }
+        let ltxDescriptor = StudioModel.catalog().first { $0.id == ltxDraft.modelID }!
+        let ltxDefaults: [(UInt64, Int, Int)] = [(12, 8, 49), (14, 9, 49), (16, 10, 49), (24, 12, 97)]
+        for (physical, budget, frames) in ltxDefaults {
+            var fresh = ltxDraft
+            fresh.applyModelDefaults(ltxDescriptor, physicalMemory: physical << 30)
+            let request = try fresh.request(output: root.appendingPathComponent("ltx-adaptive.mp4"),
+                                            systemJSON: ltxSystem(physical))
+            try check(request.width == 512 && request.height == 512 && request.frames == frames &&
+                      request.memory_budget_bytes == UInt64(budget) << 30,
+                      "LTX device-specific defaults or sampling budget did not reach the request")
+            _ = try NativeEngine.plan(request)
+        }
+        let ltxStreamedRequest = try ltxDraft.request(output: root.appendingPathComponent("ltx.mp4"),
+                                                     systemJSON: ltxSystem(24))
         try check(ltxStreamedRequest.memory_budget_bytes == UInt64(12) << 30 &&
                   ltxStreamedRequest.residency == "streamed" && ltxStreamedRequest.prompt == "keep LTX prompt" && LTXWorker.accepts(ltxStreamedRequest),
                   "App LTX budget or isolated-worker routing missing")
+        var legacy = ltxDraft
+        legacy.width = 512; legacy.height = 512
+        let kept = try legacy.request(output: root.appendingPathComponent("ltx-legacy.mp4"),
+                                      systemJSON: ltxSystem(12))
+        try check(kept.frames == 97 && kept.memory_budget_bytes == UInt64(8) << 30,
+                  "Applying the sampling budget must preserve explicit geometry in existing drafts")
+        for (physical, width, height, expected) in [(UInt64(8), 512, 512, "额外空间"), (UInt64(12), 1280, 704, "采样预算不足")] {
+            var unsupported = legacy
+            unsupported.width = width; unsupported.height = height
+            do {
+                _ = try unsupported.request(output: root.appendingPathComponent("ltx-invalid.mp4"),
+                                            systemJSON: ltxSystem(physical))
+                throw NativeFailure(message: "LTX accepted an impossible sampling budget")
+            } catch {
+                try check(error.localizedDescription.contains(expected), "LTX did not explain the sampling budget conflict")
+            }
+        }
+        var mlx = legacy
+        mlx.ltxBackend = "cpp_mlx"; mlx.ltxFastAV = true; mlx.ltxVideoAttentionBatch = true
+        let mlxRequest = try mlx.request(output: root.appendingPathComponent("ltx-mlx.mp4"),
+                                         systemJSON: ltxSystem(24))
+        try check(mlxRequest.ltx_fast_av == false && mlxRequest.ltx_video_attention_batch == false &&
+                    mlx.ltxFastAV && mlx.ltxVideoAttentionBatch,
+                  "GPU C/Metal scheduling controls leaked into the C++/MLX request")
+        for (fast, batch) in [(false, false), (true, true)] {
+            var publicLTX = legacy
+            publicLTX.streaming.selection = .tier8
+            publicLTX.ltxFastAV = fast; publicLTX.ltxVideoAttentionBatch = batch
+            for validate in [
+                { _ = try publicLTX.streamingQueryRequest() },
+                { try publicLTX.validate(model: ltxDescriptor, systemJSON: ltxSystem(24)) }
+            ] {
+                do {
+                    try validate()
+                    throw NativeFailure(message: "LTX public route accepted unsupported scheduling")
+                } catch {
+                    try check(error.localizedDescription.contains("快速 A/V"), "LTX public scheduling conflict went unnoticed")
+                }
+            }
+        }
         ltxDraft.audio = true
-        try ltxDraft.validate()
-        let ltxAVRequest = try ltxDraft.request(output: root.appendingPathComponent("ltx-av.mp4"))
+        try ltxDraft.validate(model: ltxDescriptor, systemJSON: ltxSystem(24))
+        let ltxAVRequest = try ltxDraft.request(output: root.appendingPathComponent("ltx-av.mp4"),
+                                               systemJSON: ltxSystem(24))
         try check(ltxAVRequest.audio == true && ltxAVRequest.residency == "streamed" &&
                   ltxAVRequest.memory_budget_bytes == UInt64(12) << 30 && LTXWorker.accepts(ltxAVRequest),
                   "App LTX streamed audio/video request was blocked or lost audio")
@@ -305,8 +381,9 @@ import Foundation
             ltxDraft.audio = audio
             // Restored drafts must work as well as freshly selected workflows.
             let restored = try JSONDecoder().decode(StudioDraft.self, from: JSONEncoder().encode(ltxDraft))
-            try restored.validate()
-            let request = try restored.request(output: root.appendingPathComponent("ltx-image.mp4"))
+            try restored.validate(model: ltxDescriptor, systemJSON: ltxSystem(24))
+            let request = try restored.request(output: root.appendingPathComponent("ltx-image.mp4"),
+                                               systemJSON: ltxSystem(24))
             try check(request.operation == "video.image" && request.audio == audio &&
                       request.residency == "streamed" && request.memory_budget_bytes == UInt64(12) << 30 &&
                       request.inputs?.count == 1 && request.inputs?.first?.role == "first_frame" &&

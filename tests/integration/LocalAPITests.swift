@@ -71,6 +71,21 @@ import Foundation
                                      rpcTransport: { try await transport.send($0) }, httpPort: 0)
         defer { api.terminateNow() }
         func check(_ ok: Bool, _ text: String) throws { if !ok { throw NativeFailure(message: text) } }
+        let turbo = root.appendingPathComponent("turbo-plan")
+        for relative in ["diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+                         "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+                         "vae/qwen_image_2.1_vae_bf16.safetensors", "processor/tokenizer.json"] {
+            let file = turbo.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0]).write(to: file)
+        }
+        let plan = try await LocalAPIQueue(store: store).call(["action": "plan", "model_path": turbo.path,
+            "request": ["model": "qwen-image-2.1", "prompt": "fixture", "residency": "streamed",
+                "allow_approximation": true, "output": root.appendingPathComponent("turbo-fixture.png").path,
+                "width": 512, "height": 512, "steps": 8, "seed": 31, "fps": 24]])
+        try check(plan["model_variant"] as? String == "qwen-image-2.1-turbo" &&
+                  plan["steps"] as? Int == 8 && plan["seed"] as? Int == 31 && plan["fps"] as? Int == 24,
+                  "Installed HTTP plan lost resolved request metadata")
         func wait(_ text: String, until condition: () -> Bool) async throws {
             for _ in 0..<500 {
                 if condition() { return }

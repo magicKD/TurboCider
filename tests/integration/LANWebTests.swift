@@ -210,6 +210,24 @@ import UniformTypeIdentifiers
         try check(apiOnLAN.status == 404, "Programmatic API exposed on Web listener")
         let (phone, phoneID) = try await pair(web, at: url, name: "Phone")
         let (tablet, tabletID) = try await pair(web, at: url, name: "Tablet")
+        if !NativeEngine.publicStreamingCatalogHasRecords {
+            let weights = root.appendingPathComponent("planning-z/split_files/diffusion_models/z_image_turbo_bf16.safetensors")
+            try FileManager.default.createDirectory(at: weights.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([0]).write(to: weights)
+            let z = try LibraryStore().register(modelID: "z-image-turbo", path: root.appendingPathComponent("planning-z"))
+            let catalog = try await fetch(url, "/api/studio/catalog", cookie: phone).object()
+            let models = catalog["models"] as? [[String: Any]]
+            let installations = models?.first(where: { $0["id"] as? String == z.modelID })?["installations"] as? [[String: Any]]
+            let selected = installations?.first { $0["id"] as? String == z.id }
+            try check(selected?["publicStreaming"] as? Bool == false && selected?["publicStreamingMessage"] != nil,
+                      "An empty native catalog advertised public tiers for an eligible install")
+            let submit = try await fetch(url, "/api/studio/submit", json: [
+                "requestID": UUID().uuidString, "installation": z.id, "operation": "image.generate",
+                "prompt": "A blue cup", "streaming": "tier8"
+            ], cookie: phone)
+            try check(submit.status == 400 && submit.text().contains("没有可选的公共校准内存档位"),
+                      "An empty native catalog queued an unavailable tier or lost its recovery message")
+        }
         let staleCacheDirectory = root.appendingPathComponent("moved-diagnostics")
         let diagnosticsRegistry = root.appendingPathComponent("diagnostic-directories.json")
         try Data([23]).write(to: staleCacheDirectory)
@@ -547,6 +565,27 @@ import UniformTypeIdentifiers
         let foreignRemoval = try await fetch(url, "/api/studio/remove-upload", json: ["id": media], cookie: phone)
         try check(protectedRemoval.status == 409 && foreignRemoval.status == 404,
                   "A browser could remove another workspace's asset or a retained task input")
+        for residency in ["component_staged", "streamed", "resident"] {
+            var selected = request
+            selected["requestID"] = UUID().uuidString
+            selected["width"] = 128; selected["height"] = 128
+            selected["residency"] = residency
+            if residency == "resident" { selected.removeValue(forKey: "qwenReference") }
+            let submitted = try await fetch(url, "/api/studio/submit", json: selected, cookie: guest)
+            guard submitted.status == 201, let id = storeJobPayload(submitted.data) else {
+                throw Check("Explicit browser residency \(residency): \(submitted.text())")
+            }
+            let planned = try await fetch(url, "/api/studio/reuse", json: ["id": id], cookie: guest).object()
+            try check(planned["residency"] as? String == residency &&
+                      planned["qwenReference"] as? String == (residency == "resident" ? "standard" : "budget"),
+                      "Web changed the selected Turbo edit residency or reference budget")
+        }
+        var tooLarge = request
+        tooLarge["requestID"] = UUID().uuidString
+        tooLarge["residency"] = "streamed"; tooLarge["width"] = 640; tooLarge["height"] = 640
+        let rejectedStreamedCanvas = try await fetch(url, "/api/studio/submit", json: tooLarge, cookie: guest)
+        try check(rejectedStreamedCanvas.status == 400 && rejectedStreamedCanvas.text().contains("393216"),
+                  "Web accepted an oversized explicitly streamed Turbo edit")
         print("Web queue fixture: \(ownReply.data.count) bytes of task history, \(summaryReply.data.count) bytes of queue status")
 
         let forbidden = try await fetch(url, "/api/studio/host", json: ["action": "refresh"], cookie: guest)

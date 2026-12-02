@@ -21,7 +21,17 @@ ModelModule wan_module() {
             require(r.frames >= 5 && r.frames <= 81 && r.frames % 4 == 1, "Wan requires frames=4n+1 in 5...81");
             require(r.fps == 16, "Wan requires 16 fps");
             require(r.steps == 3, "Wan QAD requires three steps");
-            require(r.residency == "resident", "Wan requires resident execution");
+            require(r.residency == "resident" || r.residency == "streamed",
+                    "Wan supports resident or streamed execution");
+            require(!r.streaming.active() && !(r.streaming_selector && r.streaming_selector->active()),
+                    "Wan block streaming is selected with residency=streamed");
+            if (r.residency == "streamed") {
+                require(r.execution == "gpu" && !r.compile_gpu && r.ane_manifest.empty() &&
+                            r.encoder_ane_manifest.empty() && r.loras.empty(),
+                        "Wan streamed residency requires eager GPU execution without ANE or LoRA");
+                require(!r.memory_constrained.enabled,
+                        "Wan block streaming does not provide a whole-request memory limit");
+            }
             require(r.loras.size() <= 1, "Wan supports one transformer LoRA");
             if (!r.loras.empty()) {
                 require(r.loras.front().role == "transformer",
@@ -61,7 +71,9 @@ ModelModule wan_module() {
                 "full-video quality parity and hardware performance medians remain pending",
                 "requires offline-converted vae/taew2_1.safetensors in the model package",
                 "LoRA requires a separately merged and provenance-verified checkpoint",
-                "premerged LoRA currently runs on GPU only"
+                "premerged LoRA currently runs on GPU only",
+                "streamed DiT residency is an eager GPU candidate without ANE or LoRA",
+                "streamed DiT does not bound the UMT5 or video decoder working set"
             };
             return d;
         }

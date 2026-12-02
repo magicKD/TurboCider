@@ -8,20 +8,28 @@ struct Qwen21ReferenceEncodingSettings: View {
     let draft: StudioDraft
     var locked = false
     var accessibilityPrefix = "qwen21"
+    var showsSharedBudget = false
     let setSize: (Int) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("模型参考编码").font(.caption.weight(.semibold))
-            Picker("编码尺度", selection: Binding(get: { draft.qwen21ReferenceSize }, set: setSize)) {
+            Picker("编码尺度", selection: Binding(get: {
+                showsSharedBudget && draft.usesQwen21SharedReferenceBudget ? 0 : draft.qwen21ReferenceSize
+            }, set: setSize)) {
                 Text("标准 1024").tag(1024)
                 Text("快速 512（预览）").tag(512).disabled(draft.qwen21FastReferenceUnavailableReason != nil)
+                if showsSharedBudget { Text("共享 512² 像素预算").tag(0) }
                 if ![1024, 512].contains(draft.qwen21ReferenceSize) {
                     Text("未支持 \(draft.qwen21ReferenceSize)").tag(draft.qwen21ReferenceSize).disabled(true)
                 }
             }.labelsHidden().disabled(locked).accessibilityIdentifier(accessibilityPrefix + "ReferenceEncoding")
             Text("按模型比例编码，与输入文件尺寸独立。快速 512 是近似预览，可能丢失参考细节；精细脸部、文字建议标准 1024。")
                 .font(.caption2).foregroundStyle(.secondary)
+            if showsSharedBudget && draft.usesQwen21SharedReferenceBudget {
+                Text("所有参考图共用 \(draft.qwen21ReferencePixelBudget ?? StudioDraft.qwen21DefaultSharedReferenceBudget) 像素，保留各图比例。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             if let issue = draft.qwen21ReferenceSizeIssue {
                 Text(issue).font(.caption2).foregroundStyle(.orange).textSelection(.enabled)
                     .accessibilityIdentifier(accessibilityPrefix + "ReferenceEncodingIssue")

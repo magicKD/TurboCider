@@ -7,6 +7,7 @@
 #include "h3_metal.h"
 #include "h3_multimodal.h"
 #include "h3_safetensors.h"
+#include "h3_streaming_policy.h"
 #include "h3_text_encoder.h"
 #include "h3_taeh3.h"
 #include "h3_tokenizer.h"
@@ -366,7 +367,7 @@ static char *h3_resident_key(const char *dit_path, const char *dit_index,
         "H3_DISABLE_FUSED_PATCH_CAST", "H3_DISABLE_FUSED_PATCH_PACK",
         "H3_SCALAR_PATCH", "H3_DISABLE_FUSED_FINAL_SLICE",
         "H3_DISABLE_FUSED_FINAL_HEAD", "H3_ZERO_COPY_WEIGHTS",
-        "H3_NAX", "H3_NAX_FORCE", "H3_DISABLE_INT8_MLP",
+        "H3_NAX", "H3_DISABLE_INT8_MLP",
         "H3_DISABLE_INT8_QKV", "H3_DISABLE_INT8_ATTENTION_OUT",
         "H3_INT8_KEEP_BF16_MLP", "H3_INT8_KEEP_BF16_QKV",
         "H3_INT8_KEEP_BF16_ATTENTION_OUT", "H3_INT8_MLP_STAGE"
@@ -971,8 +972,8 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "BF16 SSD streaming cannot be combined with int8 row FC2");
         return 0;
     }
-    if (params->ssd_quantized_cache_directory && !h3_device(ctx)->metal4) {
-        h3_set_error(ctx, "H3 quantized SSD streaming requires an M5-class Metal 4 GPU");
+    if (params->ssd_quantized_cache_directory && !h3_metal_int8_tensorops_available()) {
+        h3_set_error(ctx, "H3 quantized SSD streaming requires Metal INT8 TensorOps and macOS 26.4+");
         return 0;
     }
     if (params->exact_streaming != 0 && params->exact_streaming != 1) {
@@ -1035,8 +1036,8 @@ static int h3_valid_params(h3_ctx *ctx, const h3_params *params) {
         h3_set_error(ctx, "int8 row FC2 cannot be combined with the BF16 MLP");
         return 0;
     }
-    if (params->use_int8_row_fc2 && !h3_device(ctx)->metal4) {
-        h3_set_error(ctx, "int8 row FC2 requires an M5-class Metal 4 GPU");
+    if (params->use_int8_row_fc2 && !h3_metal_int8_tensorops_available()) {
+        h3_set_error(ctx, "int8 row FC2 requires Metal INT8 TensorOps and macOS 26.4+");
         return 0;
     }
     if (params->preview_denoise != 0 && params->preview_denoise != 1) {
@@ -1593,6 +1594,11 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     memset(&text, 0, sizeof(text));
     h3_layout layout;
     memset(&layout, 0, sizeof(layout));
+    h3_layout_spec layout_spec = {
+        .latent_t = temporal.video_t, .latent_h = latent_h, .latent_w = latent_w,
+        .audio_t = temporal.audio_t, .frame_count = temporal.frame_count,
+        .keyframes = keyframes
+    };
     h3_sigma_schedule sigmas;
     memset(&sigmas, 0, sizeof(sigmas));
     h3_parallel_prepare parallel_prepare;
@@ -2213,6 +2219,19 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }
+        if (params->ssd_quantized_cache_directory && !ref2va) {
+            layout_spec.text_len = (int)token_count;
+            layout_spec.keyframe_count = keyframe_count;
+            if (!h3_layout_build(&layout_spec, &layout, detail, sizeof(detail))) {
+                h3_set_error(ctx, "%s", detail);
+                goto cleanup;
+            }
+            if (layout.seq_len < H3_INT8_MIN_SEQUENCE_ROWS) {
+                h3_set_error(ctx, "H3 quantized SSD streaming requires at least %u packed rows (got %zu)",
+                             H3_INT8_MIN_SEQUENCE_ROWS, layout.seq_len);
+                goto cleanup;
+            }
+        }
         h3_progress_emit(&progress, "text encoder", 0, 50);
         if (!h3_text_encode_bf16_with_options(
                 text_path, "h3_shaders.metal", params->gpu_options,
@@ -2245,13 +2264,19 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     }
     if (progress.cancelled) goto cleanup;
 
-    h3_layout_spec spec = {(int)text.tokens, temporal.video_t, latent_h,
-                           latent_w, temporal.audio_t, temporal.frame_count,
-                           keyframes, keyframe_count,
-                           layout_references,
-                           ref2va ? params->reference_count : 0};
-    if (!h3_layout_build(&spec, &layout, detail, sizeof(detail))) {
-        h3_set_error(ctx, "%s", detail);
+    if (!layout.seq_len) {
+        layout_spec.text_len = (int)text.tokens;
+        layout_spec.keyframe_count = keyframe_count;
+        layout_spec.references = layout_references;
+        layout_spec.reference_count = ref2va ? params->reference_count : 0;
+        if (!h3_layout_build(&layout_spec, &layout, detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+    }
+    if (params->ssd_quantized_cache_directory && layout.seq_len < H3_INT8_MIN_SEQUENCE_ROWS) {
+        h3_set_error(ctx, "H3 quantized SSD streaming requires at least %u packed rows (got %zu)",
+                     H3_INT8_MIN_SEQUENCE_ROWS, layout.seq_len);
         goto cleanup;
     }
     if (ctx->cache_enabled && ctx->dit && ctx->dit_key &&

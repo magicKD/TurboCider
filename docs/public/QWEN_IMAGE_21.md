@@ -95,15 +95,20 @@ reads one layer at a time. For profiling, set
 report actual reference pixels, KV mode, bytes and layer reads. Legacy sizing
 remains available through `qwen21_reference_size`.
 
+In the desktop editor, choose **流式加载** to use the shared reference pixel
+budget with a ConvRot installation. Choose **分阶段释放** to keep that budget
+for larger canvases or LoRA. **常驻** uses the standard reference scale by
+default. LAN Web honors an explicit loading mode. Its Turbo edit default uses
+streamed weights when the installation and canvas qualify and no LoRA is active.
+
 The ordinary non-streamed GPU route uses the authored eight-step schedule
 and accepts up to ten ordered reference images at the request layer. An
 installation-specific preflight checks the actual weights and available
-physical-memory budget. The native editor's standard reference route selects
-`component_staged`, including for restored drafts and reused history.
-Encoder weights are released before DiT preparation; DiT weights are released
-before final VAE decoding. The encoder and checkpoint guards admit this route.
-The text-only streamed weight-cache setting is retained in the draft for later
-text generation but is omitted from staged editing requests.
+physical-memory budget. The native editor defaults ConvRot editing to
+`component_staged` and restores the saved loading mode with the draft or job.
+With staged loading, the encoder weights are released before DiT preparation.
+DiT weights are released before final VAE decoding.
+The streamed weight-cache setting applies to streamed generation and editing.
 
 On M5 Pro with MLX's default NAX/TF32 settings, full rank-32 LoRA corrections
 for eligible wide ConvRot `gate_up` projections use the fused B Metal kernel by

@@ -614,35 +614,38 @@ struct StudioBehaviorTests {
         let h3 = try studio.draft.request(output: root.appendingPathComponent("h3.mp4"))
         try check(h3.inputs?.map(\.role) == ["first_frame", "last_frame"], "H3 keyframe roles were not mapped")
         studio.selectModel("ltx-2.5-distilled")
+        let ltxSystem = #"{"physical_memory_bytes":25769803776}"#
+        let ltxDescriptor = studio.models.first { $0.id == "ltx-2.5-distilled" }!
+        let expectedLTXFrames = (12...16).contains(ProcessInfo.processInfo.physicalMemory >> 30) ? 49 : 97
         try check(studio.draft.operation == "video.generate", "LTX did not select its public executor operation")
-        let ltxText = try studio.draft.request(output: root.appendingPathComponent("ltx-text.mp4"))
+        let ltxText = try studio.draft.request(output: root.appendingPathComponent("ltx-text.mp4"), systemJSON: ltxSystem)
         try check(ltxText.execution == "gpu" && ltxText.allow_approximation != true &&
                     LTXWorker.accepts(ltxText), "LTX must default to exact GPU in a disposable worker")
         studio.changeOperation("video.image")
         try check(studio.draft.operation == "video.image", "LTX I2V operation was not selectable")
-        let ltx = try studio.draft.request(output: root.appendingPathComponent("ltx.mp4"))
-        try check(ltx.width == 512 && ltx.height == 512 && ltx.frames == 97 &&
+        let ltx = try studio.draft.request(output: root.appendingPathComponent("ltx.mp4"), systemJSON: ltxSystem)
+        try check(ltx.width == 512 && ltx.height == 512 && ltx.frames == expectedLTXFrames &&
                     ltx.steps == 11 && ltx.inputs?.map(\.role) == ["first_frame"],
                   "LTX descriptor defaults or public image-to-video mapping changed")
         studio.draft.residency = "streamed"
-        try studio.draft.validate()
+        try studio.draft.validate(model: ltxDescriptor, systemJSON: ltxSystem)
         studio.draft.residency = "component_staged"
         try check(LTXWorker.accepts(ltx), "LTX I2V must also use the disposable worker")
         studio.draft.audio = true
         let ltxAV = try studio.draft.request(
-            output: root.appendingPathComponent("ltx-ax-audio.mp4"))
+            output: root.appendingPathComponent("ltx-ax-audio.mp4"), systemJSON: ltxSystem)
         try check(ltxAV.audio == true && ltxAV.inputs?.map(\.role) == ["first_frame"],
                   "LTX image-to-video audio request was not forwarded")
         studio.draft.ltxBackend = "c_metal"
         studio.draft.ltxVideoAttentionBatch = true
         let ltxExactBatch = try studio.draft.request(
-            output: root.appendingPathComponent("ltx-exact-batch.mp4"))
+            output: root.appendingPathComponent("ltx-exact-batch.mp4"), systemJSON: ltxSystem)
         try check(ltxExactBatch.ltx_video_attention_batch == true &&
                     ltxExactBatch.allow_approximation != true,
                   "LTX exact Video attention batch was not forwarded")
         studio.draft.ltxAccelerationMode = "fast_approx"
         let ltxFast = try studio.draft.request(
-            output: root.appendingPathComponent("ltx-fast-approx.mp4"))
+            output: root.appendingPathComponent("ltx-fast-approx.mp4"), systemJSON: ltxSystem)
         try check(ltxFast.allow_approximation == true &&
                     ltxFast.ltx_sol_stage2 == true &&
                     ltxFast.ltx_sol_tau == 1.0 &&
@@ -652,7 +655,6 @@ struct StudioBehaviorTests {
                     ltxFast.ltx_video_attention_batch == false &&
                     ltxFast.inputs?.map(\.role) == ["first_frame"],
                   "LTX optional Sol/text-pruned I2V mode was not forwarded")
-        let ltxDescriptor = studio.models.first { $0.id == "ltx-2.5-distilled" }!
         for backend in ["auto", "c_metal"] {
             for mode in ["sol", "fast_approx"] {
                 var bounded = studio.draft

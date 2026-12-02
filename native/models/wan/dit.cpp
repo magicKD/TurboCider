@@ -145,11 +145,20 @@ Tensor DiT::forward(const Tensor &latent, const Tensor &text, const Tensor &time
     for (int index = 0; index < weights_.config().layers; ++index) {
         checkpoint(cancelled);
         event("wan_dit_block", index, weights_.config().layers);
-        x = block(x, conditioning[2], conditioning[1], cosine, sine, index);
-        mx::eval(x);
+        weights_.begin_block(index, cancelled);
+        try {
+            x = block(x, conditioning[2], conditioning[1], cosine, sine, index);
+            // eval waits for the block output before the active weights can be evicted.
+            mx::eval(x);
+        } catch (...) {
+            weights_.end_block();
+            throw;
+        }
+        weights_.end_block();
     }
     auto y = output(x, conditioning[0], latent.shape());
     mx::eval(y);
+    weights_.validate_stream_source();
     checkpoint(cancelled);
     event("wan_dit_block", weights_.config().layers, weights_.config().layers);
     return y;
@@ -158,6 +167,7 @@ Tensor DiT::forward(const Tensor &latent, const Tensor &text, const Tensor &time
 Tensor DiT::forward_hybrid(const Tensor &latent, const Tensor &text, const Tensor &timestep,
                            const Tensor &cosine, const Tensor &sine, const SplitFFN &ffn,
                            const Event &event, std::atomic<bool> &cancelled) const {
+    require(!weights_.streamed(), "Wan block streaming does not support hybrid FFN execution");
     require(bool(ffn), "Wan hybrid FFN callback missing");
     checkpoint(cancelled);
     auto x = patch_embed(latent);
@@ -181,6 +191,7 @@ Tensor DiT::forward_hybrid(const Tensor &latent, const Tensor &text, const Tenso
 Tensor DiT::forward_compiled(const Tensor &latent, const Tensor &text, const Tensor &timestep,
                              const Tensor &cosine, const Tensor &sine,
                              const Event &event, std::atomic<bool> &cancelled) {
+    require(!weights_.streamed(), "Wan block streaming does not support whole-DiT compilation");
     checkpoint(cancelled);
     std::vector<Tensor> inputs{latent, text, timestep, cosine, sine};
     std::vector<mx::Shape> signature;

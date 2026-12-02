@@ -33,9 +33,10 @@ project dependency environment and native build; it is broader than the quick
 repository check below. For Swift changes also run `make test-app`; for shipping
 changes follow the packaging requirements in the contribution guide.
 
-Make prefers `.venv/bin/python3`, then `.deps/bin/python3`, and otherwise the
-active Python. Set `PYTHON=/path/to/python3` explicitly when using another local
-environment. The full `make test` also needs Pillow in that environment for
+Make prefers `.venv/bin/python3`, then `.deps/bin/python3.11`, then `python3.11`
+on `PATH`. It falls back to `.deps/bin/python3` or `python3` on `PATH`. Set
+`PYTHON=/path/to/python3` explicitly when using another environment. The full
+`make test` also needs Pillow in that environment for
 the Qwen Runtime ANE host checks. Pillow is outside the pinned build and
 Core ML environments. Missing packages or unavailable hardware are validation
 gaps. Report failures and skips with their reasons.

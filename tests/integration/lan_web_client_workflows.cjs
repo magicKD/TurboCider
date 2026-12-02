@@ -122,6 +122,70 @@ test('the Turbo composer offers a 1024 square canvas for streamed Tiny VAE outpu
   assert.deepEqual([payload.width, payload.height, payload.tinyDecoder], [1024, 1024, true]);
 });
 
+test('the Turbo edit reference default follows residency and preserves explicit encoding', async t => {
+  const page = await workspace(t, 'create');
+  await button(page, '修图').click();
+  await page.getByText('高级参数', { exact: true }).click();
+  const load = page.getByRole('combobox', { name: '权重加载方式' });
+  const encode = page.getByRole('combobox', { name: '参考图编码' });
+  assert.equal(await encode.inputValue(), 'budget');
+  await load.selectOption('resident');
+  assert.equal(await encode.inputValue(), 'standard');
+  await load.selectOption('streamed');
+  assert.equal(await encode.inputValue(), 'budget');
+  await encode.selectOption('standard');
+  await load.selectOption('component_staged');
+  assert.equal(await encode.inputValue(), 'standard');
+});
+
+test('Z-Image ConvRot hides unsupported public tiers and advertises automatic native budgets', async t => {
+  const model = { ...catalog.models[0], id: 'z-image-turbo', operations: ['image.generate'],
+    installations: [{ ...catalog.models[0].installations[0],
+      tinyVAEDefault: true, publicStreaming: false, zImageBudgets: [0, 6, 8] }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model], preferred: model.id } });
+  await page.getByText('高级参数', { exact: true }).click();
+  await page.getByText('当前模型安装不支持公共流式内存档位。').waitFor();
+  assert.equal(await page.getByRole('combobox', { name: '公共流式内存档位' }).count(), 0);
+  const budgets = page.getByRole('combobox', { name: 'Z-Image 流式预算' });
+  assert.equal(await budgets.inputValue(), '0');
+  assert.deepEqual(await budgets.locator('option').allTextContents(), ['自动', '6 GiB', '8 GiB']);
+  assert.equal(await page.getByRole('checkbox', { name: 'Tiny VAE 解码' }).isChecked(), true);
+});
+
+test('an empty calibration catalog explains why public tiers are unavailable', async t => {
+  const unavailable = '当前版本没有可选的公共校准内存档位。';
+  const model = { ...catalog.models[0], id: 'z-image-turbo', operations: ['image.generate'],
+    installations: [{ ...catalog.models[0].installations[0],
+      publicStreaming: false, publicStreamingMessage: unavailable }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model], preferred: model.id } });
+  await page.getByText('高级参数', { exact: true }).click();
+  await page.getByText(unavailable, { exact: true }).waitFor();
+  assert.equal(await page.getByRole('combobox', { name: '公共流式内存档位' }).count(), 0);
+});
+
+test('FLUX single-image modification submits GPU block streaming and strength', async t => {
+  const model = { ...catalog.models[0], id: 'flux2-klein-4b', name: 'FLUX.2 Klein 4B',
+    operations: ['image.generate', 'image.transform'], installations: [{ id: 'flux', name: 'BF16',
+      residency: 'streamed', publicStreaming: true, loras: [] }] };
+  const page = await workspace(t, 'create', { additionalCatalog: { ...catalog, models: [model], preferred: model.id } });
+  await button(page, '修图').click();
+  await button(page, '从素材库选').click();
+  await button(page.getByRole('dialog'), '查看 ' + own.name).click();
+  await page.getByText('高级参数', { exact: true }).click();
+  const load = page.getByRole('combobox', { name: '权重加载方式' });
+  assert.equal(await load.locator('option:checked').textContent(), '模型默认 · 分块流式加载');
+  await load.selectOption('streamed');
+  assert.equal(await page.getByRole('combobox', { name: '公共流式内存档位' }).count(), 0);
+  await page.getByText('当前工作流不支持公共校准内存档位。请使用上方的权重加载方式。').waitFor();
+  await page.getByRole('spinbutton', { name: '输入强度' }).fill('1');
+  await prompt(page).fill('保留构图，改为清晨光线');
+  const reply = page.waitForRequest(request => request.url().endsWith('/api/studio/submit'));
+  await button(page, '开始生成 ↗').click();
+  const payload = (await reply).postDataJSON();
+  assert.deepEqual([payload.operation, payload.residency, Number(payload.strength), payload.media],
+    ['image.transform', 'streamed', 1, [own.id]]);
+});
+
 test('姿势工作室 has its own official entry alongside 人物工作室', async t => {
   const pose = { id: 'org.turbocider.pose-studio', name: '姿势工作室', official: true, description: '3D 姿势工作台',
     url: '/apps/org.turbocider.pose-studio/', permissions: [] };

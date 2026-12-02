@@ -51,9 +51,19 @@ extension StudioDraft {
         let model = URL(fileURLWithPath: modelPath)
         return [model, model.deletingLastPathComponent()].map {
             $0.appendingPathComponent("tiny-vae").appendingPathComponent(name).path
-        }.first {
-            FileManager.default.fileExists(atPath: $0)
-        }
+        }.first(where: Self.isReadableTinyVAEPath)
+    }
+    static func isReadableTinyVAEPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && FileManager.default.isReadableFile(atPath: path) &&
+            (try? URL(fileURLWithPath: path).resolvingSymlinksInPath()
+                .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    }
+    var hasUnreadableTinyVAESelection: Bool {
+        guard supportsTinyVAE, let path = tinyVAEPaths[tinyArchitecture], !path.isEmpty else { return false }
+        return !Self.isReadableTinyVAEPath(path)
+    }
+    mutating func useAutomaticTinyVAEPath() {
+        tinyVAEPaths.removeValue(forKey: tinyArchitecture)
     }
     var usesDefaultTinyVAE: Bool {
         supportsTinyVAE && streaming.selection == .off && !usesRuntimeANE && availableTinyVAEPath != nil
@@ -62,11 +72,7 @@ extension StudioDraft {
         hasQwen21TurboCheckpoint && tinyVAEDecoder == "tiny" && availableTinyVAEPath != nil ? 1024 : 512
     }
     var availableTinyVAEPath: String? {
-        guard let path = resolvedTinyVAEPath, path.hasPrefix("/"),
-              FileManager.default.isReadableFile(atPath: path),
-              (try? URL(fileURLWithPath: path).resolvingSymlinksInPath()
-                .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-        else { return nil }
+        guard let path = resolvedTinyVAEPath, Self.isReadableTinyVAEPath(path) else { return nil }
         return path
     }
     func tinyVAEConfiguration() throws -> NativeTinyVAEConfig? {
@@ -83,6 +89,9 @@ extension StudioDraft {
             throw NativeFailure(message: "Tiny VAE／实时预览尚未标定流式内存档位，请先关闭内存档位。")
         }
         guard let path = availableTinyVAEPath else {
+            if hasUnreadableTinyVAESelection {
+                throw NativeFailure(message: "已选 Tiny VAE 位置不可读取。请先选择可用权重，或恢复自动查找。")
+            }
             throw NativeFailure(message: "请先在 Tiny VAE 设置中选择 \(tinyArchitecture).safetensors 模型。")
         }
         return NativeTinyVAEConfig(

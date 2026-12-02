@@ -297,9 +297,10 @@
   function draftDefaults(model, installation, operation) {
     return { model: model?.id || '', installation: installation?.id || '', operation: operation || modelOperations(model)[0] || 'image.generate',
       prompt: page === 'template' ? selectedTemplate()?.instruction || '' : '',
-      refs: [], roles: {}, params: { width: model?.width || 512, height: model?.height || 512, steps: installation?.steps || model?.steps || 1,
-        frames: model?.frames || 1, fps: model?.fps || 1, audio: model?.defaultAudio || false, dynamicText: true,
-        qwenReference: installation?.turbo ? 'budget' : 'standard', expansion: 1.5 } };
+      refs: [], roles: {}, params: { width: installation?.width || model?.width || 512,
+        height: installation?.height || model?.height || 512, steps: installation?.steps || model?.steps || 1,
+        frames: installation?.frames || model?.frames || 1, fps: model?.fps || 1, audio: model?.defaultAudio || false, dynamicText: true,
+        expansion: 1.5 } };
   }
   function inputAssets(draft) {
     if (draft.operation === 'video.keyframes' && draft.keyframes) {
@@ -566,11 +567,19 @@
         input.checked = input.dataset.tinyDefault === 'true' && (form.elements.streaming?.value ?? 'off') === 'off';
         continue;
       }
+      if (input.dataset.qwenReferenceDefault !== undefined) {
+        input.value = defaultTurboReference(form.elements.residency?.value, form.elements.execution?.value,
+          form.elements.anePartition?.value);
+        continue;
+      }
       const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ?
         (input.value === '' ? undefined : Number(input.value)) : input.value || undefined;
       activeDraft.params[input.name] = value;
     }
     saveDraft();
+  }
+  function defaultTurboReference(residency, execution, partition) {
+    return residency === 'resident' || execution === 'gpu_ane' || partition ? 'standard' : 'budget';
   }
   function maxReferences(model, operation) {
     if (operation === 'video.keyframes') return 2;
@@ -830,21 +839,51 @@
       }
       grid.append(check('动态文本长度', 'dynamicText', params.dynamicText));
     }
-    if (model?.id !== 'relayvsr-2x') grid.append(selectRow('权重加载方式', 'residency', controls.residency));
+    if (model?.id !== 'relayvsr-2x') {
+      const residency = model?.id?.startsWith('flux2-klein-') ? [
+        ['', installation?.residency === 'streamed' ? '模型默认 · 分块流式加载' : '模型默认'],
+        ...controls.residency.slice(1, 3), ['streamed', '分块流式加载']
+      ] : controls.residency;
+      grid.append(selectRow('权重加载方式', 'residency', residency));
+    }
     if (model?.supportsANE) {
       grid.append(selectRow('计算设备', 'execution', controls.execution, 'gpu'),
         selectRow('ANE 分区', 'anePartition', [['', '自动选择'], ...catalog.ane.filter(item => item.model === model.id).map(item => [item.id, item.name])]));
     }
     if (model?.id?.startsWith('flux2-')) grid.append(check('编译 GPU 计算块', 'compileGPU', params.compileGPU));
     if (['flux2-klein-4b', 'z-image-turbo', 'ltx-2.5-distilled'].includes(model?.id)) {
-      grid.append(selectRow('公共流式内存档位', 'streaming', [['off', '关闭'], ...[8, 10, 12, 16, 20].map(value => ['tier' + value, value + ' GiB'])], 'off'));
+      const supportedOperation = draft.operation === 'image.generate' || draft.operation === 'video.generate';
+      if (installation?.publicStreaming === false || !supportedOperation) {
+        if (params.streaming && params.streaming !== 'off') {
+          grid.append(selectRow('公共流式内存档位', 'streaming', [['off', '关闭'], [params.streaming, '旧档位（当前不可用）', true]], 'off'));
+        }
+        const reason = supportedOperation ? installation.publicStreamingMessage || '当前模型安装不支持公共流式内存档位。'
+          : '当前工作流不支持公共校准内存档位。请使用上方的权重加载方式。';
+        grid.append(node('p', reason, 'inline-note full'));
+      } else {
+        grid.append(selectRow('公共流式内存档位', 'streaming', [['off', '关闭'], ...[8, 10, 12, 16, 20].map(value => ['tier' + value, value + ' GiB'])], 'off'));
+      }
     }
-    if (model?.id === 'z-image-turbo') grid.append(selectRow('Z-Image 流式预算', 'zImageBudget',
-      [6, 8, 10, 12].map(value => [value, value + ' GiB']), 10));
+    if (model?.id === 'z-image-turbo') {
+      const budgets = installation?.zImageBudgets ?? [0, 6, 8, 10, 12];
+      const options = budgets.map(value => [value, value === 0 ? '自动' : value + ' GiB']);
+      const saved = Number(params.zImageBudget);
+      if (params.zImageBudget != null && !budgets.includes(saved)) {
+        options.push([saved, saved + ' GiB（当前不可用）', true]);
+      }
+      grid.append(selectRow('Z-Image 流式预算', 'zImageBudget', options, 0));
+    }
     if (model?.id === 'qwen-image-2.1') {
       if (draft.operation === 'image.edit' || page === 'template') {
-        grid.append(selectRow('参考图编码', 'qwenReference', controls.reference.filter(([value]) => value !== 'budget' || installation?.turbo),
-          installation?.turbo ? 'budget' : 'standard', true));
+        const initial = installation?.turbo ? defaultTurboReference(params.residency, params.execution, params.anePartition) : 'standard';
+        const reference = selectRow('参考图编码', 'qwenReference',
+          controls.reference.filter(([value]) => value !== 'budget' || installation?.turbo), initial, true);
+        if (installation?.turbo && params.qwenReference == null) {
+          const input = reference.querySelector('select');
+          input.dataset.qwenReferenceDefault = 'true';
+          input.addEventListener('input', () => delete input.dataset.qwenReferenceDefault);
+        }
+        grid.append(reference);
       }
       if (!installation?.turbo && !installation?.convrot) {
         grid.append(selectRow('DiT 缓存', 'qwenCache',

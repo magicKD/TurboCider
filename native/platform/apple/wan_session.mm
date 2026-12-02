@@ -379,13 +379,15 @@ class WanSession final : public ModelSession {
     std::filesystem::path root_;
     std::unique_ptr<wan::Pipeline> pipeline_;
     std::unique_ptr<UnigramTokenizer> tokenizer_;
+    std::shared_ptr<const streaming::SourceLease> base_lease_;
     std::string pipeline_key_;
     WanHashCaches lora_hash_caches_;
 
-    void ensure_pipeline(const WanLoRASelection &selection, const Event &event,
+    void ensure_pipeline(const WanLoRASelection &selection, bool streamed, const Event &event,
                          std::atomic<bool> &cancelled) {
         const auto key = selection.checkpoint_dir.string() + "\n" +
-            selection.checkpoint_sha256 + "\n" + selection.checkpoint_json_sha256;
+            selection.checkpoint_sha256 + "\n" + selection.checkpoint_json_sha256 +
+            (streamed ? "\nstreamed" : "\nresident");
         if (pipeline_ && pipeline_key_ == key) return;
         unload();
         checkpoint(cancelled);
@@ -395,7 +397,8 @@ class WanSession final : public ModelSession {
         auto tokenizer = std::make_unique<UnigramTokenizer>(root_ / "tokenizer");
         auto pipeline = std::make_unique<wan::Pipeline>(
             selection.checkpoint_dir, root_ / "text_encoder",
-            root_ / "vae/taew2_1.safetensors", event, cancelled);
+            root_ / "vae/taew2_1.safetensors", event, cancelled,
+            streamed ? base_lease_ : nullptr);
         checkpoint(cancelled);
         tokenizer_ = std::move(tokenizer);
         pipeline_ = std::move(pipeline);
@@ -413,10 +416,14 @@ public:
         require_directory(root_ / "text_encoder", "text_encoder directory");
         require_regular(root_ / "vae/taew2_1.safetensors",
                         "native TAEHV decoder; import the offline-converted model package");
-        require(sha256_file_or_empty(root_ / "mlx_dit.safetensors") == kWanCheckpointSha,
-                "Wan checkpoint SHA-256 does not match the validated QAD release");
-        require(sha256_file_or_empty(root_ / "mlx_dit.json") == kWanConfigSha,
-                "Wan mlx_dit.json SHA-256 does not match the validated QAD release");
+        // Verify the pinned QAD bytes on the same file descriptors used by
+        // the streamed DiT. This also prevents warm sessions trusting a path swap.
+        base_lease_ = streaming::SourceLease::capture_verified({
+            {.logical_id = "mlx_dit.safetensors", .path = root_ / "mlx_dit.safetensors",
+             .content_digest = kWanCheckpointSha},
+            {.logical_id = "mlx_dit.json", .path = root_ / "mlx_dit.json",
+             .content_digest = kWanConfigSha},
+        }, nullptr, streaming::SourceReadPolicy::Uncached);
     }
 
     bool uses_parent_mlx() const override { return true; }
@@ -442,12 +449,16 @@ public:
         selection.checkpoint_json_sha256 = kWanConfigSha;
         if (!request.loras.empty())
             selection = resolve_wan_lora(root_, request.loras.front(), lora_hash_caches_);
-        ensure_pipeline(selection, event, cancelled);
+        const bool streamed = request.residency == "streamed";
+        base_lease_->revalidate_after_drain();
+        ensure_pipeline(selection, streamed, event, cancelled);
         auto tokens = tokenizer_->prompt(request.prompt);
         wan::GenerateOptions options;
         options.width = request.width; options.height = request.height;
         options.frames = request.frames; options.fps = request.fps;
         options.seed = request.seed;
+        options.memory_budget_bytes = request.memory_budget_bytes;
+        options.allocator_cache_bytes = request.allocator_cache_bytes;
         options.compile_dit = request.compile_gpu;
         if (request.execution == "gpu_ane") options.hybrid_manifest = request.ane_manifest;
         bool prompt_cache_hit = false;
@@ -495,6 +506,7 @@ public:
             @"seed": @(request.seed), @"steps": @(request.steps),
             @"actual_denoise_steps": @(request.steps),
             @"execution": @(request.execution.c_str()),
+            @"residency": @(request.residency.c_str()),
             @"runtime_backend": request.execution == "gpu_ane" ? @"wan-mlx+coreml" : @"wan-mlx",
             @"runtime_dependency": @"native",
             @"runtime_precision": @"fp16-int8-affine-dit+bf16-umt5+fp32-taehv",
@@ -511,6 +523,15 @@ public:
             result[@"lora_manifest"] = @(selection.manifest.c_str());
             result[@"lora_sha256"] = @(selection.lora_sha256.c_str());
             result[@"lora_strength"] = @(selection.strength);
+        }
+        if (streamed) {
+            const auto stats = pipeline_->streaming_stats();
+            result[@"wan_dit_streaming"] = @{
+                @"peak_active_blocks": @1,
+                @"blocks_loaded": @(stats.blocks_loaded),
+                @"tensor_bytes_read": @(stats.bytes_read),
+                @"peak_block_tensor_bytes": @(stats.peak_block_bytes),
+            };
         }
         return native_run_result(result, request, plan);
     }

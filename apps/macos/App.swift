@@ -249,8 +249,10 @@ struct StudioView: View {
     }
     private var editingImage: Bool { ["image.edit", "image.transform"].contains(studio.draft.operation) }
     private var qwenCanvasLocked: Bool {
-        studio.draft.modelID == "qwen-image-2.1" &&
-            (!studio.draft.activeLoRAs.isEmpty || studio.draft.qwen21DiTCache != "off" || studio.draft.usesQwen21FastReferenceEncoding)
+        let sharedStagedEdit = studio.draft.usesQwen21SharedReferenceBudget && studio.draft.residency == "component_staged"
+        return studio.draft.modelID == "qwen-image-2.1" &&
+            ((!studio.draft.activeLoRAs.isEmpty && !sharedStagedEdit) ||
+             studio.draft.qwen21DiTCache != "off" || studio.draft.usesQwen21FastReferenceEncoding)
     }
     private func focusInput(_ asset: StudioAsset? = nil) {
         selected = nil; compareOriginal = false; resultSelection.clear()
@@ -315,12 +317,18 @@ struct StudioView: View {
     }
     private var generationBlocker: String? {
         guard let model, model.executor else { return "请选择可运行的本地模型。" }
-        if page == .upscale, studio.draft.modelPath.isEmpty { return "请先在模型中心下载或导入超分模型。" }
+        if !studio.draft.hasReadableModelInstallation {
+            if !studio.draft.modelPath.isEmpty { return "原模型位置不可读取。请重新连接磁盘，或在模型中心选择可用安装。" }
+            return page == .upscale ? "请先在模型中心下载或导入超分模型。" : "请先在模型中心选择模型文件夹。"
+        }
         if videoUpscaling, studio.draft.activeAssets.isEmpty {
             return historyJobs.isEmpty ? "请选择或拖入源视频。" : "请选择本地视频，或在历史视频预览中点「用作超分源」。"
         }
-        if !studio.selectedStreamingTargetAvailable { return "当前流式档位不可用，请在参数中选择可用档位。" }
-        do { try studio.draft.validate(model: model) }
+        if let issue = studio.selectedStreamingTargetIssue { return issue }
+        do {
+            try studio.draft.validate(model: model)
+            _ = try studio.draft.tinyVAEConfiguration()
+        }
         catch { return error.localizedDescription }
         return nil
     }
@@ -918,31 +926,54 @@ struct StudioView: View {
     }
     private var starterNeedsModel: Bool {
         let path = studio.draft.modelPath
-        if !FileManager.default.isReadableFile(atPath: path) { return true }
+        if !studio.draft.hasReadableModelInstallation { return true }
         let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         let model = studio.draft.modelID
         guard let report = library.inspection(modelID: model, path: canonical) else { return false }
         let downloaded = library.installations.contains { $0.modelID == model && $0.path == canonical && $0.repository != nil }
         return downloaded ? report.status != "files_present" : report.status == "incomplete"
     }
+    private var prefersCompactStarter: Bool {
+        StudioDraft.prefersCompactStarter(physicalMemory: studio.physicalMemoryBytes)
+    }
+    private func starterLibraryEntry(_ modelID: String) -> String {
+        prefersCompactStarter && modelID == Qwen21Installation.modelID ? Qwen21Installation.turboID : modelID
+    }
     private func starterInstallation(_ modelID: String) async -> String? {
-        let registered = library.installations.filter { $0.modelID == modelID }
+        let compactFlux = prefersCompactStarter && modelID == "flux2-klein-4b"
+        func fitsStarter(_ path: String) -> Bool {
+            !prefersCompactStarter || compactFlux || (modelID == Qwen21Installation.modelID && Qwen21Installation.isDualConvRotTurbo(at: path))
+        }
+        func ready(_ path: String, downloaded: Bool) async -> Bool {
+            guard await library.canUseForCreation(modelID: modelID, path: path, downloaded: downloaded) else { return false }
+            guard compactFlux else { return true }
+            let side = StudioDraft.compactStarterSide(physicalMemory: studio.physicalMemoryBytes)
+            return await Task.detached {
+                var probe = NativeRequest(prompt: "A photograph", output: "/tmp/turbocider-starter-plan.png")
+                probe.model = "flux2-klein-4b"; probe.operation = "image.generate"
+                probe.width = side; probe.height = side; probe.residency = "streamed"
+                guard let payload = try? JSONEncoder().encode(probe) else { return false }
+                return (try? NativeEngine.planSchema1(payload, installation: URL(fileURLWithPath: path))) != nil
+            }.value
+        }
+        let registered = library.installations.filter { $0.modelID == modelID && fitsStarter($0.path) }
         let configured = studio.draft.modelPaths[modelID] ?? ""
-        if !configured.isEmpty {
+        if !configured.isEmpty, fitsStarter(configured) {
             let path = URL(fileURLWithPath: configured).resolvingSymlinksInPath().path
             let downloaded = registered.contains { $0.path == path && $0.repository != nil }
-            if await library.canUseForCreation(modelID: modelID, path: path, downloaded: downloaded) { return path }
+            if await ready(path, downloaded: downloaded) { return path }
         }
         for item in registered {
-            if await library.canUseForCreation(modelID: modelID, path: item.path, downloaded: item.repository != nil) { return item.path }
+            if await ready(item.path, downloaded: item.repository != nil) { return item.path }
         }
         return nil
     }
     private func resumeStarterIfReady() async {
-        guard let starter = starterModelID, page == .models, librarySelection == starter, studio.draft.modelID == starter else { return }
+        guard let starter = starterModelID, page == .models,
+              librarySelection == starterLibraryEntry(starter), studio.draft.modelID == starter else { return }
         let workspace = studio.workspaceResetID
         guard let path = await starterInstallation(starter), starterModelID == starter, page == .models,
-              librarySelection == starter, studio.draft.modelID == starter, studio.workspaceResetID == workspace,
+              librarySelection == starterLibraryEntry(starter), studio.draft.modelID == starter, studio.workspaceResetID == workspace,
               !assetControlsLocked, !store.busy, !store.externalServiceActive else { return }
         starterModelID = nil
         studio.selectInstallation(modelID: starter, path: path)
@@ -965,8 +996,9 @@ struct StudioView: View {
         }
         guard page == .studio, studio.workspaceResetID == workspace, studio.draft.modelID == originalModel,
               studio.draft.operation == originalOperation, !assetControlsLocked, !store.busy, !store.externalServiceActive else { return }
+        let defaultStarter = prefersCompactStarter ? Qwen21Installation.modelID : "flux2-klein-4b"
         guard let model = available?.model
-            ?? candidates.first(where: { $0.id == "flux2-klein-4b" })
+            ?? candidates.first(where: { $0.id == defaultStarter })
             ?? candidates.first(where: { candidate in LibraryRecipe.all.contains { $0.modelID == candidate.id && $0.downloadVariants.contains(where: \.runnable) } }),
             let operation = operations.first(where: model.supports) else {
             page = .models
@@ -980,9 +1012,16 @@ struct StudioView: View {
         studio.save()
         if let path = available?.path {
             studio.selectInstallation(modelID: model.id, path: path)
+            if prefersCompactStarter && model.id == "flux2-klein-4b", studio.draft.activeLoRAs.isEmpty,
+               studio.draft.streaming.selection == .off, !studio.draft.usesANE {
+                studio.draft.residency = "streamed"
+                let side = StudioDraft.compactStarterSide(physicalMemory: studio.physicalMemoryBytes)
+                studio.draft.width = side; studio.draft.height = side
+                studio.save()
+            }
         } else {
             starterModelID = model.id
-            librarySelection = model.id
+            librarySelection = starterLibraryEntry(model.id)
             page = .models
         }
     }
@@ -1106,7 +1145,7 @@ struct StudioView: View {
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
                     .disabled(store.externalServiceActive || store.requiresProcessRestart || store.workerCleanupPending ||
                               (store.busy && (studio.draft.usesANE || studio.draft.usesRuntimeANE)) || submitting || studio.imageInputsBusy ||
-                              model?.executor != true || !studio.selectedStreamingTargetAvailable || generationBlocker != nil)
+                              generationBlocker != nil)
                     .accessibilityIdentifier("generate").help("⌘ Return")
             }
             if studio.imageImportTask != nil {
@@ -1124,11 +1163,16 @@ struct StudioView: View {
                 HStack(alignment: .top) {
                     Label(blocker, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if studio.draft.modelPath.isEmpty {
+                    if !studio.draft.hasReadableModelInstallation {
                         Button("选择模型") {
                             if page == .upscale { showUpscaleModelLibrary(studio.draft.modelID) }
-                            else { page = .models }
+                            else { librarySelection = studio.draft.modelID; page = .models }
                         }.font(.caption)
+                    }
+                    else if studio.selectedStreamingTargetIssue != nil {
+                        Button("关闭校准档位") { studio.setStreamingSelection(.off) }
+                            .font(.caption).disabled(assetControlsLocked || store.externalServiceActive)
+                            .accessibilityIdentifier("repairPublicStreamingSelection")
                     }
                     else if !studio.draft.qwen21TurboConfigurationIssues.isEmpty {
                         Button("应用 Turbo 设置") { studio.applyQwen21TurboPreset() }
@@ -1383,7 +1427,7 @@ struct StudioView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("模型", selection: Binding(get: { studio.draft.modelID }, set: { studio.changeModel($0) })) {
                     ForEach(studio.creationModels) { item in
-                        let downloaded = !(studio.draft.modelPaths[item.id] ?? "").isEmpty
+                        let downloaded = StudioDraft.hasReadableModelInstallation(at: studio.draft.modelPaths[item.id])
                         let name = item.id == Qwen21Installation.modelID
                             ? Qwen21Installation.displayName(at: studio.draft.modelPaths[item.id] ?? "") : item.displayName
                         Label("\(name) · \(downloaded ? "已配置" : "未配置")",
@@ -1423,7 +1467,10 @@ struct StudioView: View {
                         .disabled(store.busy || submitting || studio.imageInputsBusy || store.externalServiceActive)
                         .accessibilityIdentifier("enableLTXStreaming")
                 }
-                Button(studio.draft.modelPath.isEmpty ? "选择模型…" : "管理模型") { page = .models }
+                Button(studio.draft.hasReadableModelInstallation ? "管理模型" : "选择模型…") {
+                    librarySelection = studio.draft.modelID
+                    page = .models
+                }
             }
             Divider()
             if studio.draft.modelID == "ltx-2.5-distilled" {
@@ -1482,12 +1529,14 @@ struct StudioView: View {
                 Text("LTX 会使用 64 的倍数；480/720 高度分别向下对齐为 448/704。121 帧约 5.04 秒。")
                     .font(.caption2).foregroundStyle(.secondary)
             } else {
-                let streamingLimit = studio.draft.supportsQwen21ConvrotStreaming && studio.draft.residency == "streamed"
+                let streamingLimit = studio.draft.operation == "image.generate" &&
+                    studio.draft.supportsQwen21ConvrotStreaming && studio.draft.residency == "streamed"
                     ? studio.draft.qwen21ConvrotStreamingMaxSide : nil
+                let sharedLimit = studio.draft.usesQwen21SharedReferenceBudget ? studio.draft.qwen21SharedReferenceCanvasPixelLimit : nil
                 HStack { ForEach([256, 512, 768, 1024], id: \.self) { size in
                     Button("\(size)") { studio.draft.width = size; studio.draft.height = size }
                         .font(.caption).disabled((qwenCanvasLocked && size != 512) ||
-                            size > (streamingLimit ?? 1024))
+                            size > (streamingLimit ?? 1024) || (sharedLimit.map { size * size > $0 } ?? false))
                 } }
                 if studio.draft.modelID == "qwen-image-2.1" {
                     if let streamingLimit {
@@ -1501,12 +1550,12 @@ struct StudioView: View {
                                 Button(preset.title) {
                                     studio.draft.width = preset.width
                                     studio.draft.height = preset.height
-                                }
+                                }.disabled(sharedLimit.map { preset.width > 2048 || preset.height > 2048 || preset.width * preset.height > $0 } ?? false)
                             }
                         }.accessibilityIdentifier("qwen21CanvasPresets").disabled(qwenCanvasLocked)
-                        Text(qwenCanvasLocked
+                        Text(sharedLimit.map { "共享参考图预算下，画布总像素最多为 \($0)，宽高均不得超过 2048。" } ?? (qwenCanvasLocked
                              ? "当前 LoRA 或 DiT 缓存路径支持 512 × 512；点击 512 可恢复兼容画布。基础模型关闭这些选项后可使用其他画幅。"
-                             : "基础模型可选择其他画幅；更大的画布需要更多时间和内存。")
+                             : "基础模型可选择其他画幅；更大的画布需要更多时间和内存。"))
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -1712,23 +1761,30 @@ struct StudioView: View {
                             Text("自动（C/Metal）").tag("auto")
                             Text("C/Metal").tag("c_metal")
                             Text("C++/MLX（实验）").tag("cpp_mlx")
+                                .disabled(studio.draft.operation != "video.generate" ||
+                                          studio.draft.usesANE || studio.draft.usesPublicStreaming)
                         }.disabled(studio.draft.operation == "video.keyframes")
                         Toggle("GPU 快速 A/V 调度", isOn: $studio.draft.ltxFastAV)
                             .controlSize(.small)
+                            .disabled(!studio.draft.ltxGPUControlsAvailable ||
+                                      (studio.draft.usesPublicStreaming && studio.draft.ltxFastAV))
                         Text("Fast A/V 会并行音频分支并合并命令缓冲区；已通过 97 帧 latent 一致性门禁。")
                             .font(.caption2).foregroundStyle(.secondary)
                         Toggle("Video Attention 批处理（实验）",
                                isOn: $studio.draft.ltxVideoAttentionBatch)
                             .controlSize(.small)
-                            .disabled(studio.draft.ltxAccelerationMode != "quality")
-                        Text("严格等价；当前 97 帧 ABBA 的 denoise 约快 1.1%，但总耗时收益不稳定。Sol 模式会自动关闭。")
+                            .disabled(!studio.draft.ltxBatchAvailable ||
+                                      (studio.draft.usesPublicStreaming && !studio.draft.ltxVideoAttentionBatch))
+                        Text("快速 A/V 与批处理用于纯 GPU C/Metal。批处理要求画质优先。校准内存档位要求开启快速 A/V 并关闭批处理。")
                             .font(.caption2).foregroundStyle(.secondary)
                         Picker("LTX 加速模式", selection: $studio.draft.ltxAccelerationMode) {
                             Text("画质优先（Dense）").tag("quality")
                             Text("Stage-2 Sol 近似").tag("sol")
                             Text("Sol + 256 行文本（最快候选）").tag("fast_approx")
                         }
-                        .disabled(store.busy || submitting || studio.draft.operation == "video.keyframes")
+                        .disabled(store.busy || submitting || studio.draft.operation == "video.keyframes" ||
+                                  studio.draft.ltxBackend == "cpp_mlx" ||
+                                  (studio.draft.usesPublicStreaming && studio.draft.ltxAccelerationMode == "quality"))
                         Text("近似模式只修改 Stage-2；需要多 prompt/seed 质量回归，720p 自动限制为画质优先。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
@@ -2303,7 +2359,7 @@ struct StudioView: View {
     private func generate() {
         guard !store.externalServiceActive, !store.requiresProcessRestart, !store.workerCleanupPending,
               !submitting, !studio.imageInputsBusy else { return }
-        if let conflict = studio.draft.zImageStreamingConflict() { studio.message = conflict; return }
+        if let conflict = generationBlocker { studio.message = conflict; return }
         let snapshot = studio.draft
         if snapshot.upscaleAfterGeneration && studio.creationKind != "video" && !snapshot.isNativeUpscale {
             do { try ImageUpscaler.validateModelURL(URL(fileURLWithPath: snapshot.upscaleModelPath)) }

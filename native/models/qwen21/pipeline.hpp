@@ -121,8 +121,9 @@ class Session final : public ModelSession {
     // owners, and discard the identity used to admit cross-request KV reuse.
     void clear_prefix_cache();
     void clear_prefix_snapshot();
+    LoadResult load_weights(const Event &, std::atomic<bool> &, std::optional<bool> convrot_w8a8);
     void prepare_transformer(const Request &, const Event &, std::atomic<bool> &,
-                             bool experimental_adapter, bool fused_qkv, bool lora_fp16);
+                             bool experimental_adapter, bool fused_qkv, bool lora_fp16, bool convrot_w8a8);
     RunResult run(const Request &, const Event &, std::atomic<bool> &, bool warmup, bool prepare_only);
     RunResult run_weight_streamed(const Request &, const Event &, std::atomic<bool> &,
                                   bool warmup, bool prepare_only, bool vae_decode_only);

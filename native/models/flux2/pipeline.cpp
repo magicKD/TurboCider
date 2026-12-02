@@ -2,6 +2,7 @@
 #include "../../runtime/acceleration.hpp"
 #include "flux.hpp"
 #include "flux_streaming.hpp"
+#include "denoise_schedule.hpp"
 #include "../../components/text/qwen3.hpp"
 #include "../../platform/apple/platform.hpp"
 #include "../../runtime/residency.hpp"
@@ -38,6 +39,47 @@ bool flux_exact_streaming_requested(const Request &request) {
     return stage != request.streaming.stages.end() &&
         stage->second.residency &&
         *stage->second.residency == "streamed";
+}
+
+StreamingConfig flux_standard_streamed_config() {
+    StreamingConfig config;
+    config.enabled = true;
+    config.schema_version = 1;
+    config.selection = "manual";
+    config.retention = "request";
+    config.stages.emplace("denoiser", StreamingStageConfig{
+        .residency = "streamed", .block_group_size = 1, .slot_count = 2,
+        .resident_prefix_blocks = 0, .prefetch_distance = 1, .io_workers = 1});
+    return config;
+}
+
+uint64_t flux_component_bytes(const std::filesystem::path &directory,
+                              uint64_t physical) {
+    uint64_t bytes = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+        // Match the directory-backed Weights loader's source set.
+        if (entry.is_symlink() || !entry.is_regular_file() ||
+            entry.path().extension() != ".safetensors")
+            continue;
+        const auto shard_bytes = entry.file_size();
+        require(shard_bytes <= physical - bytes,
+                "FLUX streamed component weights exceed physical memory: " +
+                    directory.filename().string());
+        bytes += shard_bytes;
+    }
+    require(bytes > 0, "missing FLUX streamed component weights: " + directory.string());
+    return bytes;
+}
+
+void validate_flux_streamed_peak(ExecutionPlan &plan, uint64_t physical,
+                                 uint64_t phase_bytes) {
+    plan.memory_estimate_bytes = std::max(plan.memory_estimate_bytes.value_or(0), phase_bytes);
+    ResidencyPolicy::validate_budget(plan, physical);
+}
+
+uint64_t flux_streamed_denoiser_bytes(const FluxStreamedAdmission &admission,
+                                     uint64_t tokens) {
+    return admission.denoiser_working_bytes + tokens * admission.denoiser_bytes_per_token;
 }
 
 std::string flux_exact_kernel_revision(const std::string &model) {
@@ -124,6 +166,51 @@ std::string flux_public_feature_digest(const Request &request) {
 }
 
 } // namespace
+
+FluxStreamedAdmission validate_flux_streamed_installation(
+        ExecutionPlan &plan, const std::filesystem::path &root, uint64_t physical,
+        const Event *event, std::atomic<bool> *cancelled) {
+    const auto &request = plan.request;
+    require(request.residency == "streamed" &&
+                (request.model == "flux2-klein-4b" || request.model == "flux2-klein-9b"),
+            "FLUX streamed installation preflight requires a streamed Klein request");
+    const auto vae_bytes = flux_component_bytes(root / "vae", physical);
+    const uint64_t pixels = uint64_t(request.width) * request.height;
+    const uint64_t vae_working_bytes = vae_bytes + pixels * 8192;
+    const int remaining_steps = request.steps - flux2::denoise_start_step(request);
+    if (remaining_steps == 0) {
+        plan.memory_estimate_bytes = vae_working_bytes;
+        validate_flux_streamed_peak(plan, physical, vae_working_bytes);
+        return {vae_bytes, 0, 0, nullptr};
+    }
+    std::vector<streaming::SourceFileIdentity> text_files;
+    append_public_artifacts(root / "text_encoder", "text_encoder", text_files);
+    require(!text_files.empty(), "missing FLUX streamed text encoder weights");
+    std::vector<std::string> text_ids;
+    for (const auto &file : text_files) text_ids.push_back(file.logical_id);
+    auto text = std::make_unique<FluxStreamedText>();
+    text->source = streaming::SourceLease::capture(std::move(text_files));
+    const Event silent = [](const std::string &, int, int) {};
+    std::atomic<bool> not_cancelled = false;
+    text->weights.load_lease(text->source, text_ids, event ? *event : silent,
+                             cancelled ? *cancelled : not_cancelled);
+    const auto text_working_bytes = flux_streamed_text_working_bytes(text->weights);
+    const flux2::StreamingWorkload workload{
+        uint32_t(request.width), uint32_t(request.height), 512, 0, uint32_t(remaining_steps)};
+    const flux2::StreamingPlanView model((root / "transformer").string(),
+        request.model, flux_standard_streamed_config(), workload);
+    const auto &stage = model.layout().stages.front();
+    // Text, VAE and denoiser execute in separate phases. The denoiser keeps
+    // its fixed tensors and two retained pools plus token-dependent workspace.
+    FluxStreamedAdmission admission{vae_bytes,
+        stage.resident_bytes + stage.peak_pool_bytes + (1ull << 30),
+        128ull * model.metadata().hidden_size(), std::move(text)};
+    const auto peak = std::max({text_working_bytes, vae_working_bytes,
+        flux_streamed_denoiser_bytes(admission, workload.caption_tokens + pixels / 256)});
+    plan.memory_estimate_bytes = peak;
+    validate_flux_streamed_peak(plan, physical, peak);
+    return admission;
+}
 
 Flux::Flux(const std::filesystem::path &root, std::string model_id)
     : root_(root), model_id_(std::move(model_id)), tokenizer_(root / "tokenizer") {
@@ -415,11 +502,15 @@ void Flux::reset_public_component_cache() {
     mx::clear_cache();
 }
 bool Flux::conditioning(const Request &r, const Tokens &tokens, const Event &event,
-                        std::atomic<bool> &cancelled) {
+                        std::atomic<bool> &cancelled, FluxStreamedText *streamed_text) {
+    const auto text_identity = streamed_text
+        ? std::string(streamed_text->source->digest()) : std::string{};
     bool hit = cached_conditioning_.has_value() && cached_prompt_ == r.prompt &&
                cached_dynamic_ == r.dynamic_text &&
-               cached_encoder_manifest_ == r.encoder_ane_manifest;
+               cached_encoder_manifest_ == r.encoder_ane_manifest &&
+               cached_streamed_text_identity_ == text_identity;
     if (hit) {
+        if (streamed_text) streamed_text->source->revalidate_after_drain();
         event("text_cache_hit", 1, 1);
         return true;
     }
@@ -458,12 +549,14 @@ bool Flux::conditioning(const Request &r, const Tokens &tokens, const Event &eve
     } else {
         encoder_hybrid_.reset();
     }
-    auto encoded = encode(tokens, event, cancelled, encoder_hybrid_.get());
+    auto encoded = streamed_text ? encode_flux_streamed_text(tokens, *streamed_text, event, cancelled) :
+                                   encode(tokens, event, cancelled, encoder_hybrid_.get());
     checkpoint(cancelled);
     cached_conditioning_ = encoded;
     cached_prompt_ = r.prompt;
     cached_dynamic_ = r.dynamic_text;
     cached_encoder_manifest_ = r.encoder_ane_manifest;
+    cached_streamed_text_identity_ = text_identity;
     mx::clear_cache();
     return false;
 }
@@ -602,6 +695,8 @@ RunResult Flux::prepare(const Request &requested, bool warmup, const Event &even
     require(!flux_exact_streaming_requested(requested),
             "streaming_route_unsupported: FLUX exact streaming does not "
             "support prepare-only requests");
+    require(requested.residency != "streamed",
+            "FLUX streamed residency requires generation or full warmup");
     auto r = requested;
     auto begin = Clock::now();
     auto plan = make_plan(r);
@@ -653,6 +748,8 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     require(!streaming_quarantined_, "streaming_process_quarantined: restart the process");
     auto r = requested;
     const bool exact_streaming = flux_exact_streaming_requested(r);
+    const bool streamed_residency = r.residency == "streamed";
+    const bool streamed_denoiser = exact_streaming || streamed_residency;
     const bool public_streaming = public_stream_lease_ != nullptr;
     require(!public_streaming ||
                 (exact_streaming && public_stream_target_bytes_ != 0),
@@ -663,15 +760,31 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     require(!r.prompt.empty() && (warmup || !r.output.empty()), "prompt and output are required");
     require(warmup || std::filesystem::path(r.output).extension() == ".png",
             "native image output must be .png");
-    auto physical = device_info().physical_memory;
-    if (!exact_streaming)
+    const int start_step = flux2::denoise_start_step(r);
+    const int denoise_steps = r.steps - start_step;
+    const bool streamed_vae_only = streamed_residency && denoise_steps == 0;
+    const bool ignore_init_image = streamed_residency && r.operation == "image.transform" && start_step == 0;
+    if (exact_streaming)
+        require(start_step == 0,
+                "streaming_route_unsupported: FLUX exact streaming requires a full denoise schedule");
+    if (ignore_init_image)
+        require(std::filesystem::is_regular_file(r.inputs.front().path),
+                "cannot read image: " + r.inputs.front().path);
+    const auto physical = device_info().physical_memory;
+    std::optional<FluxStreamedAdmission> installed_streaming;
+    if (streamed_residency) {
+        installed_streaming = validate_flux_streamed_installation(plan, root_, physical, &event, &cancelled);
+        r.execution = "gpu";
+        plan.request.execution = "gpu";
+    } else if (!exact_streaming) {
         ResidencyPolicy::validate_budget(plan, physical);
+    }
     auto residency = ResidencyPolicy::for_request(r, physical);
     mx::reset_peak_memory();
     FluxRequestCacheLimit cache_limit(r.allocator_cache_bytes);
     reset_public_component_cache();
     select_loras(r);
-    if (exact_streaming) {
+    if (streamed_denoiser) {
         require((model_id_ == "flux2-klein-9b" || model_id_ == "flux2-klein-4b") && active_loras_.empty(),
                 "streaming_route_unsupported: FLUX exact streaming supports "
                 "Klein 4B/9B BF16 without LoRA");
@@ -687,11 +800,15 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
         affine_predecoded_ = false;
         hybrid_.reset();
         hybrid_gpu_graph_ = {};
+        if (streamed_residency) {
+            encoder_hybrid_.reset();
+            single_gpu_graph_ = {};
+            vae_.clear();
+        }
         hybrid_gpu_mlp_start_ = -1;
         mx::clear_cache();
     }
-    auto tokens = (public_stream_tokenizer_ ? *public_stream_tokenizer_ : tokenizer_)
-                      .prompt(r.prompt, r.dynamic_text);
+    Tokens tokens;
     if (r.execution != "gpu_ane" && r.execution != "auto")
         hybrid_.reset();
     auto dump = [&](const std::string &name, const Tensor &a) {
@@ -701,18 +818,32 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
                                  {{"tensor", a}});
         }
     };
-    auto text_start = Clock::now();
-    bool prompt_hit = conditioning(r, tokens, event, cancelled);
-    double text_s = std::chrono::duration<double>(Clock::now() - text_start).count();
+    double text_s = 0;
+    bool prompt_hit = false;
+    std::optional<Tensor> text;
+    if (!streamed_vae_only) {
+        tokens = (public_stream_tokenizer_ ? *public_stream_tokenizer_ : tokenizer_)
+                     .prompt(r.prompt, r.dynamic_text);
+        const auto text_start = Clock::now();
+        prompt_hit = conditioning(r, tokens, event, cancelled,
+                                  installed_streaming ? installed_streaming->text.get() : nullptr);
+        if (installed_streaming) installed_streaming->text.reset();
+        text_s = std::chrono::duration<double>(Clock::now() - text_start).count();
+        text = *cached_conditioning_;
+    }
     std::optional<Tensor> reference_latents, clean_latents;
     std::vector<float> reference_ids;
     auto image_start = Clock::now();
-    if (!r.inputs.empty()) {
+    if (!ignore_init_image && !r.inputs.empty()) {
         vae_.load(root_ / "vae", event, cancelled);
         for (size_t index = 0; index < r.inputs.size(); ++index) {
             checkpoint(cancelled);
             auto image = load_image_tensor(r.inputs[index].path, r.width, r.height,
                                            r.operation == "image.edit");
+            if (installed_streaming) {
+                const uint64_t pixels = uint64_t(image.shape(1)) * image.shape(2);
+                validate_flux_streamed_peak(plan, physical, installed_streaming->vae_weight_bytes + pixels * 8192);
+            }
             dump("input_image_" + std::to_string(index), image);
             auto encoded = encode_image(image, event, cancelled);
             dump("image_latent_" + std::to_string(index), encoded);
@@ -732,26 +863,31 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
             }
         }
     }
-    if (residency.release_before_denoise) {
+    if ((streamed_residency && !streamed_vae_only) || residency.release_before_denoise) {
         vae_.clear();
         mx::clear_cache();
     }
-    double image_s = std::chrono::duration<double>(Clock::now() - image_start).count();
+    const double image_s = ignore_init_image ? 0 : std::chrono::duration<double>(Clock::now() - image_start).count();
     int actual_tokens = int(tokens.ids.size()) + (r.width / 16) * (r.height / 16) +
                         (reference_latents ? reference_latents->shape(1) : 0);
     require(actual_tokens <= 20000, "request exceeds native token workspace budget");
+    if (installed_streaming && !streamed_vae_only)
+        validate_flux_streamed_peak(plan, physical, flux_streamed_denoiser_bytes(*installed_streaming, actual_tokens));
     auto hybrid_start = Clock::now();
-    auto selection = select_acceleration(r, actual_tokens, event, cancelled);
-    if (!exact_streaming && !r.compile_gpu_explicit && r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
+    auto selection = streamed_residency ?
+        std::string(streamed_vae_only ? "gpu: VAE-only transform" :
+                    "gpu: streamed BF16 text encoder and denoiser") :
+        select_acceleration(r, actual_tokens, event, cancelled);
+    if (!streamed_denoiser && !r.compile_gpu_explicit && r.execution == "gpu" && model_id_ == "flux2-klein-4b" &&
         !std::getenv("TURBOCIDER_FLUX_EAGER_BLOCKS"))
         r.compile_gpu = true;
     event(r.execution == "gpu_ane" ? "route_gpu_ane" : "route_gpu", 1, 1);
-    plan = make_plan(r);
+    if (!streamed_residency)
+        plan = make_plan(r);
     double hybrid_s = std::chrono::duration<double>(Clock::now() - hybrid_start).count();
-    auto text = *cached_conditioning_;
-    dump("conditioning", text);
+    if (text) dump("conditioning", *text);
     checkpoint(cancelled);
-    if (!exact_streaming) {
+    if (!streamed_denoiser) {
         if (affine_predecoded_ && !std::getenv("TURBOCIDER_FLUX9_PREDECODE_AFFINE")) {
             mx::synchronize();
             transformer_.clear();
@@ -773,27 +909,24 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     mx::eval(z);
     dump("initial_latent", z);
     auto sigmas = flux_gpu_sigmas(z.shape(1), r.steps);
-    int start_step = 0;
-    if (clean_latents && r.inputs[0].strength > 0) {
-        start_step = std::max(1, int(r.steps * r.inputs[0].strength));
+    if (start_step > 0) {
+        require(clean_latents.has_value(), "FLUX transform is missing its encoded init image");
         auto sigma = Tensor(sigmas[start_step]);
         z = (Tensor(1.f) - sigma) * (*clean_latents) + sigma * z;
         mx::eval(z);
         dump("conditioned_initial_latent", z);
     }
-    if (exact_streaming) {
-        require(r.execution == "gpu" && !hybrid_ && !r.compile_gpu &&
-                    start_step == 0,
-                "streaming_route_unsupported: FLUX exact streaming requires "
-                "the eager GPU route and a full denoise schedule");
+    if (streamed_denoiser && denoise_steps > 0) {
+        require(r.execution == "gpu" && !hybrid_ && !r.compile_gpu,
+                "streaming_route_unsupported: FLUX streaming requires the eager GPU route");
         require(exact_stream_generation_ != UINT64_MAX,
                 "FLUX exact request generation overflow");
         ++exact_stream_generation_;
         const flux2::StreamingWorkload workload{
             uint32_t(r.width), uint32_t(r.height),
-            uint32_t(text.shape(1)),
+            uint32_t(text->shape(1)),
             uint32_t(reference_latents ? reference_latents->shape(1) : 0),
-            uint32_t(r.steps - start_step)};
+            uint32_t(denoise_steps)};
         if (public_stream_lease_) {
             exact_stream_ = std::make_unique<FluxExactStream>(
                 public_stream_lease_, model_id_, r.streaming, workload,
@@ -804,7 +937,8 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
                 public_stream_lease_->generation()});
         } else {
             exact_stream_ = std::make_unique<FluxExactStream>(
-                root_ / "transformer", model_id_, r.streaming, workload,
+                root_ / "transformer", model_id_,
+                streamed_residency ? flux_standard_streamed_config() : r.streaming, workload,
                 transformer_, event, cancelled, exact_stream_generation_);
         }
     }
@@ -813,11 +947,13 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
 #endif
     if (exact_stream_) exact_stream_->start();
     auto dit_start = Clock::now();
+    const int progress_start = streamed_residency ? start_step : 0;
+    const int progress_total = r.steps - progress_start;
     for (int i = start_step; i < r.steps; ++i) {
         checkpoint(cancelled);
-        event("denoise", i, r.steps);
+        event("denoise", i - progress_start, progress_total);
         auto model_input = reference_latents ? mx::concatenate({z, *reference_latents}, 1) : z;
-        auto noise = denoise(model_input, text, sigmas[i], r.height, r.width, event, cancelled,
+        auto noise = denoise(model_input, *text, sigmas[i], r.height, r.width, event, cancelled,
                              reference_ids, r.compile_gpu,
                              exact_stream_.get(), uint32_t(i - start_step));
         if (reference_latents)
@@ -828,13 +964,13 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
         mx::eval(z);
         dump("latent_" + std::to_string(i), z);
         require(mx::all(mx::isfinite(z)).item<bool>(), "nonfinite latent");
-        event("denoise", i + 1, r.steps);
+        event("denoise", i + 1 - progress_start, progress_total);
     }
-    double dit_s = std::chrono::duration<double>(Clock::now() - dit_start).count();
+    double dit_s = denoise_steps > 0 ? std::chrono::duration<double>(Clock::now() - dit_start).count() : 0;
     std::optional<BlockResidencyMetrics> exact_residency;
     std::optional<StreamingRuntimeMetrics> exact_runtime;
     std::shared_ptr<const streaming::ActualExecutionReceipt> exact_receipt;
-    if (exact_streaming) {
+    if (exact_stream_) {
         exact_stream_->finish();
         const auto counters = exact_stream_->counters();
         const auto pager = exact_stream_->pager_metrics();
@@ -842,7 +978,7 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
         const auto &stage = compiled.stages.front();
         require(counters.pool_creates == 2 && counters.slot_bundles == 4 &&
                     counters.fills == uint64_t(stage.groups.size()) *
-                        uint64_t(r.steps - start_step) &&
+                        uint64_t(denoise_steps) &&
                     counters.groups_submitted == counters.fills &&
                     pager.slot_fills == counters.fills,
                 "FLUX exact counters differ from the retained two-class layout");
@@ -896,7 +1032,8 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
         runtime.conditioning_recipe = "qwen3-flux2-klein-v1";
         runtime.upsample_boundary = "no-upsample;release-before-vae";
         runtime.component_policy_revision = public_stream_lease_ ?
-            flux_component_policy(model_id_) : "flux2-private-components-v1";
+            flux_component_policy(model_id_) : streamed_residency ?
+            "flux2-streamed-components-v2-layerwise-text" : "flux2-private-components-v1";
         runtime.multi_pool_policy = "retain_all";
         runtime.pool_count = static_cast<uint32_t>(stage.pools.size());
         runtime.slot_bundle_count = counters.slot_bundles;
@@ -930,7 +1067,7 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     if (hybrid_)
         hybrid_metrics = hybrid_->metrics();
     checkpoint(cancelled);
-    if (!exact_streaming && residency.release_after_denoise) {
+    if (!streamed_denoiser && residency.release_after_denoise) {
         transformer_.clear();
         affine_predecoded_ = false;
         hybrid_.reset();
@@ -961,7 +1098,7 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     } else
         event("warmup_complete", 1, 1);
 
-    if (residency.release_after_decode) {
+    if (streamed_residency || residency.release_after_decode) {
         vae_.clear();
         mx::clear_cache();
     }
@@ -972,7 +1109,7 @@ RunResult Flux::run(const Request &requested, const Event &event, std::atomic<bo
     result.request = r;
     result.plan = std::move(plan);
     result.reference_tokens = reference_latents ? reference_latents->shape(1) : 0;
-    result.actual_steps = r.steps - start_step;
+    result.actual_steps = denoise_steps;
     result.text_tokens = int(tokens.ids.size());
     result.valid_text_tokens = tokens.valid;
     result.prompt_cache_hit = prompt_hit;

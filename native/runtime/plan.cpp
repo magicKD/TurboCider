@@ -1,5 +1,6 @@
 #include "session.hpp"
 #include "../models/relayvsr/pipeline.hpp"
+#include "../models/flux2/denoise_schedule.hpp"
 #include "quantized_execution_profiles.hpp"
 #include "streaming/public_request_validation.hpp"
 #include "../models/qwen21/checkpoint_recipe.hpp"
@@ -201,11 +202,23 @@ static ExecutionPlan make_plan_impl(
                             recipe.stages.end());
         recipe.stages.push_back({"export", {"video_vae"}});
     }
-    if (r.model.starts_with("flux2-klein-") && !r.inputs.empty()) {
-        recipe.stages.insert(recipe.stages.begin() + 1, {"image_encode", {}});
-        for (auto &stage : recipe.stages)
-            if (stage.id == "denoise")
-                stage.dependencies.push_back("image_encode");
+    const bool flux = r.model == "flux2-klein-4b" || r.model == "flux2-klein-9b";
+    const bool flux_streamed = flux && r.residency == "streamed";
+    const int flux_start_step = flux ? flux2::denoise_start_step(r) : 0;
+    const int flux_denoise_steps = r.steps - flux_start_step;
+    if (flux_streamed && flux_denoise_steps == 0) {
+        recipe.stages = {{"image_encode", {}}, {"vae_decode", {"image_encode"}},
+                         {"export", {"vae_decode"}}};
+    } else if (flux) {
+        const bool uses_image = !r.inputs.empty() &&
+            (!flux_streamed || r.operation != "image.transform" || flux_start_step > 0);
+        if (uses_image)
+            recipe.stages.insert(recipe.stages.begin() + 1, {"image_encode", {}});
+        for (auto &stage : recipe.stages) {
+            if (stage.id != "denoise") continue;
+            if (uses_image) stage.dependencies.push_back("image_encode");
+            if (flux_streamed) stage.iterations = flux_denoise_steps;
+        }
     }
     if (r.model == "qwen-image-2.1" && !r.inputs.empty()) {
         recipe.stages.insert(recipe.stages.begin(), {"vision_encode", {}});
@@ -227,11 +240,20 @@ static ExecutionPlan make_plan_impl(
      * assets, while the optional MLX denoiser still rejects I2V explicitly. */
     validate_recipe(recipe);
     ExecutionPlan plan{r, recipe, {}, {}};
-    if (r.model == "flux2-klein-4b")
-        plan.memory_estimate_bytes =
-            ((hybrid ? 16ull : 12ull) << 30) + uint64_t(r.width) * r.height * 8192;
-    else if (r.model == "flux2-klein-9b")
-        plan.memory_estimate_bytes = (28ull << 30) + uint64_t(r.width) * r.height * 12288;
+    if (flux) {
+        const bool small = r.model == "flux2-klein-4b";
+        const uint64_t pixels = uint64_t(r.width) * r.height;
+        if (flux_streamed) {
+            const uint64_t vae = (1ull << 30) + pixels * 8192;
+            const uint64_t denoiser = ((small ? 3ull : 5ull) << 30) +
+                (512 + pixels / 256) * (small ? 393216 : 524288);
+            // Installed planning uses the actual shard and slot manifest.
+            plan.memory_estimate_bytes = flux_denoise_steps == 0 ? vae : std::max(vae, denoiser);
+        } else {
+            const uint64_t base_gib = small ? (hybrid ? 16 : 12) : 28;
+            plan.memory_estimate_bytes = (base_gib << 30) + pixels * (small ? 8192 : 12288);
+        }
+    }
     else if (r.model == "ltx-2.5-distilled") {
         const uint64_t geometry =
             uint64_t(r.width) * r.height * (r.frames + (r.operation == "video.keyframes" ? 8u : 0u)) * 128;
