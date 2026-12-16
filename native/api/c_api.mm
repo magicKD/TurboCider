@@ -654,7 +654,11 @@ int tc_plan_for_installation_json(const char *r, const char *model_root, char **
                         "Qwen21 requested model variant differs from the selected installation");
             request.model_variant = variant;
             auto plan = tc::make_plan(request);
-            qwen::validate_checkpoint_recipe(plan.request, dit, tc::convrot_w8a8_available());
+            const bool w8a8 = tc::convrot_w8a8_available();
+            qwen::validate_checkpoint_recipe(plan.request, dit, w8a8);
+            const bool people = qwen::streamed_people_request(plan.request);
+            if (people)
+                qwen::validate_people_stream_sources(qwen::convrot_checkpoint(dit), qwen::convrot_encoder_checkpoint(encoder), w8a8);
             qwen::apply_installed_gpu_budget(plan, qwen::convrot_checkpoint(dit) ||
                 qwen::convrot_encoder_checkpoint(encoder), dit, encoder, vae);
             if (qwen::plain_gpu_reference_route(plan.request) && !plan.request.streaming.active())
@@ -663,7 +667,7 @@ int tc_plan_for_installation_json(const char *r, const char *model_root, char **
             result[@"model_variant"] = @(variant);
             result[@"requested_references"] = @(plan.request.inputs.size());
             result[@"structural_max_references"] = @(qwen::max_edit_references);
-            if (qwen::plain_gpu_reference_route(plan.request) && !plan.request.streaming.active()) {
+            if (people || (qwen::plain_gpu_reference_route(plan.request) && !plan.request.streaming.active())) {
                 result[@"system_reserve_bytes"] = @(qwen::installed_system_reserve);
                 result[@"physical_memory_bytes"] = @(tc::device_info().physical_memory);
             }

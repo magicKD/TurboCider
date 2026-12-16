@@ -25,6 +25,8 @@ ModelModule qwen21_module() {
                 const bool staged_gpu = r.residency == "component_staged" && qwen21::plain_gpu_reference_route(r);
                 const bool streamed_gpu = r.residency == "streamed" && (r.execution == "gpu" || r.execution == "auto");
                 const auto maximum_canvas = staged_gpu ? qwen21::maximum_staged_turbo_canvas_pixels :
+                    qwen21::streamed_people_request(r) ? int64_t(qwen21::maximum_streamed_turbo_tiny_side) *
+                        qwen21::maximum_streamed_turbo_tiny_side :
                     qwen21::maximum_streamed_turbo_canvas_pixels;
                 require(r.model_variant == "qwen-image-2.1-turbo" && r.operation == "image.edit" &&
                         (staged_gpu || streamed_gpu) &&
@@ -430,7 +432,8 @@ ModelModule qwen21_module() {
                                 adapter.strength >= -8.f && adapter.strength <= 8.f,
                             "Qwen21 LoRA requires distinct transformer adapters with finite strength -8...8");
                 require(r.loras.size() <= (standard ? 8 : 1) && r.lora_strategy == "inference_time" &&
-                            ((r.width == 512 && r.height == 512) || staged_turbo_canvas || lora_1024) &&
+                            ((r.width == 512 && r.height == 512) || staged_turbo_canvas || lora_1024 ||
+                             qwen21::streamed_people_request(r)) &&
                             r.inputs.size() <= (standard && r.qwen21_reference_size == 1024 ? qwen21::max_edit_references : 3),
                         "Qwen21 LoRA exceeds the selected route's reference, adapter or canvas limits");
                 if (viggle || experimental_adapter) {

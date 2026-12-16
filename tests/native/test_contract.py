@@ -1651,9 +1651,7 @@ class ContractTests(unittest.TestCase):
                     self.assertEqual(code, 0, error)
                     self.assertEqual(result['residency'], 'streamed')
             for invalid in (dict(width=1056), dict(height=1056), dict(height=1000),
-                            dict(model_variant='qwen-image-2.1', steps=20), dict(steps=7),
-                            dict(operation='image.edit', qwen21_reference_pixel_budget=512 * 512,
-                                 inputs=[dict(kind='image', role='reference', path='/tmp/reference.png')])):
+                            dict(model_variant='qwen-image-2.1', steps=20), dict(steps=7)):
                 with self.subTest(invalid=invalid):
                     self.assertNotEqual(plan({**request, 'tiny_vae': tiny, **invalid})[0], 0)
             code, _, error = plan(request)
@@ -1662,6 +1660,37 @@ class ContractTests(unittest.TestCase):
             self.assertNotEqual(plan({**request, 'tiny_vae': {**tiny, 'decoder': 'original', 'preview': True}})[0], 0)
             code, _, error = plan({**request, 'width': 768, 'height': 512})
             self.assertEqual(code, 0, error)
+
+    def test_qwen21_people_streaming_on_m5_16gb(self):
+        system = json.loads(consume(C.c_void_p(lib.tc_system_json())))
+        eligible = system['gpu'] == 'Apple M5' and system['physical_memory_bytes'] == 16 << 30
+        refs = [dict(kind='image', role='reference', path=f'/ref-{i}.png') for i in range(4)]
+        with tempfile.TemporaryDirectory() as directory:
+            tiny = Path(directory) / 'taeqi2_1.safetensors'
+            tiny.touch()
+            adapter = Path(directory) / 'VNCCS_QI2_PoseStudioV3.safetensors'
+            adapter.write_bytes(b'planning fixture')
+            request = dict(model='qwen-image-2.1', model_variant='qwen-image-2.1-turbo', operation='image.edit',
+                           prompt='Change the outfit', width=1024, height=1024, steps=8, audio=False, frames=1,
+                           execution='gpu', residency='streamed', allow_approximation=True,
+                           inputs=refs[:3], qwen21_reference_pixel_budget=512 * 512,
+                           tiny_vae=dict(path=str(tiny), decoder='tiny', preview=False))
+            for count in (1, 2, 3):
+                for loras in ([], [dict(path=str(adapter), role='transformer', strength=1)]):
+                    with self.subTest(count=count, adapted=bool(loras)):
+                        code, result, error = plan({**request, 'inputs': refs[:count], 'loras': loras})
+                        if eligible:
+                            self.assertEqual(code, 0, error)
+                            self.assertEqual(result['decoded_shape'], [1024, 1024, 1])
+                            self.assertEqual(result['residency'], 'streamed')
+                            self.assertLessEqual(result['memory_estimate_bytes'] + (4 << 30), 16 << 30)
+                        else:
+                            self.assertNotEqual(code, 0)
+            for invalid in (dict(inputs=refs), dict(width=1056), dict(qwen21_reference_pixel_budget=0),
+                            dict(qwen21_stream_weight_budget_bytes=1 << 30),
+                            dict(tiny_vae={**request['tiny_vae'], 'preview': True}),
+                            dict(loras=[dict(path='other.safetensors', role='transformer', strength=1)])):
+                self.assertNotEqual(plan({**request, **invalid})[0], 0, invalid)
 
     def test_qwen21_experimental_pe_edit_contract(self):
         refs = [dict(kind='image', role='reference', path=f'/tmp/pe-ref-{i}.png') for i in range(10)]

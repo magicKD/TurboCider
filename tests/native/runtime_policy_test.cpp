@@ -368,6 +368,19 @@ int main() {
     const auto &m5_16 = device_optimizations("Apple M5", 16ull << 30);
     assert(std::string_view(m5_16.id) == "m5-16-z-int8-gpu-stream-v1");
     assert(m5_16.z_image_int8_streaming);
+    assert(m5_16.qwen21_people_streaming && !optimized.qwen21_people_streaming);
+    Request people = qwen_gpu;
+    people.width = people.height = 1024;
+    people.inputs.resize(3);
+    people.qwen21_reference_pixel_budget = 512 * 512;
+    const uint64_t components = 6ull << 30;
+    const auto peak = qwen21::people_stream_memory_estimate(people, {"Apple M5", 16ull << 30}, components);
+    assert(peak == (11ull << 30) && peak + qwen21::installed_system_reserve <= (16ull << 30));
+    for (const DeviceInfo &other : {DeviceInfo{"Apple M5", 24ull << 30}, DeviceInfo{"Apple M5 Pro", 24ull << 30},
+                                    DeviceInfo{"Apple M4", 16ull << 30}}) {
+        assert(!other.optimizations().qwen21_people_streaming);
+        assert(rejects_policy([&] { qwen21::people_stream_memory_estimate(people, other, components); }));
+    }
     assert(!m5_16.z_image_suffix_streaming && !m5_16.z_image_hybrid_segments &&
            !m5_16.z_image_memory_lifecycle && !m5_16.z_image_smallest_partition &&
            !m5_16.external_automatic_partitions && !m5_16.coreml_output_copy &&
