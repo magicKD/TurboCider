@@ -318,9 +318,13 @@ static ExecutionPlan make_plan_impl(
         // the native phase separately admits its measured baseline/backings.
         const uint64_t hybrid_gib = qwen21::native_w1_requested(r) ||
             r.hybrid_mlp_mode == "runtime" || r.hybrid_mlp_mode == "runtime_qkv" ? 2ull : 10ull;
-        plan.memory_estimate_bytes = component_bytes +
-                                     (hybrid && !staged_hybrid ? hybrid_gib << 30 : 0) + uint64_t(r.width) * r.height * 10240 +
-                                     qwen21::reference_working_bytes(r);
+        if (qwen21::streamed_people_request(r)) {
+            plan.memory_estimate_bytes = qwen21::people_stream_memory_estimate(r, device, component_bytes);
+            qwen21::validate_installed_budget(plan, device.physical_memory);
+        } else {
+            plan.memory_estimate_bytes = component_bytes + (hybrid && !staged_hybrid ? hybrid_gib << 30 : 0) +
+                uint64_t(r.width) * r.height * 10240 + qwen21::reference_working_bytes(r);
+        }
         // Pinned r128 factors occupy about 648 MiB; native shared rank/gate/up
         // scratch adds roughly 50 MiB at short prompts. Explicit heuristic
         // headroom does not grant full-request memory certification.

@@ -159,6 +159,9 @@ struct MiniAppTests {
                 }
             }
             studio.draft.modelPaths[Qwen21Installation.modelID] = fake.path
+            if #available(macOS 26.4, *) {
+                try testPeopleStreaming(fake)
+            }
         }
         let image = try await runtime.call("media.bundled", payload: ["path": "samples/demo-person.webp"], app: official) as! [String: Any]
         let again = try await runtime.call("media.bundled", payload: ["path": "samples/demo-person.webp"], app: official) as! [String: Any]
@@ -539,6 +542,61 @@ struct MiniAppTests {
             }
         }
         throw Check("The embedded app document did not reload")
+    }
+
+    private static func testPeopleStreaming(_ root: URL) throws {
+        let m5 = AccelerationHardware(chip: "Apple M5", memoryGiB: 16)
+        let others: [AccelerationHardware] = [.m5Pro24, .init(chip: "Apple M5", memoryGiB: 24),
+                                              .init(chip: "Apple M4", memoryGiB: 16)]
+        var request = NativeRequest(prompt: "test", output: "/output.png")
+        request.model = Qwen21Installation.modelID
+        request.model_variant = Qwen21Installation.turboID
+        request.operation = "image.edit"
+        request.residency = "component_staged"
+        request.width = 1024
+        request.height = 1024
+        request.steps = 8
+        request.allow_approximation = true
+        request.qwen21_reference_pixel_budget = 512 * 512
+        request.tiny_vae = NativeTinyVAEConfig(path: "/taeqi2_1.safetensors", decoder: "tiny")
+        let inputs = (1...4).map { NativeInput(kind: "image", role: "reference", path: "/ref-\($0).png") }
+        func check(_ ids: [String], _ hardware: AccelerationHardware, _ expected: Bool) throws {
+            var candidate = request
+            let changed = MiniAppRuntime.enablePeopleStreaming(&candidate, installation: root, adapterIDs: ids, hardware: hardware)
+            try require(changed == expected && candidate.residency == (expected ? "streamed" : request.residency),
+                        "Incorrect People Studio residency for \(hardware.title), \(ids), \(request.inputs?.count ?? 0) inputs")
+        }
+        for count in 1...4 {
+            request.inputs = Array(inputs.prefix(count))
+            request.loras = nil
+            try check([], m5, count <= 3)
+            for other in others { try check([], other, false) }
+            for asset in [PoseStudioAssets.Asset.adapter, .adultAdapter] {
+                let ids = [asset.libraryID!]
+                request.loras = [NativeLoRA(path: root.appendingPathComponent(asset.filename).path)]
+                try check(ids, m5, count <= 3)
+                for other in others { try check(ids, other, false) }
+                try check(["other"], m5, false)
+                try check(ids + ids, m5, false)
+            }
+        }
+        request.inputs = Array(inputs.prefix(3))
+        request.loras = nil
+        let valid = request
+        request.qwen21_reference_pixel_budget = nil
+        try check([], m5, false)
+        request.qwen21_reference_pixel_budget = 1024 * 1024
+        try check([], m5, false)
+        request = valid
+        request.width = 512
+        request.height = 512
+        try check([], m5, false)
+        request = valid
+        request.qwen21_stream_weight_budget_bytes = 1 << 30
+        try check([], m5, false)
+        request = valid
+        request.tiny_vae = nil
+        try check([], m5, false)
     }
 
     private static func testCanvasGeometry() throws {

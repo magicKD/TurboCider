@@ -86,6 +86,8 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     require(w8a8_available || (!encoder_w8a8 && !dit_w8a8),
             "ConvRot W8A8 requires M5 or later with macOS 26.4 or later");
     require(!runtime_ane || (turbo && dit_w8a8), "ConvRot streaming Runtime ANE requires the original Turbo ConvRot DiT and GPU W8A8");
+    const bool people_stream = streamed_people_request(r);
+    if (people_stream) validate_people_stream_sources(convrot_dit, convrot_encoder, w8a8_available);
     const bool timestep_cache=stream_timestep_cache_request(requested,turbo,convrot_encoder,convrot_dit,
         dit_w8a8,runtime_ane,std::getenv("TURBOCIDER_QWEN21_STREAM_TIMESTEP_CACHE"));
     const auto bf16_mode = convrot ? StreamWeightMode::Bf16ConvRotCompanion : StreamWeightMode::Bf16;
@@ -106,7 +108,9 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     mx::synchronize();
     unload();
     mx::reset_peak_memory();
-    ScopedCacheLimit cache_limit(convrot ? std::min(r.allocator_cache_bytes, uint64_t(256) << 20) : r.allocator_cache_bytes);
+    const bool large_people_canvas = people_stream && int64_t(r.width) * r.height > 512 * 512;
+    const uint64_t cache_ceiling = uint64_t(large_people_canvas ? 32 : 256) << 20;
+    ScopedCacheLimit cache_limit(convrot ? std::min(r.allocator_cache_bytes, cache_ceiling) : r.allocator_cache_bytes);
     // Destroy phase-local arrays and TinyPreview before the final cache drain.
     // This applies equally to successful, failed and cancelled requests.
     auto execute = [&]() -> RunResult {
@@ -142,13 +146,39 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         }
         return plan;
     };
+    // Read the actual DiT header lazily for strict target/shape resolution.
+    // apply_loras_leased materializes the adapter factors only. The temporary
+    // base metadata is discarded before allocating the first denoiser slot.
+    auto bind_people_adapter = [&](const Bf16StreamPlan &plan, Weights &factors) {
+        if (r.loras.empty()) return;
+        const auto &adapter = r.loras.front();
+        const std::string id = "qwen21-adapter-0";
+        const auto digest = people_adapter_digest(adapter.path);
+        require(people_stream && digest, "Unsupported streamed People Studio adapter");
+        streaming::SourceFileIdentity file{.logical_id=id, .path=adapter.path};
+        file.content_digest = digest;
+        auto lease = streaming::SourceLease::capture_verified({file}, &cancelled);
+        Weights geometry;
+        geometry.load_lease(plan.lease, {plan.lease->descriptor().files.at(0).logical_id}, event, cancelled);
+        result.lora_applied_projections = geometry.apply_loras_leased(
+            r.loras, "transformer", event, cancelled, true, lease, {id}, true);
+        require(result.lora_applied_projections == 192, "Expected 32 x 6 People Studio projections");
+        for (int i = 0; i < 32; ++i)
+            for (const char *suffix : {"attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_up", "img_mlp.out"}) {
+                const auto key = "transformer_blocks." + std::to_string(i) + "." + suffix;
+                require(geometry.lora_rank_width(key) == 32, "Expected rank 32 on " + key);
+            }
+        factors.copy_runtime_loras_from(geometry);
+        result.selection += "; streamed People Studio rank-32 transformer LoRA";
+    };
     if (prepare_only) {
         bf16_stream_scope([&] {
             emit("load_qwen21_text", 0, 1);
             (void)make_encoder_plan();
             emit("load_qwen21_text", 1, 1);
             emit("load_qwen21_transformer", 0, 1);
-            (void)make_dit_plan();
+            Weights factors;
+            bind_people_adapter(make_dit_plan(), factors);
             emit("load_qwen21_transformer", 1, 1);
         });
         result.selection += "; source layouts verified";
@@ -285,6 +315,8 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     const auto denoise_start = Clock::now();
     bf16_stream_scope([&] {
         auto dit_plan=make_dit_plan();
+        Weights factors;
+        bind_people_adapter(dit_plan, factors);
         const auto time_source=timestep_cache ? dit_plan.lease->descriptor().files.at(0).content_digest : std::string{};
         Bf16StreamBank bank(std::move(dit_plan), budget, cancelled, allocation_admission);
         std::unique_ptr<StreamedPrefixCache> prefix_file;
@@ -312,9 +344,10 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
             if (hybrid) hybrid->retire(layer);
 #endif
             bank.retire(layer);
-        });
+        }, factors.has_runtime_loras() ? &factors : nullptr, people_stream);
         const char *prefix_mode_option = std::getenv("TURBOCIDER_QWEN21_STREAM_PREFIX_KV");
-        const std::string_view prefix_mode = prefix_mode_option ? prefix_mode_option : "auto";
+        const std::string_view prefix_mode = prefix_mode_option ? prefix_mode_option :
+            (people_stream ? "disk" : "auto");
         if (!references.empty())
             require(prefix_mode == "auto" || prefix_mode == "memory" || prefix_mode == "disk",
                     "Qwen streamed reference K/V mode must be auto, memory or disk");

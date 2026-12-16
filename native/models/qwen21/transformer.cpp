@@ -784,7 +784,11 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             if (graph_counters_enabled_) block_graph_builds_.fetch_add(1, std::memory_order_relaxed);
             const bool profile_ops = profile_gpu_ops_ && !split_this && i == 0;
             const bool profile_segments = profile_prefill_segments_ && !reuse && !split_this && i == 0;
-            auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn,
+            // Bound the 24,576-column FP32 gate/up projection on long sequences.
+            // Only the token-local MLP can be split without changing attention.
+            const bool chunk_ffn = chunk_streamed_ffn_ && dynamic_convrot_w8a8 && hidden.shape(1) > 2304 &&
+                !capture_ffn && !reuse_ffn_block && !trace && !split_this;
+            auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn, chunk_ffn,
                           quantized_attention, attention_bits = staged_attention_bits_,
                           attention_cider = staged_attention_cider_,
                           target_only_block,
@@ -799,6 +803,8 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                 if (!dynamic_keys.empty()) {
                     dynamic.bind_arrays(dynamic_keys, args, args.size() - dynamic_keys.size());
                     dynamic.set_convrot_w8a8(dynamic_convrot_w8a8);
+                    if (streamed_loras_)
+                        dynamic.copy_runtime_loras_from(*streamed_loras_, "transformer_blocks." + std::to_string(i) + ".");
                 }
                 const Weights &weights=dynamic_keys.empty() ? weights_ : dynamic;
                 // The last prefill block exports only target queries. Without
@@ -876,6 +882,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     k = project_dit(input, weights, p + ".attn.to_k");
                     v = heads(project_dit(input, weights, p + ".attn.to_v"), config_.heads, config_.head_dim);
                 }
+                if (chunk_ffn) mx::eval(q, k, v);
                 mark("qkv_projection", {q, k, v});
                 if (fused_qkv_ || (reuse && corrected_qkv_enabled())) {
                     // Q/K normalization and RoPE are part of the projection.
@@ -899,6 +906,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                         short_q ? slice_axis(sine, 0, prefix_length, sine.shape(0)) : sine);
                     k = rotate(k, cosine, sine);
                 }
+                if (chunk_ffn) mx::eval(q, k);
                 mark("qk_norm_rope", {q, k});
                 Tensor output = hidden;
                 auto pk = k, pv = v;
@@ -960,6 +968,17 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     }
                     output = mx::concatenate(segments, 1);
                 }
+                if (chunk_ffn) {
+                    mx::eval(output);
+                    if (!reuse) {
+                        pk = mx::contiguous(pk);
+                        pv = mx::contiguous(pv);
+                        mx::eval(pk, pv);
+                    } else {
+                        pk = pv = Tensor(0.f);
+                    }
+                    q = k = v = attention_input = Tensor(0.f);
+                }
                 mark("attention", {output});
                 if (target_only_block) {
                     hidden = slice_axis(hidden, 1, prefix_length, hidden.shape(1));
@@ -973,12 +992,30 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                 hidden = hidden + mx::tanh(mods[1]) * projected;
                 auto after_attention = hidden;
                 input = layer_norm(hidden, config_.epsilon) * (Tensor(1.f, hidden.dtype()) + mods[2]);
+                if (chunk_ffn) {
+                    mx::eval(hidden, input);
+                    output = projected = Tensor(0.f);
+                }
                 mark("attention_residual_ffn_input", {input});
                 if (split_this) return reuse ? std::vector<Tensor>{hidden, input} :
                     std::vector<Tensor>{hidden, input, pk, pv};
                 Tensor ff = input, feed = input;
                 if (reuse_ffn_block) {
                     feed = args[9];
+                } else if (chunk_ffn) {
+                    std::vector<Tensor> parts;
+                    constexpr int chunk = 512;
+                    for (int start = 0; start < input.shape(1); start += chunk) {
+                        const auto rows = slice_axis(input, 1, start, std::min(start + chunk, input.shape(1)));
+                        auto gate = project_dit(rows, weights, p + ".img_mlp.gate_up");
+                        const int half = gate.shape(-1) / 2;
+                        auto product = silu(slice_axis(gate, -1, 0, half)) *
+                            slice_axis(gate, -1, half, gate.shape(-1));
+                        auto down = project_dit(product, weights, p + ".img_mlp.out");
+                        mx::eval(down);
+                        parts.push_back(std::move(down));
+                    }
+                    feed = mx::concatenate(parts, 1);
                 } else {
                     if (reuse && lora_swiglu_enabled_) {
                         const auto name=p+".img_mlp.gate_up";const auto &terms=lora_swiglu_terms_.at(i);
@@ -1007,7 +1044,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             // so preserve its original compiled block and fusion behavior.
             const bool cider_packs_in_block = bool(cider_cache_) &&
                 !(quantized_attention && split_this);
-            auto compiled = profile_ops || profile_segments || cider_packs_in_block ? BlockFunction(block) : mx::compile(block);
+            auto compiled = chunk_ffn || profile_ops || profile_segments || cider_packs_in_block ? BlockFunction(block) : mx::compile(block);
             function = std::move(compiled);
         }
         std::vector<Tensor> args{hidden, mods[0], mods[1], mods[2], mods[3], cosine, sine};

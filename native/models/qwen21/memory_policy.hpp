@@ -34,6 +34,23 @@ inline uint64_t adapter_payload_bytes(const Request &request) {
     }
     return total;
 }
+// With two streaming slots the transformer and its LoRA factors are
+// released before Tiny VAE decoding. Budget the larger of those two phases.
+inline uint64_t people_stream_memory_estimate(const Request &r, const DeviceInfo &device, uint64_t component_bytes) {
+    require(device.optimizations().qwen21_people_streaming,
+            "People Studio streaming requires Apple M5 with 16 GiB unified memory");
+    const auto adapter = adapter_payload_bytes(r);
+    require(adapter <= (160ull << 20), "People Studio adapter exceeds the streamed payload limit");
+    const uint64_t pixels = uint64_t(r.width) * r.height;
+    // Allow 16 FP32 FFN-width temporaries per target token and 256 MiB for
+    // prepared rank-32 factors. Keep the existing 10 KiB/pixel decode cost.
+    const uint64_t ffn = (pixels / reference_latent_pixels) * 16 * 12288 * sizeof(float);
+    const uint64_t denoise = component_bytes + reference_working_bytes(r) + ffn +
+        (adapter ? adapter + (256ull << 20) : 0);
+    const uint64_t decode = (1ull << 30) + pixels * 10240;
+    return std::max(denoise, decode);
+}
+
 // Optional retained weights must not consume all credited file-cache
 // headroom. A busy desktop can compress anonymous pages before file-backed
 // pages become reclaimable. Keep half the remaining observed headroom after

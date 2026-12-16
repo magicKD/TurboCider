@@ -30,7 +30,7 @@ struct MiniAppReference: Codable, Sendable {
 
 struct MiniAppShot: Codable, Sendable {
     private static let maximumBuiltInCanvasPixels = 768 * 1536
-    private static let maximumStreamedCanvasPixels = 768 * 512
+    fileprivate static let maximumStreamedCanvasPixels = 768 * 512
     struct Adapter: Codable, Sendable {
         let id: String
         let strength: Double?
@@ -1192,6 +1192,10 @@ final class MiniAppRuntime: ObservableObject {
             var notes = optimization.map {
                 Self.applyQwenEditOptimization($0, to: &candidate, installation: selection.0, assets: assets)
             } ?? []
+            if app.isPeopleStudio, Self.enablePeopleStreaming(&candidate, installation: selection.0,
+                                                              adapterIDs: adapters.map(\.id)) {
+                notes.append("使用分层加载以降低内存占用")
+            }
             if candidate.tiny_vae != nil {
                 notes.append("使用 Tiny VAE 解码")
             } else if defaultTinyDecode && shot.fastDecode != false {
@@ -1305,6 +1309,38 @@ final class MiniAppRuntime: ObservableObject {
             }
         }
         return notes
+    }
+
+    // Only replace the staged fallback. Small edits and text-to-image already
+    // have their own streaming policy in MiniAppShot.native.
+    static func enablePeopleStreaming(_ request: inout NativeRequest, installation: URL, adapterIDs: [String],
+                                      hardware: AccelerationHardware? = .current) -> Bool {
+        guard #available(macOS 26.4, *),
+              hardware == AccelerationHardware(chip: "Apple M5", memoryGiB: 16),
+              request.model == Qwen21Installation.modelID, request.model_variant == Qwen21Installation.turboID,
+              request.residency == "component_staged", request.execution == "gpu", request.steps == 8,
+              request.allow_approximation == true, request.tiny_vae?.decoder == "tiny", request.tiny_vae?.preview == false,
+              request.width <= 1024, request.height <= 1024,
+              (request.qwen21_stream_weight_budget_bytes ?? 0) == 0,
+              Qwen21Installation.isDualConvRotTurbo(at: installation.path) else { return false }
+
+        let count = request.inputs?.count ?? 0
+        if request.operation == "image.edit" {
+            guard (1...3).contains(count), let budget = request.qwen21_reference_pixel_budget,
+                  (count * 1024...512 * 512).contains(budget), budget.isMultiple(of: 1024) else { return false }
+        } else if request.operation != "image.generate" || count != 0 { return false }
+
+        if adapterIDs.isEmpty {
+            guard count > 0, (request.loras ?? []).isEmpty,
+                  request.width * request.height > MiniAppShot.maximumStreamedCanvasPixels else { return false }
+        } else {
+            guard adapterIDs.count == 1, let id = adapterIDs.first,
+                  let asset = [PoseStudioAssets.Asset.adapter, .adultAdapter].first(where: { $0.libraryID == id }),
+                  request.loras?.count == 1, let lora = request.loras?.first, lora.role == "transformer",
+                  URL(fileURLWithPath: lora.path).lastPathComponent == asset.filename else { return false }
+        }
+        request.residency = "streamed"
+        return true
     }
 
     static func hasConvRotSources(_ installation: URL) -> Bool {

@@ -1,6 +1,7 @@
 #pragma once
 #include "../../core/contracts.hpp"
 #include "sequence.hpp"
+#include "reference_budget.hpp"
 #include "viggle_adapter.hpp"
 #include <algorithm>
 #include <array>
@@ -68,8 +69,47 @@ inline bool plain_gpu_reference_route(const Request& r) {
         r.hybrid_mlp_mode == "auto" && r.qwen21_denoiser_backend == "mlx" &&
         r.ane_manifest.empty() && r.encoder_ane_manifest.empty() && r.residency != "streamed";
 }
+inline constexpr int64_t maximum_streamed_turbo_canvas_pixels = 768 * 512;
+inline constexpr int maximum_streamed_turbo_tiny_side = 1024;
+
+// These are the two rank-32 assets registered by PoseStudioAssets. Match the
+// name for planning and verify the content on the opened file before use.
+inline const char *people_adapter_digest(const std::filesystem::path &path) {
+    const auto name = path.filename();
+    if (name == "VNCCS_QI2_PoseStudioV3.safetensors")
+        return "52d63d76658f8098469e0346d287d88ad8e5ba6f76bb17ccfe57c7357bcbbdbb";
+    if (name == "NSFW Qwen Lora.safetensors")
+        return "c29f503f3515877882fd6b10f6849c78a4f2337c09021f4bd4b93d060c311aea";
+    return nullptr;
+}
+
+// Request geometry only. The planner also checks the device policy and
+// the installed model must supply both ConvRot components.
+inline bool streamed_people_request(const Request &r) {
+    if (r.residency != "streamed" || r.model_variant != "qwen-image-2.1-turbo" ||
+        r.steps != 8 || r.execution != "gpu" || r.hybrid_mlp_mode != "auto" ||
+        r.qwen21_denoiser_backend != "mlx" || !r.ane_manifest.empty() || !r.encoder_ane_manifest.empty() ||
+        !r.allow_approximation || r.qwen21_stream_weight_budget_bytes || !r.tiny_vae ||
+        r.tiny_vae->decoder != "tiny" || r.tiny_vae->preview ||
+        r.width > maximum_streamed_turbo_tiny_side || r.height > maximum_streamed_turbo_tiny_side)
+        return false;
+    if (r.operation == "image.edit") {
+        if (r.inputs.empty() || r.inputs.size() > 3 || r.qwen21_reference_pixel_budget <= 0 ||
+            r.qwen21_reference_pixel_budget > maximum_reference_pixel_budget) return false;
+    } else if (r.operation != "image.generate" || !r.inputs.empty()) return false;
+    if (r.loras.empty())
+        return r.operation == "image.edit" && int64_t(r.width) * r.height > maximum_streamed_turbo_canvas_pixels;
+    return r.loras.size() == 1 && r.loras.front().role == "transformer" && people_adapter_digest(r.loras.front().path);
+}
+
+inline void validate_people_stream_sources(bool convrot_dit, bool convrot_encoder, bool w8a8_available) {
+    if (!convrot_dit || !convrot_encoder || !w8a8_available ||
+        !configured_convrot_w8a8(false, w8a8_available) || !configured_convrot_w8a8(true, w8a8_available))
+        throw std::invalid_argument("People Studio streaming requires ConvRot INT8 W8A8 for both the encoder and transformer");
+}
+
 inline bool standard_gpu_lora_route(const Request& r) {
-    return r.execution == "gpu" && plain_gpu_reference_route(r) &&
+    return r.execution == "gpu" && (plain_gpu_reference_route(r) || (!r.loras.empty() && streamed_people_request(r))) &&
         r.qwen21_dit_cache == "off" && !r.prompt_enhance && !r.streaming.active() &&
         !r.memory_constrained.enabled &&
         (r.lora_strategy == "auto" || r.lora_strategy == "inference_time");
@@ -80,8 +120,6 @@ inline bool is_viggle_adapter(const LoRAAsset& adapter) {
 inline bool ordinary_adapter_list(const Request& r) {
     return std::none_of(r.loras.begin(), r.loras.end(), is_viggle_adapter);
 }
-inline constexpr int64_t maximum_streamed_turbo_canvas_pixels = 768 * 512;
-inline constexpr int maximum_streamed_turbo_tiny_side = 1024;
 inline constexpr int64_t maximum_staged_turbo_canvas_pixels = 768 * 1536;
 inline void validate_turbo_request(const Request& r) {
     const auto check=[](bool ok,const char* error){if(!ok)throw std::invalid_argument(error);};
@@ -133,9 +171,10 @@ inline void validate_convrot_stream_request(const Request &r, bool turbo) {
     const bool generation = r.operation == "image.generate" && r.inputs.empty();
     const bool edit = turbo_gpu && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
     const bool tiny_generation = turbo_gpu && generation && r.tiny_vae && r.tiny_vae->decoder == "tiny";
+    const bool people = streamed_people_request(r);
     const bool canvas = r.width >= 64 && r.height >= 64 && r.width % 32 == 0 && r.height % 32 == 0 &&
         ((r.width <= 512 && r.height <= 512) ||
-         (tiny_generation && r.width <= maximum_streamed_turbo_tiny_side && r.height <= maximum_streamed_turbo_tiny_side) ||
+         ((tiny_generation || people) && r.width <= maximum_streamed_turbo_tiny_side && r.height <= maximum_streamed_turbo_tiny_side) ||
          (turbo_gpu && r.width <= 2048 && r.height <= 2048 &&
           int64_t(r.width) * r.height <= maximum_streamed_turbo_canvas_pixels));
     if (!canvas && turbo_gpu && generation)
@@ -148,11 +187,11 @@ inline void validate_convrot_stream_request(const Request &r, bool turbo) {
                               r.hybrid_mlp_mode == "auto" && r.ane_manifest.empty();
     const bool diagnostic = runtime_ane && r.width == 512 && r.height == 512 && r.steps == 8 && !r.ane_manifest.empty();
     if (!r.allow_approximation || (!ordinary_gpu && !diagnostic) || r.qwen21_denoiser_backend != "mlx" ||
-        !r.encoder_ane_manifest.empty() || !r.loras.empty() ||
+        !r.encoder_ane_manifest.empty() || (!r.loras.empty() && !people) ||
         r.prompt_enhance || r.qwen21_dit_cache != "off" || r.qwen21_w8a8 || r.qwen21_gpu_w8a16 ||
         r.qwen21_dit_w8a8 || r.qwen21_dit_smoothquant_convrot || !r.qwen21_gpu_full_ffn_blocks.empty() ||
         r.streaming.active() || r.streaming_offload || r.memory_constrained.enabled || r.memory_budget_bytes)
-        throw std::invalid_argument("Qwen21 ConvRot streaming requires approximate MLX execution without LoRA, prompt enhancement or another memory/cache recipe");
+        throw std::invalid_argument("Qwen21 ConvRot streaming requires approximate MLX execution without unsupported adapters, prompt enhancement or another memory/cache recipe");
 }
 
 inline void validate_checkpoint_recipe(const Request& r,const std::filesystem::path& source,bool w8a8_available=false) {

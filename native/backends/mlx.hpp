@@ -200,6 +200,22 @@ class Weights {
     bool convrot(const std::string &) const;
     bool nvfp4(const std::string &) const;
     bool has_runtime_loras() const { return !runtime_loras_.empty(); }
+
+    // Only copy already-evaluated low-rank operands. The fixed set never
+    // acquires an owning reference to streamed base-layer tensors.
+    void copy_runtime_loras_from(const Weights &source, const std::string &block = {}) {
+        require(runtime_loras_.empty(), "Runtime LoRA weights are already bound");
+        for (const auto &[name, terms] : source.runtime_loras_) {
+            if (!name.starts_with(block)) continue;
+            if (!block.empty()) {
+                const auto &base = at(name + ".weight");
+                for (const auto &term : terms)
+                    require(base.ndim() == 2 && term.down.shape(1) == logical_input_width(name) &&
+                            term.output_end <= base.shape(0), "Streamed LoRA geometry mismatch: " + name);
+            }
+            runtime_loras_.emplace(name, terms);
+        }
+    }
     // For full ConvRot projections using ordinary FP32 rank arithmetic.
     // Keep the source factors and their lease metadata available for snapshots.
     size_t prepare_runtime_lora_fp32_factors();

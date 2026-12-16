@@ -149,9 +149,13 @@ class Transformer {
     using RetireWeights=std::function<void(int)>;
     // Explicit private streaming: W is a dynamic graph argument, never a
     // captured slot value. ALL block/KV outputs complete before retirement.
-    void set_layer_weights(LayerWeights acquire,RetireWeights retire) {
+    // LoRA factors are request-owned and outlive this transformer.
+    void set_layer_weights(LayerWeights acquire, RetireWeights retire,
+                           const Weights *loras = nullptr, bool chunk_ffn = false) {
         require(bool(acquire)==bool(retire),"Qwen streamed source/retirement callbacks must be paired");
         layer_weights_=std::move(acquire);retire_weights_=std::move(retire);
+        streamed_loras_ = loras;
+        chunk_streamed_ffn_ = chunk_ffn;
         prefill_blocks_.clear();decode_blocks_.clear();
     }
     // Decode-only FFN split: prefill remains exact GPU so cached
@@ -322,6 +326,8 @@ class Transformer {
     DecodeMLP prefill_mlp_;
     LayerWeights layer_weights_;
     RetireWeights retire_weights_;
+    const Weights *streamed_loras_ = nullptr;
+    bool chunk_streamed_ffn_ = false;
     int prefill_first_block_ = 0, decode_first_block_ = 0;
     Tensor embedding(float timestep, mx::Dtype) const;
     bool plain_prefix_route(bool allow_db_cache = false, bool allow_direct_qkv = false,bool allow_lora_swiglu = false) const;

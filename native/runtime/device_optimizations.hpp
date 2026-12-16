@@ -18,6 +18,7 @@ struct DeviceOptimizations {
     bool coreml_output_copy = false;
     bool z_image_int8_streaming = false;
     bool qwen21_layer_streaming = false;
+    bool qwen21_people_streaming = false;
 
     // Single-layer GPU streaming has no device-specific kernels. The profile
     // only authorizes the measured suffix and multi-layer optimizations.
@@ -57,7 +58,7 @@ inline constexpr DeviceOptimizations measured_device_optimizations[] = {
     {"m5pro24-v1", "Apple M5 Pro", 24ull << 30,
      true, true, true, true, true, true, true, true},
     {"m5-16-z-int8-gpu-stream-v1", "Apple M5", 16ull << 30,
-     false, false, false, false, false, false, true, false},
+     false, false, false, false, false, false, true, false, true},
 };
 inline const DeviceOptimizations &device_optimizations(std::string_view gpu, uint64_t memory) {
     for (const auto &profile : measured_device_optimizations)
