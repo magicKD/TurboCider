@@ -765,7 +765,9 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
 #if TURBOCIDER_ENABLE_PRIVATE_ANE
             const char* opt_in=std::getenv("TURBOCIDER_QWEN21_CONVROT_STREAM_ANE");
             streamed_convrot_split=split_this && plan==MLPPlan::SplitUntimed && reuse && plan_mlp_ &&
-                retire_weights_ && !stage_mlp_ && !prefill_mlp_ && references.empty() && height==32 && width==32 &&
+                retire_weights_ && !stage_mlp_ && !prefill_mlp_ &&
+                ((references.empty() && height==32 && width==32) ||
+                 (streamed_blocks_==StreamedBlocks::SingleEdit1024 && references.size()==1 && height==64 && width==64)) &&
                 opt_in && std::string_view(opt_in)=="1";
 #endif
             require((!split_this || streamed_convrot_split) && !external_qkv && !fused_qkv_ && !trace &&
@@ -790,7 +792,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             // Bound the 24,576-column FP32 gate/up projection on long sequences.
             // Only the token-local MLP can be split without changing attention.
             const bool chunk_ffn = streamed_blocks_ != StreamedBlocks::Compiled && dynamic_convrot_w8a8 && hidden.shape(1) > 2304 &&
-                !capture_ffn && !reuse_ffn_block && !trace && !split_this;
+                !capture_ffn && !reuse_ffn_block && !trace && (!split_this || streamed_blocks_ == StreamedBlocks::SingleEdit1024);
             const bool single_edit = chunk_ffn && streamed_blocks_ == StreamedBlocks::SingleEdit1024;
             auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn, chunk_ffn, single_edit,
                           quantized_attention, attention_bits = staged_attention_bits_,

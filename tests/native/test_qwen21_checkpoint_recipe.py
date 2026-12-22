@@ -10,11 +10,13 @@ ROOT=Path(__file__).resolve().parents[2]
 
 class CheckpointRecipeTests(unittest.TestCase):
     def test_native_source_and_turbo_route_controls(self):
-        with tempfile.TemporaryDirectory(prefix='tc-qwen21-recipe-') as d:
-            binary=Path(d)/'probe'
-            subprocess.run(['clang++','-std=c++20','-O2','-Wall','-Wextra','-Werror','-I',str(ROOT/'native/core'),
-                str(ROOT/'tests/native/qwen21_checkpoint_recipe_test.cpp'),'-o',str(binary)],check=True,cwd=ROOT)
-            subprocess.run([str(binary),d],check=True,cwd=ROOT)
+        for private in (0, 1):
+            with self.subTest(private=private), tempfile.TemporaryDirectory(prefix='tc-qwen21-recipe-') as d:
+                binary=Path(d)/'probe'
+                subprocess.run(['clang++','-std=c++20','-O2','-Wall','-Wextra','-Werror','-I',str(ROOT/'native/core'),
+                    f'-DTURBOCIDER_ENABLE_PRIVATE_ANE={private}',
+                    str(ROOT/'tests/native/qwen21_checkpoint_recipe_test.cpp'),'-o',str(binary)],check=True,cwd=ROOT)
+                subprocess.run([str(binary),d],check=True,cwd=ROOT)
 
     def test_modelscope_pins_distinguish_turbo_and_convrot(self):
         spec=importlib.util.spec_from_file_location('qwen21_ms',ROOT/'tools/models/download_qwen21_modelscope.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)

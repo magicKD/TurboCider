@@ -63,11 +63,12 @@ inline bool stream_timestep_cache_request(const Request &r,bool turbo,bool convr
     // 32 transformer blocks. The four BF16 time projections stay unmodified.
     const bool edit = r.operation == "image.edit" && r.width == 1024 && r.height == 1024 &&
         streamed_people_request(r);
+    const bool gpu = !runtime_ane && (r.execution=="gpu" || r.execution=="auto") &&
+        r.hybrid_mlp_mode=="auto" && r.ane_manifest.empty();
     const bool eligible=r.model=="qwen-image-2.1" && r.residency=="streamed" && turbo && convrot_encoder && convrot_dit &&
-        dit_w8a8 && !runtime_ane && (r.execution=="gpu" || r.execution=="auto") &&
-        r.hybrid_mlp_mode=="auto" && r.qwen21_denoiser_backend=="mlx" &&
+        dit_w8a8 && (gpu || (runtime_ane && edit && convrot_stream_ane_edit(r))) && r.qwen21_denoiser_backend=="mlx" &&
         (generation || edit) && r.steps==8 && r.frames==1 && !r.audio &&
-        r.ane_manifest.empty() && r.encoder_ane_manifest.empty() && !r.qwen21_w8a8 && !r.qwen21_gpu_w8a16 &&
+        r.encoder_ane_manifest.empty() && !r.qwen21_w8a8 && !r.qwen21_gpu_w8a16 &&
         r.qwen21_gpu_full_ffn_blocks.empty() && r.qwen21_dit_cache=="off" && !r.prompt_enhance &&
         !r.prompt_enhance_edit_experimental && !r.streaming.active() && !r.memory_constrained.enabled && !r.memory_budget_bytes;
     if(option_enabled(raw))require(eligible,

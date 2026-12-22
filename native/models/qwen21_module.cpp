@@ -29,7 +29,7 @@ ModelModule qwen21_module() {
                         qwen21::maximum_streamed_turbo_tiny_side :
                     qwen21::maximum_streamed_turbo_canvas_pixels;
                 require(r.model_variant == "qwen-image-2.1-turbo" && r.operation == "image.edit" &&
-                        (staged_gpu || streamed_gpu) &&
+                        (staged_gpu || streamed_gpu || (qwen21::convrot_stream_ane_edit(r) && qwen21::streamed_people_request(r))) &&
                         r.allow_approximation && r.qwen21_reference_size == 1024 && r.steps == 8 &&
                         r.qwen21_dit_cache == "off" && !r.prompt_enhance && !r.streaming.active() &&
                         !r.memory_constrained.enabled && !r.memory_budget_bytes &&

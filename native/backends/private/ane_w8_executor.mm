@@ -301,8 +301,9 @@ PrivateW8Graph::PrivateW8Graph(GraphShape shape,size_t budget,const std::filesys
         p.streamed_convrot_mlx_bytes = streamed_convrot_mlx_bytes;
         if (streamed_convrot_mlx_bytes) {
             check(p.fixed_program && basis==W8Basis::ComfyH256 && shape.kind==Kind::SwiGLU &&
-                  shape.rows==1024 && shape.hidden==4096 && shape.width==4096 && !shape.lora_inputs &&
-                  p.function_rows.empty() && !p.a8_lookahead && !p.bf16_value_boundaries &&
+                  (shape.rows==1024 || shape.rows==2048 || shape.rows==4096) &&
+                  shape.hidden==4096 && shape.width==4096 && !shape.lora_inputs &&
+                  p.function_rows.empty() && !p.bf16_value_boundaries &&
                   !p.activation_group_size && !p.hidden_group_size,
                   "streamed W8 memory admission requires fixed base Comfy geometry");
             const auto scratch = capability_payload(shape);

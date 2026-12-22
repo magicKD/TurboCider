@@ -123,9 +123,11 @@ request's cache limit. The runtime keeps compact prefix K/V in memory when
 the device has enough headroom and can move them to a temporary file
 between steps if memory pressure rises. The two weight refill slots,
 eight-step schedule, reference budget and VAE settings are unchanged.
-The streamed edit runs on the GPU. The private streamed ANE diagnostic
-accepts 1,024 target tokens for 512×512 text-to-image generation. The
-1024×1024 edit has 4,096 target tokens plus a reference and text prefix.
+The packaged app runs these edits on the GPU. A separate
+[private ANE diagnostic](../experiments/qwen21-convrot/2026-12-22-m5-1024-edit-ane.md)
+can split the 4,096 target tokens of a single-reference edit without LoRA
+into decode tiles. In the paired test it was slower on average and changed
+some pixels. The 512×512 generation diagnostic still uses 1,024 tokens.
 
 Set `TURBOCIDER_QWEN21_STREAM_EDIT_FAST=0` before starting the runtime
 to restore separate rotations, 512-row batches, file-backed prefix K/V
