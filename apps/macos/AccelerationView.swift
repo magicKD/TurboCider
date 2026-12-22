@@ -847,7 +847,8 @@ struct ModelLoadingSettings<Supplemental: View>: View {
                 Text("分阶段释放").tag("component_staged")
                 Text("常驻").tag("resident")
                 if studio.draft.hasQwen21ConvrotStreamingSources || studio.draft.residency == "streamed" {
-                    Text("流式加载").tag("streamed").disabled(!studio.draft.activeLoRAs.isEmpty)
+                    Text("流式加载").tag("streamed")
+                        .disabled(!studio.draft.activeLoRAs.isEmpty && !studio.draft.supportsQwen21StreamedEditLoRA)
                 }
             }.disabled(locked)
             if studio.draft.residency == "streamed" {

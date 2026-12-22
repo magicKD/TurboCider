@@ -251,7 +251,8 @@ struct StudioView: View {
     private var qwenCanvasLocked: Bool {
         let sharedStagedEdit = studio.draft.usesQwen21SharedReferenceBudget && studio.draft.residency == "component_staged"
         return studio.draft.modelID == "qwen-image-2.1" &&
-            ((!studio.draft.activeLoRAs.isEmpty && !sharedStagedEdit) ||
+            ((!studio.draft.activeLoRAs.isEmpty && !sharedStagedEdit &&
+              !studio.draft.canStreamQwen21EditLoRA(width: 1024, height: 1024)) ||
              studio.draft.qwen21DiTCache != "off" || studio.draft.usesQwen21FastReferenceEncoding)
     }
     private func focusInput(_ asset: StudioAsset? = nil) {
@@ -1494,6 +1495,7 @@ struct StudioView: View {
                 }
                 Text(studio.draft.modelID == "seedvr2-3b" ? "SeedVR2 固定为单步恢复；不使用文本提示词，不自动截帧。"
                      : studio.draft.qwen21TurboLoRA != nil ? "Turbo 快速模式固定使用专用 6 步采样。"
+                     : studio.draft.hasQwen21TurboCheckpoint ? "Qwen Image 2.1 Turbo 固定使用 8 步采样。"
                      : studio.draft.usesQwen21FastReferenceEncoding ? "快速 512 参考编码使用基础采样：20–40 步，默认 40 步。可自行选择 25 步等配置。"
                      : studio.draft.modelID == "qwen-image-2.1" && (!studio.draft.activeLoRAs.isEmpty || studio.draft.qwen21DiTCache != "off") ? "普通 LoRA 与 DiT 缓存使用基础采样：20–40 步，默认 40 步。可自行选择 25 步等配置。"
                      : studio.draft.modelID.hasPrefix("z-image-turbo") ? "1–50 步，默认 \(model?.default_steps ?? 8) 步。其他步数的画质与加速收益需自行验证。" : "1–50 步，默认 \(model?.default_steps ?? 4) 步。")
@@ -1673,6 +1675,7 @@ struct StudioView: View {
                     }
                 }
                 Text(studio.draft.qwen21TurboLoRA != nil ? "六步 Viggle 使用单个适配器，强度固定为 1；关闭后保留文件。"
+                     : studio.draft.hasQwen21TurboCheckpoint ? "Turbo LoRA 使用纯 GPU、8 步采样。M5 16 GB 的 1024×1024 流式单图编辑可用一个已支持的 People Studio 适配器。"
                      : studio.draft.modelID == "qwen-image-2.1" ? "普通 LoRA 使用纯 GPU、20–40 步、512×512，最多 3 张参考图；单个适配器强度默认 1，可输入 −8 到 8。"
                      : "强度默认 1.0；取消勾选会保留文件和强度。可输入 −8 到 8。").font(.caption2).foregroundStyle(.secondary)
                 if studio.draft.qwen21TurboLoRA != nil {

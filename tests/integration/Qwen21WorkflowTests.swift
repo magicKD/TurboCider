@@ -707,6 +707,26 @@ import ImageIO
             try unchanged { _ in }
             return
         }
+        let adapterURL = output.deletingLastPathComponent().appendingPathComponent(PoseStudioAssets.Asset.adapter.filename)
+        try Data([0]).write(to: adapterURL)
+        let pose = StudioLoRA(path: adapterURL.path, strength: 0.75)
+        try unchanged { $0.loras = [pose, pose] }
+        try unchanged { $0.loras = [pose]; $0.assets = [asset, asset] }
+        try unchanged { $0.loras = [pose]; $0.loraStrategy = "merge" }
+        try unchanged { $0.loras = [pose]; $0.loras[0].role = "text_encoder" }
+        try unchanged { $0.loras = [pose]; $0.acceleration = StudioAcceleration(policy: "gpu_ane") }
+        var adapted = edit
+        adapted.assets = [asset]
+        adapted.loras = [pose, StudioLoRA(path: "disabled.safetensors", enabled: false)]
+        let streamed = adapted.resolvingQwen21Edit(systemJSON: m5)
+        let adaptedRequest = try streamed.request(output: output, systemJSON: m5)
+        guard adapted.residency == "component_staged", adaptedRequest.residency == "streamed",
+              adaptedRequest.execution == "gpu", adaptedRequest.lora_strategy == "inference_time",
+              adaptedRequest.steps == 8, adaptedRequest.loras?.count == 1,
+              adaptedRequest.loras?.first?.path == pose.path, adaptedRequest.loras?.first?.strength == pose.strength,
+              !streamed.allowsQwen21SharedCanvas(width: 512, height: 512, systemJSON: m5) else {
+            throw NativeFailure(message: "M5 Turbo edit did not preserve the single runtime adapter")
+        }
         for count in 1...3 {
             edit.assets = Array(repeating: asset, count: count)
             let resolved = edit.resolvingQwen21Edit(systemJSON: m5)

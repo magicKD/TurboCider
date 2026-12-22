@@ -121,7 +121,9 @@ enum EditingCanvasSizing {
         }
         if draft.modelID == "qwen-image-2.1", dimensions.width != 512 || dimensions.height != 512 {
             var restrictions: [String] = []
-            if !draft.activeLoRAs.isEmpty { restrictions.append(draft.hasQwen21TurboAdapter ? "六步 Viggle LoRA" : "普通 Qwen LoRA") }
+            if !draft.activeLoRAs.isEmpty && !draft.canStreamQwen21EditLoRA(width: dimensions.width, height: dimensions.height) {
+                restrictions.append(draft.hasQwen21TurboAdapter ? "六步 Viggle LoRA" : "普通 Qwen LoRA")
+            }
             if draft.qwen21DiTCache != "off" { restrictions.append("DiT 缓存") }
             if draft.usesQwen21FastReferenceEncoding { restrictions.append("快速 512 参考编码") }
             if !restrictions.isEmpty {

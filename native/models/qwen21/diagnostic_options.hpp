@@ -36,14 +36,14 @@ inline bool stream_vae_decode_only_request(const Request &r, bool prepare_only, 
             "Qwen streamed VAE decoder weights require GPU streamed image.generate without references and original final VAE decoding");
     return eligible;
 }
-// The planner and validate_people_stream_sources still enforce the device,
-// installation and W8A8 requirements. No change to memory admission.
+// streamed_people_request limits adapters to a single registered GPU asset.
+// The stream bank verifies the digest and every rank before binding it.
 inline bool stream_single_edit_fast(const Request &r, const char *raw) {
     require(binary_option_or_unset(raw), "Qwen streamed edit fast path requires 0 or 1");
     return (!raw || option_enabled(raw)) && r.model == "qwen-image-2.1" &&
         r.operation == "image.edit" && r.width == 1024 && r.height == 1024 &&
-        r.frames == 1 && !r.audio && r.inputs.size() == 1 && r.loras.empty() &&
-        streamed_people_request(r);
+        r.frames == 1 && !r.audio && r.inputs.size() == 1 && streamed_people_request(r) &&
+        (r.loras.empty() || standard_gpu_lora_route(r));
 }
 
 // Resolve from the original route before streaming normalizes execution to GPU.

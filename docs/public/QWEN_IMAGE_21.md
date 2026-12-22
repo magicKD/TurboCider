@@ -97,25 +97,39 @@ remains available through `qwen21_reference_size`.
 
 In the desktop editor, choose **流式加载** to use the shared reference pixel
 budget with a ConvRot installation. Choose **分阶段释放** to keep that budget
-for larger canvases or LoRA. **常驻** uses the standard reference scale by
+for larger canvases or other LoRAs. **常驻** uses the standard reference scale by
 default. LAN Web honors an explicit loading mode. Its Turbo edit default uses
-streamed weights when the installation and canvas qualify and no LoRA is active.
+streamed weights when the installation, canvas and adapter qualify.
 
 On Apple M5 with 16 GiB and macOS 26.4 or later, the desktop editor also
 supports **1024×1024** streamed edits with one to three references. Use
 the Turbo INT8 ConvRot transformer and encoder, eight GPU steps, minimum
-weight residency, Tiny VAE final decoding, preview off and no LoRA. For
+weight residency, Tiny VAE final decoding and preview off. For
 this square canvas the editor resolves a staged draft to streaming at
 submission time. It keeps a smaller shared budget if supplied, otherwise
 it shares 262,144 pixels across all references. Fine input details may be
 lost. Output stays at 1024×1024. The draft keeps its saved settings.
 
-With one reference and no LoRA, this 1024×1024 route shares the input
+For **one reference**, the editor accepts one supported People Studio
+rank-32 transformer LoRA, including VNCCS PoseStudio V3. Use the automatic
+or inference-time strategy. The engine verifies the opened adapter's SHA-256
+and all six projections in each of the 32 blocks. Stacked adapters, other
+LoRA files and GPU+ANE requests do not select this GPU optimization.
+
+With one reference, this 1024×1024 route shares the input
 transform and activation quantization across Q, K and V. A Metal pass
 normalizes Q and K, applies RoPE and packs the reference prefix with K/V.
 It preserves the BF16 rounding of MLX RMSNorm before and after the learned
 weight and the separate FP32 products in RoPE. The last prefill block only
 computes attention and feed-forward outputs for the target image.
+
+The LoRA uses the original unrotated activations. The Metal A projection
+reads BF16 operands directly and accumulates in FP32. It follows the original
+512-row MLX reduction order, with two partial products for the feed-forward
+gate/up projection and three for the output projection. The fused B kernel
+applies the adapter strength in FP32 before adding the base and rounding to
+BF16. When the original prefill has a one-row tail, that step retains its
+original matrix-vector calculation. Decoding still uses the fast path.
 
 The feed-forward network runs in batches of 2,048 rows. MLX can reuse
 up to 512 MiB of temporary buffers during denoising, subject to the
@@ -132,6 +146,11 @@ some pixels. The 512×512 generation diagnostic still uses 1,024 tokens.
 Set `TURBOCIDER_QWEN21_STREAM_EDIT_FAST=0` before starting the runtime
 to restore separate rotations, 512-row batches, file-backed prefix K/V
 and the 32 MiB cache cap.
+The LoRA optimization requires MLX's default NAX/TF32 path on Apple M5.
+Setting `TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B=0` also restores the
+original streamed adapter calculation. Both switches retain the adapter.
+See the [M5 GPU measurements](../experiments/qwen21-convrot/2026-12-22-m5-1024-edit-gpu.md)
+for the tested workloads, output comparisons and timing limits.
 
 For these edits and matching 1024×1024 People Studio requests with verified
 adapters, the runtime precomputes the eight BF16 timestep conditions and

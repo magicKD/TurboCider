@@ -1,5 +1,6 @@
 #include "pipeline.hpp"
 #include "../../backends/ane_memory.hpp"
+#include "../../backends/convrot_lora_fused_b.hpp"
 #include "../../components/vae/tiny.hpp"
 #include "../../media/image.hpp"
 #include "bf16_streaming.hpp"
@@ -91,7 +92,8 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     const bool people_stream = streamed_people_request(r);
     if (people_stream) validate_people_stream_sources(convrot_dit, convrot_encoder, w8a8_available);
     const bool single_edit = people_stream && stream_single_edit_fast(
-        requested, std::getenv("TURBOCIDER_QWEN21_STREAM_EDIT_FAST"));
+        requested, std::getenv("TURBOCIDER_QWEN21_STREAM_EDIT_FAST")) &&
+        (r.loras.empty() || dense_gpu::convrot_lora_fused_b_enabled(true));
     require(!runtime_ane || r.operation != "image.edit" || single_edit,
             "streamed ANE editing requires the single-reference fast path");
     const bool timestep_cache=stream_timestep_cache_request(requested,turbo,convrot_encoder,convrot_dit,
@@ -326,6 +328,7 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         if (single_edit) {
             denoise_cache.emplace(std::min(r.allocator_cache_bytes, uint64_t(512) << 20));
             result.selection += "; fused QKV normalization, RoPE and prefix packing; 2048-row FFN batches";
+            if (!r.loras.empty()) result.selection += "; GPU rank-32 LoRA with split-K FFN and fused B";
         }
         auto dit_plan=make_dit_plan();
         Weights factors;

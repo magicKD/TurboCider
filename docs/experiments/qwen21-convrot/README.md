@@ -9,6 +9,7 @@ observations.
 
 | Record | Scope |
 | --- | --- |
+| [M5 1024×1024 GPU edits](2026-12-22-m5-1024-edit-gpu.md) | Single-reference denoising, rank-32 LoRA, matched output checks and complete request times |
 | [M5 1024×1024 edit with GPU and ANE](2026-12-22-m5-1024-edit-ane.md) | Private decode tiling, measured ANE work, paired GPU results and image differences |
 | [M5 streaming and Runtime ANE](2026-11-07-m5-streaming.md) | Token-row embedding reads, exact generation, and the ANE timing boundary |
 | [Weight-cache budgets](2026-11-07-m5-weight-cache.md) | Fixed buffers, optional DiT retention, live eviction and measured memory/speed tradeoffs |

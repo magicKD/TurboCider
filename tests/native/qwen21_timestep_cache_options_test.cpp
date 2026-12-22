@@ -33,8 +33,25 @@ int main() {try {
                 "1024 streamed edit lost its timestep cache or explicit disable");
         auto adapted = edit;
         adapted.loras.push_back({"VNCCS_QI2_PoseStudioV3.safetensors", 1.f, "transformer"});
-        require(!stream_single_edit_fast(adapted, nullptr), "adapter enabled single-edit optimizations");
+        adapted.lora_strategy = "inference_time";
+        require(stream_single_edit_fast(adapted, nullptr) == (count == 1) &&
+                !stream_single_edit_fast(adapted, "0"), "single-edit adapter fast path or opt-out changed");
         require(selected(adapted, nullptr), "block-only streamed adapter lost timestep cache");
+        adapted.lora_strategy = "auto";
+        require(stream_single_edit_fast(adapted, nullptr) == (count == 1), "automatic runtime adapter route changed");
+        adapted.lora_strategy = "merge";
+        require(!stream_single_edit_fast(adapted, "1"), "merged adapter selected a runtime fast path");
+        adapted.lora_strategy = "inference_time";
+        adapted.execution = "gpu_ane";
+        require(!stream_single_edit_fast(adapted, "1"), "ANE edit accepted a runtime adapter");
+        adapted.execution = "gpu";
+        adapted.loras[0].path = "NSFW Qwen Lora.safetensors";
+        require(stream_single_edit_fast(adapted, "1") == (count == 1), "registered adapter not recognized");
+        adapted.loras.push_back({"VNCCS_QI2_PoseStudioV3.safetensors", 1.f, "transformer"});
+        require(!stream_single_edit_fast(adapted, "1"), "multiple streamed adapters accepted");
+        adapted.loras.pop_back();
+        adapted.loras[0].role = "text_encoder";
+        require(!stream_single_edit_fast(adapted, "1"), "adapter with unsupported role accepted");
     }
     auto single = edit;
     single.inputs.resize(1);

@@ -1013,7 +1013,7 @@ import UniformTypeIdentifiers
                 draft.qwen21ReferencePixelBudget = StudioDraft.qwen21DefaultSharedReferenceBudget
                 if input.residency == nil {
                     draft.residency = "streamed"
-                    if !draft.supportsQwen21ConvrotStreaming || !draft.activeLoRAs.isEmpty ||
+                    if !draft.supportsQwen21ConvrotStreaming ||
                         !draft.allowsQwen21SharedCanvas(width: draft.width, height: draft.height) {
                         draft.residency = "component_staged"
                     }

@@ -24,17 +24,58 @@
 #include <type_traits>
 namespace tc {
 bool convrot_w8a8_available() { return cider::convrot_w8a8_available(); }
-bool dense_gpu::convrot_lora_fused_b_enabled() {
-    static const bool enabled = [] {
+bool dense_gpu::convrot_lora_fused_b_enabled(bool streamed_edit) {
+    static const auto gpu = [] {
         const auto *value = std::getenv("TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B");
         require(!value || std::string_view(value) == "0" || std::string_view(value) == "1",
             "ConvRot fused LoRA B requires 0 or 1");
         const auto *tf32 = std::getenv("MLX_ENABLE_TF32");
         const auto *architecture = std::getenv("MLX_METAL_GPU_ARCH");
-        return (!value || std::string_view(value) == "1") && (!tf32 || std::string_view(tf32) == "1") &&
-            (!architecture || !*architecture) && convrot_w8a8_available() && device_info().gpu == "Apple M5 Pro";
+        if ((value && std::string_view(value) == "0") || (tf32 && std::string_view(tf32) != "1") ||
+            (architecture && *architecture) || !convrot_w8a8_available()) return std::string{};
+        return device_info().gpu;
     }();
-    return enabled;
+    return gpu == (streamed_edit ? "Apple M5" : "Apple M5 Pro");
+}
+
+Tensor dense_gpu::convrot_lora_rank32_a(const Tensor &x, const Tensor &down, bool ffn) {
+    require(x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) >= 2 &&
+        (x.shape(2) == 4096 || (ffn && x.shape(2) == 12288)) && x.dtype() == mx::bfloat16 &&
+        down.shape() == mx::Shape{32, x.shape(2)} && down.dtype() == mx::bfloat16,
+        "ConvRot rank-32 A has unsupported operands");
+    // The original 512-row FFN uses MLX split-K, even when increasing the
+    // row count would select a different GEMM. Match those FP32 partitions
+    // on the original BF16 inputs. Attention uses a single accumulation.
+    const int m = x.shape(1), k = x.shape(2);
+    const int parts = ffn ? (k == 4096 ? 2 : 3) : 1;
+    constexpr int bm = 16, bn = 32, lanes = 32;
+    static auto kernel = mx::fast::metal_kernel("tc_convrot_lora_rank32_a", {"x", "down"}, {"out"}, R"metal(
+        using namespace mpp::tensor_ops;
+        const uint row = threadgroup_position_in_grid.y * BM;
+        const uint part = threadgroup_position_in_grid.x;
+        auto a = tensor(const_cast<device bfloat *>(x) + part * BK,
+            dextents<int, 2>{BK, M}, array<int, 2>{1, K});
+        auto b = tensor(const_cast<device bfloat *>(down) + part * BK,
+            dextents<int, 2>{BK, N}, array<int, 2>{1, K});
+        auto aa = a.slice(0, row), bb = b.slice(0, 0);
+        matmul2d<matmul2d_descriptor(BM, N, BK, false, true, false), execution_simdgroup> op;
+        auto acc = op.template get_destination_cooperative_tensor<decltype(aa), decltype(bb), float>();
+        op.run(aa, bb, acc);
+        for (uint i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto index = acc.get_multidimensional_index(i);
+            if (row + index[1] < M)
+                out[((part * M + row + index[1]) * N) + index[0]] = acc[i];
+        }
+    )metal", "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n");
+    auto ranks = kernel({x, down}, {{parts, m, bn}}, {mx::float32},
+        {parts * lanes, (m + bm - 1) / bm, 1}, {lanes, 1, 1},
+        {{"M", m}, {"N", bn}, {"K", k}, {"BK", k / parts}, {"BM", bm}}, {}, false, {})[0];
+    if (parts == 1) return ranks;
+    auto result = slice_axis(ranks, 0, 0, 1);
+    for (int part = 1; part < parts; ++part)
+        result = result + slice_axis(ranks, 0, part, part + 1);
+    return result;
 }
 
 Tensor dense_gpu::convrot_lora_fused_b(const Tensor &ranks, const Tensor &up, float scale, const Tensor &base) {
@@ -749,9 +790,10 @@ Tensor Weights::add_runtime_projection_loras(const Tensor &x,Tensor output,const
     auto runtime = runtime_loras_.find(prefix);
     if (runtime != runtime_loras_.end()) {
         const bool fused_b = convrot_w8a8_ && prefix.starts_with("transformer_blocks.") &&
-            prefix.ends_with(".img_mlp.gate_up") && x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) >= 512 &&
-            output.shape(-1) >= 8192 && output.dtype() == mx::bfloat16 &&
-            dense_gpu::convrot_lora_fused_b_enabled() && convrot(prefix);
+            x.ndim() == 3 && x.shape(0) == 1 && output.dtype() == mx::bfloat16 &&
+            (streamed_edit_lora_ ? x.shape(1) >= 2 :
+                (prefix.ends_with(".img_mlp.gate_up") && x.shape(1) >= 512 && output.shape(-1) >= 8192)) &&
+            dense_gpu::convrot_lora_fused_b_enabled(streamed_edit_lora_) && convrot(prefix);
         for (const auto &adapter : runtime->second) {
             // Both matmuls use the original activation and FP32 rank math.
             // Prepared factors move only the lossless operand conversions.
@@ -759,7 +801,9 @@ Tensor Weights::add_runtime_projection_loras(const Tensor &x,Tensor output,const
                 !runtime_lora_b_epilogue_;
             const auto &down = prepared && adapter.down_fp32 ? *adapter.down_fp32 : adapter.down;
             const auto &up = prepared && adapter.up_fp32 ? *adapter.up_fp32 : adapter.up;
-            auto low = runtime_lora_rank(x,down,0,x.shape(-1));
+            auto low = fused_b && streamed_edit_lora_ && prepared
+                ? dense_gpu::convrot_lora_rank32_a(x, adapter.down, prefix.find(".img_mlp.") != std::string::npos)
+                : runtime_lora_rank(x,down,0,x.shape(-1));
             if (adapter.output_start == 0 && adapter.output_end == output.shape(-1)) {
                 if (fused_b && prepared && low.shape(-1) == 32 && (up.dtype() == mx::float32 || up.dtype() == mx::bfloat16))
                     output = dense_gpu::convrot_lora_fused_b(low, up, adapter.scale, output);

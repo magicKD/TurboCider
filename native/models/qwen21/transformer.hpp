@@ -154,8 +154,9 @@ class Transformer {
     void set_layer_weights(LayerWeights acquire, RetireWeights retire,
                            const Weights *loras = nullptr, StreamedBlocks mode = StreamedBlocks::Compiled) {
         require(bool(acquire)==bool(retire),"Qwen streamed source/retirement callbacks must be paired");
-        require(mode != StreamedBlocks::SingleEdit1024 || (acquire && !loras && config_ == TransformerConfig{}),
-                "Qwen 1024 edit blocks require the original streamed transformer without adapters");
+        require(mode != StreamedBlocks::SingleEdit1024 || (acquire && config_ == TransformerConfig{} &&
+                (!loras || (loras->has_runtime_loras() && !decode_mlp_ && !prefill_mlp_ && !plan_mlp_))),
+                "Qwen 1024 edit blocks require the original streamed transformer and GPU-only adapter projections");
         layer_weights_=std::move(acquire);retire_weights_=std::move(retire);
         streamed_loras_ = loras;
         streamed_blocks_ = mode;

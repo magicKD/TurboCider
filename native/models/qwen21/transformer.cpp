@@ -679,8 +679,11 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
     });
     // No later layer needs the final block's text and reference outputs.
     // Prefix keys and values are still saved for every decode step.
-    const bool target_only_prefill = !trace &&
-        (prefill_last_target_only_ || streamed_blocks_ == StreamedBlocks::SingleEdit1024);
+    // A final one-row FFN tile takes the MLX matrix-vector path. Keep that
+    // prefill intact, including the reference rows of the last block.
+    const bool fast_edit = streamed_blocks_ == StreamedBlocks::SingleEdit1024 &&
+        !(streamed_loras_ && !reuse && prefix_length % 512 == 1);
+    const bool target_only_prefill = !trace && (prefill_last_target_only_ || fast_edit);
     std::optional<Tensor> db_middle_input;
     bool db_skip = false;
     for (int i = 0; i < config_.layers; ++i) {
@@ -764,7 +767,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             bool streamed_convrot_split=false;
 #if TURBOCIDER_ENABLE_PRIVATE_ANE
             const char* opt_in=std::getenv("TURBOCIDER_QWEN21_CONVROT_STREAM_ANE");
-            streamed_convrot_split=split_this && plan==MLPPlan::SplitUntimed && reuse && plan_mlp_ &&
+            streamed_convrot_split=!streamed_loras_ && split_this && plan==MLPPlan::SplitUntimed && reuse && plan_mlp_ &&
                 retire_weights_ && !stage_mlp_ && !prefill_mlp_ &&
                 ((references.empty() && height==32 && width==32) ||
                  (streamed_blocks_==StreamedBlocks::SingleEdit1024 && references.size()==1 && height==64 && width==64)) &&
@@ -793,7 +796,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             // Only the token-local MLP can be split without changing attention.
             const bool chunk_ffn = streamed_blocks_ != StreamedBlocks::Compiled && dynamic_convrot_w8a8 && hidden.shape(1) > 2304 &&
                 !capture_ffn && !reuse_ffn_block && !trace && (!split_this || streamed_blocks_ == StreamedBlocks::SingleEdit1024);
-            const bool single_edit = chunk_ffn && streamed_blocks_ == StreamedBlocks::SingleEdit1024;
+            const bool single_edit = chunk_ffn && fast_edit;
             auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn, chunk_ffn, single_edit,
                           quantized_attention, attention_bits = staged_attention_bits_,
                           attention_cider = staged_attention_cider_,
@@ -810,7 +813,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     dynamic.bind_arrays(dynamic_keys, args, args.size() - dynamic_keys.size());
                     dynamic.set_convrot_w8a8(dynamic_convrot_w8a8);
                     if (streamed_loras_)
-                        dynamic.copy_runtime_loras_from(*streamed_loras_, "transformer_blocks." + std::to_string(i) + ".");
+                        dynamic.copy_runtime_loras_from(*streamed_loras_, "transformer_blocks." + std::to_string(i) + ".", single_edit);
                 }
                 const Weights &weights=dynamic_keys.empty() ? weights_ : dynamic;
                 // The last prefill block exports only target queries. Without

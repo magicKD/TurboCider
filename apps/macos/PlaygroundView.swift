@@ -359,6 +359,7 @@ struct PlaygroundView: View {
             Text("普通 LoRA 强度默认 1，可输入 −8 到 8。取消勾选会保留文件；参数不兼容时会提示原因。")
                 .font(.caption2).foregroundStyle(.secondary)
             if !state.settings.activeLoRAs.isEmpty && !state.settings.hasQwen21TurboAdapter &&
+                !state.settings.canStreamQwen21EditLoRA(width: state.settings.width, height: state.settings.height) &&
                 (state.settings.width != 512 || state.settings.height != 512) {
                 Text("普通 LoRA 当前需要 512×512 输出；恢复该画布或关闭 LoRA 后可生成。")
                     .font(.caption2).foregroundStyle(.orange)

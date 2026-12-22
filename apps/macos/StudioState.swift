@@ -616,11 +616,29 @@ struct StudioDraft: Codable, Sendable {
     static let qwen21DefaultSharedReferenceBudget = 512 * 512
     static let qwen21StreamedReferenceCanvasPixels = 768 * 512
 
+    // Match the native streamed People Studio allowlist. Replayed jobs may
+    // omit registration. The engine verifies the opened file's SHA and rank.
+    var supportsQwen21StreamedEditLoRA: Bool {
+        guard modelID == Qwen21Installation.modelID, hasQwen21TurboCheckpoint,
+              operation == "image.edit", activeAssets.count == 1, activeLoRAs.count == 1,
+              let adapter = activeLoRAs.first, adapter.role == "transformer", canUseLoRA(adapter),
+              adapter.strength.isFinite, (-8...8).contains(adapter.strength),
+              ["auto", "inference_time"].contains(loraStrategy) else { return false }
+        let url = URL(fileURLWithPath: adapter.path).standardizedFileURL
+        return [PoseStudioAssets.Asset.adapter, .adultAdapter].contains { asset in
+            guard url.lastPathComponent == asset.filename else { return false }
+            guard let item = adapter.registration else { return true }
+            return item.id == asset.libraryID && item.artifactSHA256 == asset.sha256 &&
+                URL(fileURLWithPath: item.path).standardizedFileURL == url
+        }
+    }
+
     // Only the square 1024 canvas has been qualified above the usual limit.
     // The native planner checks both ConvRot components and Metal W8A8 again.
     private func supportsQwen21Edit1024(systemJSON: String? = nil) -> Bool {
         guard modelID == Qwen21Installation.modelID, operation == "image.edit", steps == 8,
-              frames == 1, !audio, (1...3).contains(activeAssets.count), activeLoRAs.isEmpty,
+              frames == 1, !audio, (1...3).contains(activeAssets.count),
+              activeLoRAs.isEmpty || supportsQwen21StreamedEditLoRA,
               (acceleration?.policy ?? "gpu") == "gpu", profilePath.isEmpty, !usesRuntimeANE,
               acceleration?.manifest.isEmpty != false, acceleration?.sourceManifest.isEmpty != false,
               !usesPublicStreaming, !promptEnhance, !promptEnhanceEditExperimental, qwen21DiTCache == "off",
@@ -631,6 +649,11 @@ struct StudioDraft: Codable, Sendable {
             return Qwen21Installation.supportsM5Streaming(at: modelPath, hardware: AccelerationHardware(systemJSON: systemJSON))
         }
         return Qwen21Installation.supportsM5Streaming(at: modelPath)
+    }
+
+    func canStreamQwen21EditLoRA(width: Int, height: Int) -> Bool {
+        width == 1024 && height == 1024 && ["streamed", "component_staged"].contains(residency) &&
+            !activeLoRAs.isEmpty && supportsQwen21Edit1024()
     }
 
     // Resolve the desktop fallback on a copy. Other canvases, text generation
@@ -659,7 +682,7 @@ struct StudioDraft: Codable, Sendable {
 
     func sharedQwen21CanvasHint(limit: Int) -> String {
         if residency == "streamed", Qwen21Installation.supportsM5Streaming(at: modelPath) {
-            return "1024×1024 需 1–3 张参考图、GPU、Tiny VAE 最终解码和最低权重占用，关闭预览和 LoRA。其他画幅最多 \(limit.formatted()) 像素，单边不超过 2048。"
+            return "1024×1024 需 1–3 张参考图、GPU、Tiny VAE 最终解码和最低权重占用，关闭预览。单图可用一个已支持的 People Studio LoRA。其他画幅最多 \(limit.formatted()) 像素，单边不超过 2048。"
         }
         return "共享参考图预算下，画布最多 \(limit.formatted()) 像素，单边不超过 2048。"
     }
@@ -667,7 +690,7 @@ struct StudioDraft: Codable, Sendable {
     func allowsQwen21SharedCanvas(width: Int, height: Int, systemJSON: String? = nil) -> Bool {
         guard let maximum = qwen21SharedReferenceCanvasPixelLimit,
               (64...2048).contains(width), (64...2048).contains(height) else { return false }
-        return width * height <= maximum ||
+        return (width * height <= maximum && (residency != "streamed" || activeLoRAs.isEmpty)) ||
             (residency == "streamed" && width == 1024 && height == 1024 && supportsQwen21Edit1024(systemJSON: systemJSON))
     }
 
@@ -1206,7 +1229,7 @@ struct StudioDraft: Codable, Sendable {
             }
             guard allowsQwen21SharedCanvas(width: width, height: height, systemJSON: systemJSON) else {
                 if residency == "streamed", width == 1024, height == 1024 {
-                    throw NativeFailure(message: "1024×1024 流式编辑需要 M5 16 GB、双 INT8 ConvRot、1–3 张参考图、Tiny VAE 最终解码和最低权重占用。请关闭预览和 LoRA。")
+                    throw NativeFailure(message: "1024×1024 流式编辑需要 M5 16 GB、双 INT8 ConvRot、1–3 张参考图、Tiny VAE 最终解码和最低权重占用。请关闭预览。使用 LoRA 时限单图和一个已支持的 People Studio 适配器。")
                 }
                 throw NativeFailure(message: "当前 Turbo 加载方式的共享参考图预算要求宽高各不超过 2048 像素，总画布不超过 \(maximum) 像素。")
             }
@@ -1223,9 +1246,10 @@ struct StudioDraft: Codable, Sendable {
                     ? "启用 Tiny VAE 最终解码后可使用 1024×1024。" : "请调整尺寸或切换常驻加载。"
                 throw NativeFailure(message: "当前 Qwen ConvRot 流式文生图最高支持 \(maxSide)×\(maxSide)。" + guidance)
             }
-            guard !usesANE, profilePath.isEmpty, activeLoRAs.isEmpty, !promptEnhance, qwen21DiTCache == "off",
+            guard !usesANE, profilePath.isEmpty, activeLoRAs.isEmpty || supportsQwen21StreamedEditLoRA,
+                  !promptEnhance, qwen21DiTCache == "off",
                   !qwen21DiTW8A8, !qwen21DiTSmoothQuantConvRot else {
-                throw NativeFailure(message: "Qwen ConvRot 流式加载使用 GPU，请关闭 ANE、LoRA、提示词增强和额外的 DiT 缓存。")
+                throw NativeFailure(message: "Qwen ConvRot 流式加载使用 GPU，请关闭 ANE、提示词增强和额外的 DiT 缓存。LoRA 仅支持 1024×1024 单图编辑中的一个 People Studio 适配器。")
             }
         }
         if usesPublicStreaming {
@@ -1370,9 +1394,8 @@ struct StudioDraft: Codable, Sendable {
                 guard hasQwen21TurboCheckpoint ? steps == 8 : (20...40).contains(steps) else {
                     throw NativeFailure(message: "普通 Qwen LoRA 需沿用当前模型的采样步数。")
                 }
-                let sharedStagedCanvas = usesQwen21SharedReferenceBudget && hasQwen21TurboCheckpoint &&
-                    residency == "component_staged"
-                guard (width == 512 && height == 512) || sharedStagedCanvas else {
+                // Shared canvases and the streamed adapter policy were validated above.
+                guard (width == 512 && height == 512) || usesQwen21SharedReferenceBudget else {
                     throw NativeFailure(message: "普通 Qwen LoRA 需要 512×512 画布。")
                 }
                 if qwen21DiTCache != "off" || promptEnhance || residency == "streamed" {
@@ -2437,8 +2460,9 @@ final class StudioState: ObservableObject {
               ["resident", "component_staged", "streamed"].contains(residency) else { return }
         var updated = draft
         if residency == "streamed" {
-            guard updated.hasQwen21ConvrotStreamingSources, updated.activeLoRAs.isEmpty else {
-                message = "流式编辑需要 ConvRot 权重，且不能同时启用 LoRA。"
+            guard updated.hasQwen21ConvrotStreamingSources,
+                  updated.activeLoRAs.isEmpty || updated.supportsQwen21StreamedEditLoRA else {
+                message = "流式编辑需要 ConvRot 权重。使用 LoRA 时限 1024×1024 单图和一个已支持的 People Studio 适配器。"
                 return
             }
             updated.qwen21ReferenceSize = 1024

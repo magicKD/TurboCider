@@ -688,22 +688,50 @@ void qwen_prepared_lora_cases(const std::filesystem::path &adapter, bool has_w8a
               << (has_w8a8 ? "true" : "false") << '\n';
 }
 
+void qwen_streamed_rank_cases() {
+    // Compare to the unmodified streamed FFN's 512-row MLX matmuls.
+    // Attention projects the entire sequence in a single matmul.
+    const auto values = [](mx::Shape shape, int seed) {
+        return mx::astype(mx::random::normal(shape, mx::float32, mx::random::key(seed)), mx::bfloat16);
+    };
+    for (const auto shape : {std::array{4096, 4096}, std::array{5147, 4096}, std::array{2048, 4096},
+                             std::array{2048, 12288}, std::array{1051, 4096}, std::array{27, 12288}}) {
+        const auto [rows, width] = shape;
+        const bool ffn = rows < 4096;
+        const auto x = values({1, rows, width}, rows);
+        const auto down = values({32, width}, width);
+        std::vector<array> tiles;
+        const int chunk = ffn ? 512 : rows;
+        for (int i = 0; i < rows; i += chunk) {
+            const auto tile = tc::slice_axis(x, 1, i, std::min(i + chunk, rows));
+            tiles.push_back(mx::matmul(mx::astype(tile, mx::float32), mx::transpose(mx::astype(down, mx::float32))));
+        }
+        const auto expected = mx::concatenate(tiles, 1);
+        const auto actual = tc::dense_gpu::convrot_lora_rank32_a(x, down, ffn);
+        check(same_bytes(expected, actual), "streamed rank-32 A changed original FP32 ranks");
+    }
+    std::cout << "qwen_streamed_lora_a=PASS cases=6 exact_bytes=true\n";
+}
+
 void qwen_fused_b_cases() {
+    const bool streamed = tc::device_info().gpu == "Apple M5";
     const auto *fused = std::getenv("TURBOCIDER_QWEN21_CONVROT_LORA_FUSED_B");
     if (fused && std::string_view(fused) == "0") {
-        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(), "explicit fused B opt-out was ignored");
+        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(streamed), "explicit fused B opt-out was ignored");
         std::cout << "qwen_convrot_fused_b=SKIP explicitly disabled\n";
         return;
     }
     const auto *tf32 = std::getenv("MLX_ENABLE_TF32");
     const auto *architecture = std::getenv("MLX_METAL_GPU_ARCH");
     if ((tf32 && std::string_view(tf32) != "1") || (architecture && *architecture) ||
-        tc::device_info().gpu != "Apple M5 Pro") {
-        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(), "fused B was enabled outside its qualified MLX route");
+        (!streamed && tc::device_info().gpu != "Apple M5 Pro")) {
+        check(!tc::dense_gpu::convrot_lora_fused_b_enabled(streamed), "fused B was enabled outside its qualified MLX route");
         std::cout << "qwen_convrot_fused_b=SKIP unqualified MLX route\n";
         return;
     }
-    check(tc::dense_gpu::convrot_lora_fused_b_enabled(), "M5 TF32 fused B path must default on");
+    check(tc::dense_gpu::convrot_lora_fused_b_enabled(streamed), "M5 TF32 fused B path must default on");
+    check(!tc::dense_gpu::convrot_lora_fused_b_enabled(!streamed), "fused B escaped its device policy");
+    if (streamed) qwen_streamed_rank_cases();
     const auto reference = [](const array &ranks, const array &up, float scale, const array &base) {
         const auto product = mx::matmul(ranks, mx::transpose(mx::astype(up, mx::float32)));
         const auto scaled = product * array(scale, mx::float32);
@@ -769,7 +797,8 @@ int main(int argc,char** argv) { try {
     const bool has_w8a8=cider::convrot_w8a8_available();
 #ifndef TC_CONVROT_PRIMITIVE_ONLY
     if (argc == 2 && std::string_view(argv[1]) == "--check-routing") {
-        std::cout << has_w8a8 << ' ' << tc::dense_gpu::convrot_lora_fused_b_enabled() << '\n';
+        std::cout << has_w8a8 << ' ' << tc::dense_gpu::convrot_lora_fused_b_enabled() << ' '
+                  << tc::dense_gpu::convrot_lora_fused_b_enabled(true) << '\n';
         return 0;
     }
     if(argc==2) {
