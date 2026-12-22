@@ -88,6 +88,8 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     require(!runtime_ane || (turbo && dit_w8a8), "ConvRot streaming Runtime ANE requires the original Turbo ConvRot DiT and GPU W8A8");
     const bool people_stream = streamed_people_request(r);
     if (people_stream) validate_people_stream_sources(convrot_dit, convrot_encoder, w8a8_available);
+    const bool single_edit = people_stream && stream_single_edit_fast(
+        requested, std::getenv("TURBOCIDER_QWEN21_STREAM_EDIT_FAST"));
     const bool timestep_cache=stream_timestep_cache_request(requested,turbo,convrot_encoder,convrot_dit,
         dit_w8a8,runtime_ane,std::getenv("TURBOCIDER_QWEN21_STREAM_TIMESTEP_CACHE"));
     const auto bf16_mode = convrot ? StreamWeightMode::Bf16ConvRotCompanion : StreamWeightMode::Bf16;
@@ -314,6 +316,13 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     emit("load_qwen21_transformer", 0, 1);
     const auto denoise_start = Clock::now();
     bf16_stream_scope([&] {
+        // Allow reuse of the larger FFN tiles during denoising only.
+        // Encoding and final decoding keep the lower cache ceiling.
+        std::optional<ScopedCacheLimit> denoise_cache;
+        if (single_edit) {
+            denoise_cache.emplace(std::min(r.allocator_cache_bytes, uint64_t(512) << 20));
+            result.selection += "; fused QKV normalization, RoPE and prefix packing; 2048-row FFN batches";
+        }
         auto dit_plan=make_dit_plan();
         Weights factors;
         bind_people_adapter(dit_plan, factors);
@@ -344,10 +353,12 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
             if (hybrid) hybrid->retire(layer);
 #endif
             bank.retire(layer);
-        }, factors.has_runtime_loras() ? &factors : nullptr, people_stream);
+        }, factors.has_runtime_loras() ? &factors : nullptr,
+            single_edit ? Transformer::StreamedBlocks::SingleEdit1024 :
+            people_stream ? Transformer::StreamedBlocks::Chunked : Transformer::StreamedBlocks::Compiled);
         const char *prefix_mode_option = std::getenv("TURBOCIDER_QWEN21_STREAM_PREFIX_KV");
         const std::string_view prefix_mode = prefix_mode_option ? prefix_mode_option :
-            (people_stream ? "disk" : "auto");
+            (people_stream && !single_edit ? "disk" : "auto");
         if (!references.empty())
             require(prefix_mode == "auto" || prefix_mode == "memory" || prefix_mode == "disk",
                     "Qwen streamed reference K/V mode must be auto, memory or disk");

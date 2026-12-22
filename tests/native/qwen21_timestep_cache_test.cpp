@@ -165,6 +165,23 @@ int main() {try {
     b=cached.forward(latent_b,new_context,schedule[0],1,4,true,nullptr,{},&tiny_frames[0]);
     a=base.forward(latent_a,new_context,schedule[0],1,4,false);
     require(same_bits(a,b),"failed unprepared re-entry invalidated valid external frames");++full_forwards;
+    // Two interleaved visual references exercise both modulation rows on
+    // prefill, then the target row with the same cached prefix for seven steps.
+    std::vector<ReferenceLatents> refs{
+        {mx::reshape(matrix(2,64,1200),{1,2,64}),{1,2,1}},
+        {mx::reshape(matrix(4,64,1201),{1,4,64}),{2,2,3}}};
+    base.reset();cached.reset();
+    for(size_t step=0;step<schedule.size();++step) {
+        auto plain=base.forward(latent_a,new_context,schedule[step],2,2,true,nullptr,refs);
+        auto prepared=cached.forward(latent_b,new_context,schedule[step],2,2,true,nullptr,refs,&tiny_frames[step]);
+        require(same_bits(plain,prepared),"time cache changed reference-edit velocity");
+        const float dt=turbo_sigma_nodes[step+1]-schedule[step];
+        latent_a=latent_a+plain*Tensor(dt,mx::bfloat16);
+        latent_b=latent_b+prepared*Tensor(dt,mx::bfloat16);
+        require(same_bits(latent_a,latent_b) && cached.prefix_matches(new_context,2,2,refs),
+                "time cache changed reference-edit latents or prefix identity");
+        ++full_forwards;
+    }
     std::vector<Frame> dangling;
     {Transformer temporary(base_weights,tiny_config());dangling=temporary.prepare_timestep_conditions(schedule,mx::bfloat16,source_sha);}
     rejects([&]{cached.forward(latent_b,new_context,schedule[0],1,4,true,nullptr,{},&dangling[0]);},"owner mismatch");

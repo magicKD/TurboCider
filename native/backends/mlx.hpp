@@ -223,6 +223,8 @@ class Weights {
     Tensor project(const Tensor &, const std::string &) const;
     std::vector<Tensor> project_many(const Tensor &,
                                      const std::vector<std::string> &) const;
+    std::vector<Tensor> project_many(const Tensor &, const std::vector<std::string> &,
+                                     bool prefer_shared_a8) const;
     // Project one aligned matrix slice. The input contains exactly the
     // selected column range; this is used by exact tensor-parallel MLP
     // branches without materializing the full gate/up activation. Runtime

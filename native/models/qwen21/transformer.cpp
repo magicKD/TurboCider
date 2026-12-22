@@ -677,6 +677,10 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
     static auto split_residual = mx::compile([](const std::vector<Tensor> &a) {
         return std::vector<Tensor>{a[0] + a[1] * a[2]};
     });
+    // No later layer needs the final block's text and reference outputs.
+    // Prefix keys and values are still saved for every decode step.
+    const bool target_only_prefill = !trace &&
+        (prefill_last_target_only_ || streamed_blocks_ == StreamedBlocks::SingleEdit1024);
     std::optional<Tensor> db_middle_input;
     bool db_skip = false;
     for (int i = 0; i < config_.layers; ++i) {
@@ -712,8 +716,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             db_middle_input = hidden;
             db_consecutive_steps_ = 0;
         }
-        const bool target_only_block = prefill_last_target_only_ && !reuse && !trace &&
-                                       i == config_.layers - 1;
+        const bool target_only_block = target_only_prefill && !reuse && i == config_.layers - 1;
         // On the final decode step the immediately preceding hybrid FFN
         // output can be reused without touching Core ML's shared backing.
         // The capture path below owns an independent copy per layer.
@@ -786,9 +789,10 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
             const bool profile_segments = profile_prefill_segments_ && !reuse && !split_this && i == 0;
             // Bound the 24,576-column FP32 gate/up projection on long sequences.
             // Only the token-local MLP can be split without changing attention.
-            const bool chunk_ffn = chunk_streamed_ffn_ && dynamic_convrot_w8a8 && hidden.shape(1) > 2304 &&
+            const bool chunk_ffn = streamed_blocks_ != StreamedBlocks::Compiled && dynamic_convrot_w8a8 && hidden.shape(1) > 2304 &&
                 !capture_ffn && !reuse_ffn_block && !trace && !split_this;
-            auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn, chunk_ffn,
+            const bool single_edit = chunk_ffn && streamed_blocks_ == StreamedBlocks::SingleEdit1024;
+            auto block = [this, i, reuse, prefix_length, split_this, external_qkv, capture_ffn, chunk_ffn, single_edit,
                           quantized_attention, attention_bits = staged_attention_bits_,
                           attention_cider = staged_attention_cider_,
                           target_only_block,
@@ -811,7 +815,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                 // a fused QKV/RoPE kernel, avoid projecting and rotating Q for
                 // the discarded text/reference rows; K/V still cover every
                 // row for target attention and the next-step prefix cache.
-                const bool short_q = target_only_block && !fused_qkv_ && !external_qkv &&
+                const bool short_q = target_only_block && !fused_qkv_ && !external_qkv && !single_edit &&
                                      !fused_norm_rope && !metal_rope;
                 auto mark_start = Clock::now();
                 if (profile_ops) {
@@ -869,6 +873,16 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                         metal::prepare_corrected_qkv(input,corrected_qkv_->at(i),low,up,scales,
                         weights.at(p+".attn.norm_q.weight"),weights.at(p+".attn.norm_k.weight"),cosine,sine,32);
                     q=all[0];k=all[1];v=all[2];
+                } else if (single_edit) {
+                    // H256 and activation quantization have identical inputs for
+                    // all three projections. The prefix never aliases the shared
+                    // allocation: the Metal pass writes independent head buffers.
+                    auto raw = weights.project_many(input,
+                        {p + ".attn.to_q", p + ".attn.to_k", p + ".attn.to_v"}, true);
+                    auto prepared = metal::prepare_streamed_qkv(raw[0], raw[1], raw[2],
+                        weights.at(p + ".attn.norm_q.weight"), weights.at(p + ".attn.norm_k.weight"),
+                        cosine, sine, reuse ? &args[7] : nullptr, reuse ? &args[8] : nullptr);
+                    q = prepared[0]; k = prepared[1]; v = prepared[2];
                 } else if(reuse && !cider_cache_ && weights.convrot_w8a8() && convrot_shared_a8_enabled()) {
                     // Decode outputs are consumed within this block. Preserve
                     // independent prefill V storage: its prefix enters the KV
@@ -882,9 +896,11 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     k = project_dit(input, weights, p + ".attn.to_k");
                     v = heads(project_dit(input, weights, p + ".attn.to_v"), config_.heads, config_.head_dim);
                 }
-                if (chunk_ffn) mx::eval(q, k, v);
+                const bool sync_attention = chunk_ffn && !single_edit;
+                if (sync_attention) mx::eval(q, k, v);
                 mark("qkv_projection", {q, k, v});
-                if (fused_qkv_ || (reuse && corrected_qkv_enabled())) {
+                const bool prepared_qk = single_edit || fused_qkv_ || (reuse && corrected_qkv_enabled());
+                if (prepared_qk) {
                     // Q/K normalization and RoPE are part of the projection.
                 } else if (fused_norm_rope) {
                     auto pair = metal::prepare_qk(q, k,
@@ -897,22 +913,24 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     k = mx::fast::rms_norm(heads(k, config_.heads, config_.head_dim),
                                            weights.at(p + ".attn.norm_k.weight"), config_.epsilon);
                 }
-                if (!fused_qkv_ && !(reuse && corrected_qkv_enabled()) && !fused_norm_rope && metal_rope) {
+                if (!prepared_qk && !fused_norm_rope && metal_rope) {
                     auto pair = rope_pairs_pair(q, k, cosine, sine);
                     q = pair[0]; k = pair[1];
-                } else if (!fused_qkv_ && !(reuse && corrected_qkv_enabled()) && !fused_norm_rope) {
+                } else if (!prepared_qk && !fused_norm_rope) {
                     q = rotate(q,
                         short_q ? slice_axis(cosine, 0, prefix_length, cosine.shape(0)) : cosine,
                         short_q ? slice_axis(sine, 0, prefix_length, sine.shape(0)) : sine);
                     k = rotate(k, cosine, sine);
                 }
-                if (chunk_ffn) mx::eval(q, k);
+                if (sync_attention) mx::eval(q, k);
                 mark("qk_norm_rope", {q, k});
                 Tensor output = hidden;
                 auto pk = k, pv = v;
                 if (reuse) {
-                    k = mx::concatenate({args[7], k}, 2);
-                    v = mx::concatenate({args[8], v}, 2);
+                    if (!single_edit) {
+                        k = mx::concatenate({args[7], k}, 2);
+                        v = mx::concatenate({args[8], v}, 2);
+                    }
                     output = attend(q, k, v);
                 } else if (target_only_block) {
                     // This is the last block: no later layer consumes its
@@ -969,7 +987,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     output = mx::concatenate(segments, 1);
                 }
                 if (chunk_ffn) {
-                    mx::eval(output);
+                    if (sync_attention) mx::eval(output);
                     if (!reuse) {
                         pk = mx::contiguous(pk);
                         pv = mx::contiguous(pv);
@@ -989,11 +1007,12 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     ? staged_attention_project(output, args, 18, attention_bits, attention_cider)
                     : project_dit(output, weights, p + ".attn.to_out.0");
                 mark("attention_output_projection", {projected});
-                hidden = hidden + mx::tanh(mods[1]) * projected;
+                hidden = single_edit ? split_residual({hidden, mx::tanh(mods[1]), projected})[0]
+                                     : hidden + mx::tanh(mods[1]) * projected;
                 auto after_attention = hidden;
                 input = layer_norm(hidden, config_.epsilon) * (Tensor(1.f, hidden.dtype()) + mods[2]);
                 if (chunk_ffn) {
-                    mx::eval(hidden, input);
+                    if (sync_attention) mx::eval(hidden, input);
                     output = projected = Tensor(0.f);
                 }
                 mark("attention_residual_ffn_input", {input});
@@ -1004,15 +1023,22 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     feed = args[9];
                 } else if (chunk_ffn) {
                     std::vector<Tensor> parts;
-                    constexpr int chunk = 512;
+                    // Two batches cover the target. The layer retirement fence
+                    // below still waits for all readers of the streamed weights.
+                    const int chunk = single_edit ? 2048 : 512;
                     for (int start = 0; start < input.shape(1); start += chunk) {
                         const auto rows = slice_axis(input, 1, start, std::min(start + chunk, input.shape(1)));
                         auto gate = project_dit(rows, weights, p + ".img_mlp.gate_up");
                         const int half = gate.shape(-1) / 2;
-                        auto product = silu(slice_axis(gate, -1, 0, half)) *
-                            slice_axis(gate, -1, half, gate.shape(-1));
+                        auto left = slice_axis(gate, -1, 0, half);
+                        auto right = slice_axis(gate, -1, half, gate.shape(-1));
+                        static auto swiglu = mx::compile([](const std::vector<Tensor> &a) {
+                            return std::vector<Tensor>{a[0] * mx::sigmoid(a[0]) * a[1]};
+                        }, true);
+                        auto product = single_edit ? swiglu({left, right})[0] : silu(left) * right;
                         auto down = project_dit(product, weights, p + ".img_mlp.out");
-                        mx::eval(down);
+                        if (single_edit) mx::async_eval(down);
+                        else mx::eval(down);
                         parts.push_back(std::move(down));
                     }
                     feed = mx::concatenate(parts, 1);
@@ -1033,7 +1059,8 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     feed = project_dit(ff, weights, p + ".img_mlp.out");
                 }
                 mark("ffn_gate_up", {ff});
-                hidden = hidden + mx::tanh(mods[3]) * feed;
+                hidden = single_edit ? split_residual({hidden, mx::tanh(mods[3]), feed})[0]
+                                     : hidden + mx::tanh(mods[3]) * feed;
                 mark("ffn_down_residual", {hidden});
                 if (tracing) return std::vector<Tensor>{hidden, pk, pv, attention_input, q, k, v, output, projected, after_attention, input, ff};
                 if (capture_ffn) return std::vector<Tensor>{hidden, feed};
@@ -1228,7 +1255,7 @@ Tensor Transformer::forward(const Tensor &latents, const Tensor &text, float tim
                     "Qwen21 DBCache middle residual retained an unfinished graph");
         }
     }
-    if (!reuse && !(prefill_last_target_only_ && !trace))
+    if (!reuse && !target_only_prefill)
         hidden = slice_axis(hidden, 1, prefix_length, hidden.shape(1));
     auto out_scale = mx::reshape(slice_axis(prepared_timestep ? prepared_timestep->raw_output_scale_ :
         project_dit(silu(*temb), weights_, "norm_out.linear"), 0, 0, 1), {1, 1, config_.hidden()});

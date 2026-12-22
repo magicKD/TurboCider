@@ -41,7 +41,7 @@ class ScopedTestEnvironment {
   public:
     ScopedTestEnvironment(const char* name,const char* value):name_(name),had_previous_(std::getenv(name)!=nullptr) {
         if(had_previous_)previous_=std::getenv(name);
-        check(setenv(name,value,1)==0,"could not configure test environment");
+        check((value ? setenv(name,value,1) : unsetenv(name))==0,"could not configure test environment");
     }
     ~ScopedTestEnvironment() {
         if(had_previous_)setenv(name_.c_str(),previous_.c_str(),1);
@@ -456,6 +456,19 @@ void shared_weights_cases(const std::filesystem::path& adapter={}) {
           "Weights::project_many did not share one A8 dispatch");
     check(values(full)==values(many[0]) && values(full)==values(many[1]),"shared projection or bias boundary changed");
     check(same_bytes(full,many[0]) && same_bytes(full,many[1]),"shared typed bias changed signed-zero or rounding bytes");
+    // The single-edit preference is local to one projection group. An
+    // explicit disable must still win, including for three Q/K/V inputs.
+    for (bool disable : {false, true}) {
+        const ScopedTestEnvironment mode("TURBOCIDER_QWEN21_CONVROT_SHARED_A8", disable ? "0" : nullptr);
+        const auto before = cider::convrot_w8a8_quant_stats();
+        auto qkv = source.project_many(x, {"p", "p", "p"}, true);
+        mx::eval(qkv);
+        const auto after = cider::convrot_w8a8_quant_stats();
+        check(after.dispatches - before.dispatches == (disable ? 3u : 1u),
+              "local shared A8 preference ignored its override");
+        for (const auto& projection : qkv)
+            check(same_bytes(full, projection), "local shared A8 changed projection bits");
+    }
     auto slice=source.project_base_slice(x,"p",1,32,0,512,false);
     auto partial=source.project_base_slice_fp32(x,"p",1,32,0,512);mx::eval(slice,partial);
     check(values(slice)==values(mx::astype(partial,x.dtype())),"FP32 partial was narrowed before the join");

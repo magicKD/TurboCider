@@ -147,15 +147,18 @@ class Transformer {
     }
     using LayerWeights=std::function<const Weights &(int)>;
     using RetireWeights=std::function<void(int)>;
+    enum class StreamedBlocks { Compiled, Chunked, SingleEdit1024 };
     // Explicit private streaming: W is a dynamic graph argument, never a
     // captured slot value. ALL block/KV outputs complete before retirement.
     // LoRA factors are request-owned and outlive this transformer.
     void set_layer_weights(LayerWeights acquire, RetireWeights retire,
-                           const Weights *loras = nullptr, bool chunk_ffn = false) {
+                           const Weights *loras = nullptr, StreamedBlocks mode = StreamedBlocks::Compiled) {
         require(bool(acquire)==bool(retire),"Qwen streamed source/retirement callbacks must be paired");
+        require(mode != StreamedBlocks::SingleEdit1024 || (acquire && !loras && config_ == TransformerConfig{}),
+                "Qwen 1024 edit blocks require the original streamed transformer without adapters");
         layer_weights_=std::move(acquire);retire_weights_=std::move(retire);
         streamed_loras_ = loras;
-        chunk_streamed_ffn_ = chunk_ffn;
+        streamed_blocks_ = mode;
         prefill_blocks_.clear();decode_blocks_.clear();
     }
     // Decode-only FFN split: prefill remains exact GPU so cached
@@ -327,7 +330,7 @@ class Transformer {
     LayerWeights layer_weights_;
     RetireWeights retire_weights_;
     const Weights *streamed_loras_ = nullptr;
-    bool chunk_streamed_ffn_ = false;
+    StreamedBlocks streamed_blocks_ = StreamedBlocks::Compiled;
     int prefill_first_block_ = 0, decode_first_block_ = 0;
     Tensor embedding(float timestep, mx::Dtype) const;
     bool plain_prefix_route(bool allow_db_cache = false, bool allow_direct_qkv = false,bool allow_lora_swiglu = false) const;

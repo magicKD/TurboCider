@@ -173,6 +173,8 @@ import UniformTypeIdentifiers
         studio.draft.modelID = "qwen-image-2.1"; studio.draft.operation = "image.edit"
         studio.draft.modelPaths[studio.draft.modelID] = root.path
         studio.draft.prompt = "Preserve reference order"; studio.draft.width = 512; studio.draft.height = 512
+        // A 25-step Qwen edit cannot inherit the 16 GiB FLUX starter's streamed residency.
+        studio.draft.residency = "component_staged"
         studio.draft.steps = 25; studio.draft.acceleration = StudioAcceleration(policy: "gpu")
         let fit = await studio.prepareAsset(id: originalAssets[0].id, preset: .fit512)
         let automatic = await studio.prepareAsset(id: originalAssets[1].id, preset: .automatic)

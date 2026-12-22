@@ -615,6 +615,62 @@ struct StudioDraft: Codable, Sendable {
     }
     static let qwen21DefaultSharedReferenceBudget = 512 * 512
     static let qwen21StreamedReferenceCanvasPixels = 768 * 512
+
+    // Only the square 1024 canvas has been qualified above the usual limit.
+    // The native planner checks both ConvRot components and Metal W8A8 again.
+    private func supportsQwen21Edit1024(systemJSON: String? = nil) -> Bool {
+        guard modelID == Qwen21Installation.modelID, operation == "image.edit", steps == 8,
+              frames == 1, !audio, (1...3).contains(activeAssets.count), activeLoRAs.isEmpty,
+              (acceleration?.policy ?? "gpu") == "gpu", profilePath.isEmpty, !usesRuntimeANE,
+              acceleration?.manifest.isEmpty != false, acceleration?.sourceManifest.isEmpty != false,
+              !usesPublicStreaming, !promptEnhance, !promptEnhanceEditExperimental, qwen21DiTCache == "off",
+              !qwen21DiTW8A8, !qwen21DiTSmoothQuantConvRot, qwen21ReferenceSize == 1024,
+              qwen21WeightCacheBudget == Qwen21WeightCacheBudget.minimum.rawValue,
+              tinyVAEDecoder == "tiny", !tinyPreview, availableTinyVAEPath != nil else { return false }
+        if let systemJSON {
+            return Qwen21Installation.supportsM5Streaming(at: modelPath, hardware: AccelerationHardware(systemJSON: systemJSON))
+        }
+        return Qwen21Installation.supportsM5Streaming(at: modelPath)
+    }
+
+    // Resolve the desktop fallback on a copy. Other canvases, text generation
+    // and the user's saved reference settings keep their original recipe.
+    func resolvingQwen21Edit(systemJSON: String? = nil) -> StudioDraft {
+        guard width == 1024, height == 1024, residency == "component_staged",
+              supportsQwen21Edit1024(systemJSON: systemJSON) else { return self }
+        var resolved = self
+        resolved.residency = "streamed"
+        resolved.qwen21ReferencePixelBudget = qwen21ReferencePixelBudget ?? Self.qwen21DefaultSharedReferenceBudget
+        return resolved
+    }
+
+    var qwen21EditStreamingNotice: String? {
+        guard width == 1024, height == 1024, modelID == Qwen21Installation.modelID, operation == "image.edit",
+              ["streamed", "component_staged"].contains(residency) else { return nil }
+        if tinyPreview {
+            var candidate = self
+            candidate.tinyPreview = false
+            return candidate.supportsQwen21Edit1024() ? "关闭 Tiny VAE 实时预览后，本机可使用 1024×1024 流式编辑。" : nil
+        }
+        guard supportsQwen21Edit1024() else { return nil }
+        let pixels = qwen21ReferencePixelBudget ?? Self.qwen21DefaultSharedReferenceBudget
+        return "本次使用 M5 流式加载，输出 1024×1024。参考图共用 \(pixels.formatted()) 像素，细节可能减少。"
+    }
+
+    func sharedQwen21CanvasHint(limit: Int) -> String {
+        if residency == "streamed", Qwen21Installation.supportsM5Streaming(at: modelPath) {
+            return "1024×1024 需 1–3 张参考图、GPU、Tiny VAE 最终解码和最低权重占用，关闭预览和 LoRA。其他画幅最多 \(limit.formatted()) 像素，单边不超过 2048。"
+        }
+        return "共享参考图预算下，画布最多 \(limit.formatted()) 像素，单边不超过 2048。"
+    }
+
+    func allowsQwen21SharedCanvas(width: Int, height: Int, systemJSON: String? = nil) -> Bool {
+        guard let maximum = qwen21SharedReferenceCanvasPixelLimit,
+              (64...2048).contains(width), (64...2048).contains(height) else { return false }
+        return width * height <= maximum ||
+            (residency == "streamed" && width == 1024 && height == 1024 && supportsQwen21Edit1024(systemJSON: systemJSON))
+    }
+
     var qwen21SharedReferenceCanvasPixelLimit: Int? {
         switch residency {
         case "streamed": return Self.qwen21StreamedReferenceCanvasPixels
@@ -1148,7 +1204,10 @@ struct StudioDraft: Codable, Sendable {
                   let maximum = qwen21SharedReferenceCanvasPixelLimit else {
                 throw NativeFailure(message: "共享参考图预算需要八步 Turbo 的 GPU 分阶段或流式加载。")
             }
-            guard width <= 2048, height <= 2048, width * height <= maximum else {
+            guard allowsQwen21SharedCanvas(width: width, height: height, systemJSON: systemJSON) else {
+                if residency == "streamed", width == 1024, height == 1024 {
+                    throw NativeFailure(message: "1024×1024 流式编辑需要 M5 16 GB、双 INT8 ConvRot、1–3 张参考图、Tiny VAE 最终解码和最低权重占用。请关闭预览和 LoRA。")
+                }
                 throw NativeFailure(message: "当前 Turbo 加载方式的共享参考图预算要求宽高各不超过 2048 像素，总画布不超过 \(maximum) 像素。")
             }
         }
@@ -2466,7 +2525,7 @@ final class StudioState: ObservableObject {
     }
     func preparationRequest(modelID: String, output: URL) throws -> NativeRequest {
         if draft.modelID != modelID { selectModel(modelID) }
-        return try draft.request(output: output)
+        return try draft.resolvingQwen21Edit().request(output: output)
     }
     func changeModel(_ id: String) {
         guard !imageInputsBusy, let model = models.first(where: { $0.id == id }), model.executor else { return }

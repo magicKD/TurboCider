@@ -785,6 +785,11 @@ Tensor Weights::add_runtime_projection_loras(const Tensor &x,Tensor output,const
 
 std::vector<Tensor> Weights::project_many(
     const Tensor &x, const std::vector<std::string> &prefixes) const {
+    return project_many(x, prefixes, false);
+}
+
+std::vector<Tensor> Weights::project_many(
+    const Tensor &x, const std::vector<std::string> &prefixes, bool prefer_shared_a8) const {
     require(!prefixes.empty(), "cannot project an empty prefix list");
     bool shared_convrot = true;
     for (const auto &prefix : prefixes) {
@@ -806,7 +811,8 @@ std::vector<Tensor> Weights::project_many(
     // two or three equivalent 256-wide Hadamard transforms.
     auto rotated = convrot_rotate(x, metal_convrot_);
     std::optional<std::vector<Tensor>> shared_outputs;
-    if(convrot_w8a8_ && convrot_shared_a8_enabled()) {
+    if (convrot_w8a8_ && (convrot_shared_a8_enabled() ||
+            (prefer_shared_a8 && !std::getenv("TURBOCIDER_QWEN21_CONVROT_SHARED_A8")))) {
         require(rotated.ndim()>0 && rotated.shape(-1)>0,"invalid shared ConvRot activation geometry");
         const auto rows=rotated.size()/size_t(rotated.shape(-1));
         require(rows>0 && rows<=size_t(std::numeric_limits<int>::max()-128),

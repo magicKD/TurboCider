@@ -24,10 +24,13 @@ struct Qwen21ReferenceEncodingSettings: View {
                     Text("未支持 \(draft.qwen21ReferenceSize)").tag(draft.qwen21ReferenceSize).disabled(true)
                 }
             }.labelsHidden().disabled(locked).accessibilityIdentifier(accessibilityPrefix + "ReferenceEncoding")
-            Text("按模型比例编码，与输入文件尺寸独立。快速 512 是近似预览，可能丢失参考细节；精细脸部、文字建议标准 1024。")
-                .font(.caption2).foregroundStyle(.secondary)
-            if showsSharedBudget && draft.usesQwen21SharedReferenceBudget {
+            if let notice = draft.qwen21EditStreamingNotice {
+                Text(notice).font(.caption2).foregroundStyle(.secondary)
+            } else if showsSharedBudget && draft.usesQwen21SharedReferenceBudget {
                 Text("所有参考图共用 \(draft.qwen21ReferencePixelBudget ?? StudioDraft.qwen21DefaultSharedReferenceBudget) 像素，保留各图比例。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            } else {
+                Text("按模型比例编码，与输入文件尺寸独立。快速 512 是近似预览，可能丢失参考细节；精细脸部、文字建议标准 1024。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             if let issue = draft.qwen21ReferenceSizeIssue {

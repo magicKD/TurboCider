@@ -579,6 +579,9 @@ struct PlaygroundView: View {
     private var footer: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
+                if let notice = state.referenceEncodingDraft.qwen21EditStreamingNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
+                }
                 if let text = statusText {
                     ScrollView {
                         Text(text).font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -644,7 +647,7 @@ struct PlaygroundView: View {
             do {
                 let resolved = try await store.resolveAcceleration(snapshot)
                 try Task.checkCancellation()
-                let requestTask = Task.detached { try resolved.publicStreamingRequest(output: output) }
+                let requestTask = Task.detached { try resolved.resolvingQwen21Edit().publicStreamingRequest(output: output) }
                 let pair = try await withTaskCancellationHandler {
                     try await requestTask.value
                 } onCancel: { requestTask.cancel() }

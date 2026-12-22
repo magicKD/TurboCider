@@ -852,7 +852,7 @@ struct ModelLoadingSettings<Supplemental: View>: View {
             }.disabled(locked)
             if studio.draft.residency == "streamed" {
                 Qwen21WeightCacheView(studio: studio, locked: locked)
-                Text("流式编辑使用共享参考图预算，总画布最多 393,216 像素。使用 LoRA 时请选择分阶段加载。")
+                Text(studio.draft.sharedQwen21CanvasHint(limit: StudioDraft.qwen21StreamedReferenceCanvasPixels))
                     .font(.caption2).foregroundStyle(.secondary)
             }
         } else if studio.draft.supportsQwen21ConvrotStreaming {

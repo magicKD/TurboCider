@@ -1315,14 +1315,12 @@ final class MiniAppRuntime: ObservableObject {
     // have their own streaming policy in MiniAppShot.native.
     static func enablePeopleStreaming(_ request: inout NativeRequest, installation: URL, adapterIDs: [String],
                                       hardware: AccelerationHardware? = .current) -> Bool {
-        guard #available(macOS 26.4, *),
-              hardware == AccelerationHardware(chip: "Apple M5", memoryGiB: 16),
-              request.model == Qwen21Installation.modelID, request.model_variant == Qwen21Installation.turboID,
+        guard request.model == Qwen21Installation.modelID, request.model_variant == Qwen21Installation.turboID,
               request.residency == "component_staged", request.execution == "gpu", request.steps == 8,
               request.allow_approximation == true, request.tiny_vae?.decoder == "tiny", request.tiny_vae?.preview == false,
               request.width <= 1024, request.height <= 1024,
               (request.qwen21_stream_weight_budget_bytes ?? 0) == 0,
-              Qwen21Installation.isDualConvRotTurbo(at: installation.path) else { return false }
+              Qwen21Installation.supportsM5Streaming(at: installation.path, hardware: hardware) else { return false }
 
         let count = request.inputs?.count ?? 0
         if request.operation == "image.edit" {

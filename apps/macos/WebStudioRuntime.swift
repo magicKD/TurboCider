@@ -1003,21 +1003,22 @@ import UniformTypeIdentifiers
             guard ["budget", "standard", "fast"].contains(reference) else {
                 throw failure(400, "参考图编码方式无效。")
             }
-            if reference == "budget", draft.operation == "image.edit" {
-                draft.qwen21ReferencePixelBudget = StudioDraft.qwen21DefaultSharedReferenceBudget
-                if input.residency == nil {
-                    let canStreamCanvas = (64...2048).contains(draft.width) && (64...2048).contains(draft.height) &&
-                        draft.width * draft.height <= StudioDraft.qwen21StreamedReferenceCanvasPixels
-                    draft.residency = draft.supportsQwen21ConvrotStreaming && draft.activeLoRAs.isEmpty && canStreamCanvas
-                        ? "streamed" : "component_staged"
-                }
-            }
             draft.qwen21ReferenceSize = reference == "fast" ? 512 : 1024
             draft.qwen21DiTCache = input.qwenCache?.rawValue ?? draft.qwen21DiTCache
             draft.qwen21WeightCacheBudget = input.qwenWeightCache ?? draft.qwen21WeightCacheBudget
             draft.qwen21WeightCacheCustomMiB = input.qwenWeightCacheMiB ?? draft.qwen21WeightCacheCustomMiB
             draft.qwen21DiTW8A8 = input.qwenDiTW8A8 ?? false
             draft.qwen21DiTSmoothQuantConvRot = input.qwenSmoothQuant ?? false
+            if reference == "budget", draft.operation == "image.edit" {
+                draft.qwen21ReferencePixelBudget = StudioDraft.qwen21DefaultSharedReferenceBudget
+                if input.residency == nil {
+                    draft.residency = "streamed"
+                    if !draft.supportsQwen21ConvrotStreaming || !draft.activeLoRAs.isEmpty ||
+                        !draft.allowsQwen21SharedCanvas(width: draft.width, height: draft.height) {
+                        draft.residency = "component_staged"
+                    }
+                }
+            }
         }
         draft.zImageStreamingBudgetGiB = input.zImageBudget ?? draft.zImageStreamingBudgetGiB
         if model.id == "ltx-2.5-distilled" {
