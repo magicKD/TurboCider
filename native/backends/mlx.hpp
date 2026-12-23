@@ -98,6 +98,7 @@ class Weights {
                             LoRAWorkspace *) const;
     bool runtime_lora_bf16_fp32_ranks_ = false;
     bool runtime_lora_b_epilogue_ = false;
+    bool streamed_edit_lora_ = false;
     bool runtime_lora_b_eligible(const Tensor &,const Tensor &) const;
     Tensor runtime_lora_scaled_b(const Tensor &,const Tensor &,int,int,float) const;
     Tensor runtime_lora_add_b(const Tensor &,const Tensor &,int,int,float,const Tensor &,int) const;
@@ -203,8 +204,10 @@ class Weights {
 
     // Only copy already-evaluated low-rank operands. The fixed set never
     // acquires an owning reference to streamed base-layer tensors.
-    void copy_runtime_loras_from(const Weights &source, const std::string &block = {}) {
+    void copy_runtime_loras_from(const Weights &source, const std::string &block = {}, bool streamed_edit = false) {
         require(runtime_loras_.empty(), "Runtime LoRA weights are already bound");
+        require(!streamed_edit || (!block.empty() && convrot_w8a8_), "Expected an active W8A8 block for streamed edit LoRA");
+        streamed_edit_lora_ = streamed_edit;
         for (const auto &[name, terms] : source.runtime_loras_) {
             if (!name.starts_with(block)) continue;
             if (!block.empty()) {
@@ -223,6 +226,8 @@ class Weights {
     Tensor project(const Tensor &, const std::string &) const;
     std::vector<Tensor> project_many(const Tensor &,
                                      const std::vector<std::string> &) const;
+    std::vector<Tensor> project_many(const Tensor &, const std::vector<std::string> &,
+                                     bool prefer_shared_a8) const;
     // Project one aligned matrix slice. The input contains exactly the
     // selected column range; this is used by exact tensor-parallel MLP
     // branches without materializing the full gate/up activation. Runtime

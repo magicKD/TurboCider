@@ -47,11 +47,14 @@ class OriginalConvrotW8A8Tests(unittest.TestCase):
                     timeout=10, env=environment)
                 return tuple(result.split())
 
-            hardware, fused = route(route_env)
+            hardware, fused, streamed = route(route_env)
+            self.assertNotEqual((fused, streamed), ("1", "1"))
+            self.assertEqual(route({**route_env, "MLX_ENABLE_TF32": "0"}), (hardware, "0", "0"))
+            self.assertEqual(route({**route_env, fused_b: "0"}), (hardware, "0", "0"))
             for architecture in ("", "applegpu_g16p", "applegpu_g17p", "bogus"):
                 with self.subTest(architecture=architecture):
                     self.assertEqual(route({**route_env, "MLX_METAL_GPU_ARCH": architecture}),
-                                     (hardware, "0" if architecture else fused))
+                                     (hardware, "0", "0") if architecture else (hardware, fused, streamed))
 
             result = subprocess.run([str(binary), str(Path(directory) / "synthetic-lora.safetensors")],
                                     cwd=ROOT, capture_output=True, text=True, timeout=120, env=env)
@@ -63,6 +66,8 @@ class OriginalConvrotW8A8Tests(unittest.TestCase):
             self.assertIn("PASS ConvRot original-code W8A8", result.stdout)
             self.assertIn("shared_weights=PASS", result.stdout)
             self.assertIn("shared_a8_cases=", result.stdout)
+            if streamed == "1" and env.get("MLX_ENABLE_TF32", "1") == "1" and not env.get("MLX_METAL_GPU_ARCH"):
+                self.assertIn("qwen_streamed_lora_a=PASS cases=6 exact_bytes=true", result.stdout)
             self.assertRegex(result.stdout, r"qwen_convrot_fused_b=(PASS cases=13 exact_bytes=true|SKIP unqualified MLX route)")
             env[fused_b] = "0"
             disabled = subprocess.run([str(binary)], cwd=ROOT, capture_output=True, text=True, timeout=120, env=env)

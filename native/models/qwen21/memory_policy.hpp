@@ -45,7 +45,9 @@ inline uint64_t people_stream_memory_estimate(const Request &r, const DeviceInfo
     // Allow 16 FP32 FFN-width temporaries per target token and 256 MiB for
     // prepared rank-32 factors. Keep the existing 10 KiB/pixel decode cost.
     const uint64_t ffn = (pixels / reference_latent_pixels) * 16 * 12288 * sizeof(float);
-    const uint64_t denoise = component_bytes + reference_working_bytes(r) + ffn +
+    // The runtime graph, I/O surfaces and channel join die with the DiT bank.
+    const uint64_t hybrid = convrot_stream_ane_edit(r) ? (2ull << 30) : 0;
+    const uint64_t denoise = component_bytes + reference_working_bytes(r) + ffn + hybrid +
         (adapter ? adapter + (256ull << 20) : 0);
     const uint64_t decode = (1ull << 30) + pixels * 10240;
     return std::max(denoise, decode);

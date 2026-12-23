@@ -133,7 +133,8 @@ BuiltExecutor build_runtime_executor(const std::filesystem::path &manifest, size
             if(fp16_values && path!="fp16")throw std::runtime_error("FP16 BF16 values require the fp16 data path");
             if (channels && path == "fp16") throw std::runtime_error("channel split requires the W8A8 data path");
             if (streamed_convrot_mlx_bytes && (path != "convrot_w8a8" || descriptor.has_public_artifact() ||
-                shape.lora_inputs || shape.rows != 1024 || shape.hidden != 4096 || shape.width != 12288 ||
+                shape.lora_inputs || (shape.rows != 1024 && shape.rows != 2048 && shape.rows != 4096) ||
+                shape.hidden != 4096 || shape.width != 12288 ||
                 channels != 4096 || shape.tile_k != 2048 || shape.tile_n != 1024))
                 throw std::runtime_error("streamed ConvRot admission requires the fixed signed-source geometry");
             if (channels) shape.width = channels; // base template still validated against the FULL model

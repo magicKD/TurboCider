@@ -1,5 +1,6 @@
 #include "pipeline.hpp"
 #include "../../backends/ane_memory.hpp"
+#include "../../backends/convrot_lora_fused_b.hpp"
 #include "../../components/vae/tiny.hpp"
 #include "../../media/image.hpp"
 #include "bf16_streaming.hpp"
@@ -47,7 +48,9 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     Request r = requested;
     const bool convrot = r.residency == "streamed";
     const bool runtime_ane = convrot_stream_ane_requested(r);
-    const auto allocation_admission = convrot && !runtime_ane ?
+    // Editing always needs the same two GPU slots. Only the optional
+    // runtime graph and scratch require additional live admission.
+    const auto allocation_admission = convrot && (!runtime_ane || convrot_stream_ane_edit(r)) ?
         ane::StreamingAllocationAdmission::SystemManaged : ane::StreamingAllocationAdmission::Guarded;
     const bool turbo = turbo_checkpoint(transformer_source_);
     const bool convrot_encoder = convrot_encoder_checkpoint(encoder_source_);
@@ -88,6 +91,11 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     require(!runtime_ane || (turbo && dit_w8a8), "ConvRot streaming Runtime ANE requires the original Turbo ConvRot DiT and GPU W8A8");
     const bool people_stream = streamed_people_request(r);
     if (people_stream) validate_people_stream_sources(convrot_dit, convrot_encoder, w8a8_available);
+    const bool single_edit = people_stream && stream_single_edit_fast(
+        requested, std::getenv("TURBOCIDER_QWEN21_STREAM_EDIT_FAST")) &&
+        (r.loras.empty() || dense_gpu::convrot_lora_fused_b_enabled(true));
+    require(!runtime_ane || r.operation != "image.edit" || single_edit,
+            "streamed ANE editing requires the single-reference fast path");
     const bool timestep_cache=stream_timestep_cache_request(requested,turbo,convrot_encoder,convrot_dit,
         dit_w8a8,runtime_ane,std::getenv("TURBOCIDER_QWEN21_STREAM_TIMESTEP_CACHE"));
     const auto bf16_mode = convrot ? StreamWeightMode::Bf16ConvRotCompanion : StreamWeightMode::Bf16;
@@ -314,6 +322,14 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
     emit("load_qwen21_transformer", 0, 1);
     const auto denoise_start = Clock::now();
     bf16_stream_scope([&] {
+        // Allow reuse of the larger FFN tiles during denoising only.
+        // Encoding and final decoding keep the lower cache ceiling.
+        std::optional<ScopedCacheLimit> denoise_cache;
+        if (single_edit) {
+            denoise_cache.emplace(std::min(r.allocator_cache_bytes, uint64_t(512) << 20));
+            result.selection += "; fused QKV normalization, RoPE and prefix packing; 2048-row FFN batches";
+            if (!r.loras.empty()) result.selection += "; GPU rank-32 LoRA with split-K FFN and fused B";
+        }
         auto dit_plan=make_dit_plan();
         Weights factors;
         bind_people_adapter(dit_plan, factors);
@@ -323,15 +339,16 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         emit("load_qwen21_transformer", 1, 1);
 #if TURBOCIDER_ENABLE_PRIVATE_ANE
         std::unique_ptr<ConvrotStreamAne> hybrid;
-        if (runtime_ane) {
-            const auto setup = Clock::now();
-            hybrid = std::make_unique<ConvrotStreamAne>(r.ane_manifest, cancelled);
-            result.timings.hybrid = elapsed(setup);
-        }
 #endif
         Transformer dit(bank.resident());
 #if TURBOCIDER_ENABLE_PRIVATE_ANE
-        if (hybrid) hybrid->attach(dit);
+        auto attach_hybrid = [&] {
+            const auto setup = Clock::now();
+            hybrid = std::make_unique<ConvrotStreamAne>(r.ane_manifest, cancelled, single_edit);
+            hybrid->attach(dit);
+            result.timings.hybrid = elapsed(setup);
+        };
+        if (runtime_ane && !single_edit) attach_hybrid();
 #endif
         dit.set_layer_weights([&](int layer) -> const Weights & {
             const auto &weights = bank.acquire(layer);
@@ -344,10 +361,12 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
             if (hybrid) hybrid->retire(layer);
 #endif
             bank.retire(layer);
-        }, factors.has_runtime_loras() ? &factors : nullptr, people_stream);
+        }, factors.has_runtime_loras() ? &factors : nullptr,
+            single_edit ? Transformer::StreamedBlocks::SingleEdit1024 :
+            people_stream ? Transformer::StreamedBlocks::Chunked : Transformer::StreamedBlocks::Compiled);
         const char *prefix_mode_option = std::getenv("TURBOCIDER_QWEN21_STREAM_PREFIX_KV");
         const std::string_view prefix_mode = prefix_mode_option ? prefix_mode_option :
-            (people_stream ? "disk" : "auto");
+            (people_stream && !single_edit ? "disk" : "auto");
         if (!references.empty())
             require(prefix_mode == "auto" || prefix_mode == "memory" || prefix_mode == "disk",
                     "Qwen streamed reference K/V mode must be auto, memory or disk");
@@ -421,6 +440,13 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
                     }
                 }
             }
+#if TURBOCIDER_ENABLE_PRIVATE_ANE
+            // Free the long prefill temporaries before the first ANE admission.
+            if (runtime_ane && single_edit && step == 1) {
+                mx::clear_cache();
+                attach_hybrid();
+            }
+#endif
             bank.begin_pass(uint32_t(step));
             const auto step_start = Clock::now();
             const bool reuse = dit.prefix_matches(text, rows, columns, references);
@@ -447,6 +473,11 @@ RunResult Session::run_weight_streamed(const Request &requested, const Event &ev
         if (hybrid) {
             hybrid->finish();
             result.hybrid = hybrid->metrics();
+            // This request owns one fresh runtime and only attaches a decode
+            // callback. Capability predictions are separate from runtime calls.
+            auto &decode = result.qwen_ffn_phases->decode;
+            decode.runtime_calls = result.hybrid->runtime_calls;
+            decode.completed_channel_blocks = result.hybrid->runtime_weight_channel_blocks;
             result.selection += hybrid->available() ? "; private Runtime ANE FFN diagnostic" :
                 "; GPU fallback: " + hybrid->reason();
         }

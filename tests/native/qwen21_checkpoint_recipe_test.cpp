@@ -101,9 +101,32 @@ int main(int argc,char**argv){try{
     r.loras.emplace_back(); rejected([&]{validate_checkpoint_recipe(r,convrot,true);}); r.loras.clear();
     r.execution="gpu_ane"; r.hybrid_mlp_mode="runtime"; r.ane_manifest="fixed.json";
     rejected([&]{validate_checkpoint_recipe(r,convrot,true);});
+    auto hybrid_edit = r;
+    hybrid_edit.operation="image.edit";hybrid_edit.inputs.resize(1);
+    hybrid_edit.width=hybrid_edit.height=1024;hybrid_edit.model_variant="qwen-image-2.1-turbo";
+    hybrid_edit.qwen21_reference_pixel_budget=512*512;
+    hybrid_edit.tiny_vae.emplace();hybrid_edit.tiny_vae->decoder="tiny";
+    rejected([&]{validate_checkpoint_recipe(hybrid_edit,convrot,true);});
     setenv("TURBOCIDER_QWEN21_CONVROT_STREAM_ANE","1",1);
 #if !TURBOCIDER_ENABLE_PRIVATE_ANE
     rejected([&]{validate_checkpoint_recipe(r,convrot,true);});
+    rejected([&]{validate_checkpoint_recipe(hybrid_edit,convrot,true);});
+#else
+    validate_checkpoint_recipe(r,convrot,true);
+    validate_checkpoint_recipe(hybrid_edit,convrot,true);
+    check(streamed_people_request(hybrid_edit),"private edit missing shared streaming checks");
+    auto invalid_edit=[&](auto modify) {
+        auto other=hybrid_edit; modify(other);
+        rejected([&]{validate_checkpoint_recipe(other,convrot,true);});
+    };
+    invalid_edit([](auto& t){t.inputs.resize(2);});
+    invalid_edit([](auto& t){t.width=992;});
+    invalid_edit([](auto& t){t.tiny_vae->encoder="tiny";});
+    invalid_edit([](auto& t){t.tiny_vae->preview=true;});
+    invalid_edit([](auto& t){t.qwen21_reference_pixel_budget/=2;});
+    invalid_edit([](auto& t){t.ane_manifest.clear();});
+    invalid_edit([](auto& t){t.loras.emplace_back();});
+    invalid_edit([](auto& t){t.steps=7;});
 #endif
     unsetenv("TURBOCIDER_QWEN21_CONVROT_STREAM_ANE");
     std::cout<<"PASS checkpoint selection, separate Turbo fixed8 recipe and strict format/route guards\n";return 0;

@@ -251,7 +251,8 @@ struct StudioView: View {
     private var qwenCanvasLocked: Bool {
         let sharedStagedEdit = studio.draft.usesQwen21SharedReferenceBudget && studio.draft.residency == "component_staged"
         return studio.draft.modelID == "qwen-image-2.1" &&
-            ((!studio.draft.activeLoRAs.isEmpty && !sharedStagedEdit) ||
+            ((!studio.draft.activeLoRAs.isEmpty && !sharedStagedEdit &&
+              !studio.draft.canStreamQwen21EditLoRA(width: 1024, height: 1024)) ||
              studio.draft.qwen21DiTCache != "off" || studio.draft.usesQwen21FastReferenceEncoding)
     }
     private func focusInput(_ asset: StudioAsset? = nil) {
@@ -326,8 +327,9 @@ struct StudioView: View {
         }
         if let issue = studio.selectedStreamingTargetIssue { return issue }
         do {
-            try studio.draft.validate(model: model)
-            _ = try studio.draft.tinyVAEConfiguration()
+            let submission = studio.draft.resolvingQwen21Edit()
+            try submission.validate(model: model)
+            _ = try submission.tinyVAEConfiguration()
         }
         catch { return error.localizedDescription }
         return nil
@@ -1148,6 +1150,10 @@ struct StudioView: View {
                               generationBlocker != nil)
                     .accessibilityIdentifier("generate").help("⌘ Return")
             }
+            if let notice = studio.draft.qwen21EditStreamingNotice {
+                Label(notice, systemImage: "memorychip").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("qwenEditStreamingNotice")
+            }
             if studio.imageImportTask != nil {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -1489,6 +1495,7 @@ struct StudioView: View {
                 }
                 Text(studio.draft.modelID == "seedvr2-3b" ? "SeedVR2 固定为单步恢复；不使用文本提示词，不自动截帧。"
                      : studio.draft.qwen21TurboLoRA != nil ? "Turbo 快速模式固定使用专用 6 步采样。"
+                     : studio.draft.hasQwen21TurboCheckpoint ? "Qwen Image 2.1 Turbo 固定使用 8 步采样。"
                      : studio.draft.usesQwen21FastReferenceEncoding ? "快速 512 参考编码使用基础采样：20–40 步，默认 40 步。可自行选择 25 步等配置。"
                      : studio.draft.modelID == "qwen-image-2.1" && (!studio.draft.activeLoRAs.isEmpty || studio.draft.qwen21DiTCache != "off") ? "普通 LoRA 与 DiT 缓存使用基础采样：20–40 步，默认 40 步。可自行选择 25 步等配置。"
                      : studio.draft.modelID.hasPrefix("z-image-turbo") ? "1–50 步，默认 \(model?.default_steps ?? 8) 步。其他步数的画质与加速收益需自行验证。" : "1–50 步，默认 \(model?.default_steps ?? 4) 步。")
@@ -1536,7 +1543,8 @@ struct StudioView: View {
                 HStack { ForEach([256, 512, 768, 1024], id: \.self) { size in
                     Button("\(size)") { studio.draft.width = size; studio.draft.height = size }
                         .font(.caption).disabled((qwenCanvasLocked && size != 512) ||
-                            size > (streamingLimit ?? 1024) || (sharedLimit.map { size * size > $0 } ?? false))
+                            size > (streamingLimit ?? 1024) ||
+                            (sharedLimit != nil && !studio.draft.allowsQwen21SharedCanvas(width: size, height: size)))
                 } }
                 if studio.draft.modelID == "qwen-image-2.1" {
                     if let streamingLimit {
@@ -1550,10 +1558,10 @@ struct StudioView: View {
                                 Button(preset.title) {
                                     studio.draft.width = preset.width
                                     studio.draft.height = preset.height
-                                }.disabled(sharedLimit.map { preset.width > 2048 || preset.height > 2048 || preset.width * preset.height > $0 } ?? false)
+                                }.disabled(sharedLimit != nil && !studio.draft.allowsQwen21SharedCanvas(width: preset.width, height: preset.height))
                             }
                         }.accessibilityIdentifier("qwen21CanvasPresets").disabled(qwenCanvasLocked)
-                        Text(sharedLimit.map { "共享参考图预算下，画布总像素最多为 \($0)，宽高均不得超过 2048。" } ?? (qwenCanvasLocked
+                        Text(sharedLimit.map { studio.draft.sharedQwen21CanvasHint(limit: $0) } ?? (qwenCanvasLocked
                              ? "当前 LoRA 或 DiT 缓存路径支持 512 × 512；点击 512 可恢复兼容画布。基础模型关闭这些选项后可使用其他画幅。"
                              : "基础模型可选择其他画幅；更大的画布需要更多时间和内存。"))
                             .font(.caption2).foregroundStyle(.secondary)
@@ -1667,6 +1675,7 @@ struct StudioView: View {
                     }
                 }
                 Text(studio.draft.qwen21TurboLoRA != nil ? "六步 Viggle 使用单个适配器，强度固定为 1；关闭后保留文件。"
+                     : studio.draft.hasQwen21TurboCheckpoint ? "Turbo LoRA 使用纯 GPU、8 步采样。M5 16 GB 的 1024×1024 流式单图编辑可用一个已支持的 People Studio 适配器。"
                      : studio.draft.modelID == "qwen-image-2.1" ? "普通 LoRA 使用纯 GPU、20–40 步、512×512，最多 3 张参考图；单个适配器强度默认 1，可输入 −8 到 8。"
                      : "强度默认 1.0；取消勾选会保留文件和强度。可输入 −8 到 8。").font(.caption2).foregroundStyle(.secondary)
                 if studio.draft.qwen21TurboLoRA != nil {
@@ -2333,7 +2342,7 @@ struct StudioView: View {
         studio.message = nil
         if studio.draft.modelID != id { studio.selectModel(id) }
         if let conflict = studio.draft.zImageStreamingConflict() { studio.message = conflict; return }
-        let snapshot = studio.draft
+        let snapshot = studio.draft.resolvingQwen21Edit()
         Task { do {
             let resolved = try await store.resolveAcceleration(snapshot)
             studio.rememberAcceleration(resolved, from: snapshot)
@@ -2360,7 +2369,7 @@ struct StudioView: View {
         guard !store.externalServiceActive, !store.requiresProcessRestart, !store.workerCleanupPending,
               !submitting, !studio.imageInputsBusy else { return }
         if let conflict = generationBlocker { studio.message = conflict; return }
-        let snapshot = studio.draft
+        let snapshot = studio.draft.resolvingQwen21Edit()
         if snapshot.upscaleAfterGeneration && studio.creationKind != "video" && !snapshot.isNativeUpscale {
             do { try ImageUpscaler.validateModelURL(URL(fileURLWithPath: snapshot.upscaleModelPath)) }
             catch { studio.message = error.localizedDescription; return }

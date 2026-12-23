@@ -69,6 +69,12 @@ struct Qwen21Installation {
             !isRegularFile(root.appendingPathComponent("qwen3vl_8b_bf16.safetensors"))
     }
 
+    static func supportsM5Streaming(at path: String, hardware: AccelerationHardware? = .current) -> Bool {
+        guard #available(macOS 26.4, *), hardware == AccelerationHardware(chip: "Apple M5", memoryGiB: 16)
+        else { return false }
+        return isDualConvRotTurbo(at: path)
+    }
+
     static func displayName(at path: String) -> String {
         guard checkpointName(at: path) != nil else { return "Qwen Image 2.1 / Turbo" }
         return isTurbo(at: path) ? turboName : "Qwen Image 2.1"

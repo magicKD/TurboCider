@@ -1,6 +1,6 @@
 #pragma once
 #include "../../core/contracts.hpp"
-#include "viggle_adapter.hpp"
+#include "checkpoint_recipe.hpp"
 #include "../../core/common.hpp"
 #include <charconv>
 #include <cmath>
@@ -36,27 +36,43 @@ inline bool stream_vae_decode_only_request(const Request &r, bool prepare_only, 
             "Qwen streamed VAE decoder weights require GPU streamed image.generate without references and original final VAE decoding");
     return eligible;
 }
+// streamed_people_request limits adapters to a single registered GPU asset.
+// The stream bank verifies the digest and every rank before binding it.
+inline bool stream_single_edit_fast(const Request &r, const char *raw) {
+    require(binary_option_or_unset(raw), "Qwen streamed edit fast path requires 0 or 1");
+    return (!raw || option_enabled(raw)) && r.model == "qwen-image-2.1" &&
+        r.operation == "image.edit" && r.width == 1024 && r.height == 1024 &&
+        r.frames == 1 && !r.audio && r.inputs.size() == 1 && streamed_people_request(r) &&
+        (r.loras.empty() || standard_gpu_lora_route(r));
+}
+
 // Resolve from the original route before streaming normalizes execution to GPU.
 // Unset enables only qualified requests; explicit 0 preserves the old path,
 // and explicit 1 rejects an incompatible route instead of being ignored.
 inline void validate_stream_timestep_cache_route(const Request &r,const char *raw) {
     require(binary_option_or_unset(raw),"Qwen stream timestep cache requires 0 or 1");
     require(!option_enabled(raw) || r.residency=="streamed",
-        "Qwen stream timestep cache requires ordinary GPU Turbo8 streamed generation");
+        "Qwen stream timestep cache requires ordinary GPU Turbo8 streamed generation or a qualified 1024 edit");
 }
 inline bool stream_timestep_cache_request(const Request &r,bool turbo,bool convrot_encoder,
         bool convrot_dit,bool dit_w8a8,bool runtime_ane,const char *raw) {
     validate_stream_timestep_cache_route(r,raw);
     if(raw && !option_enabled(raw))return false;
+    const bool generation = r.operation == "image.generate" && r.inputs.empty() && r.loras.empty();
+    // The M5 stream binds any verified rank-32 adapters exclusively to the
+    // 32 transformer blocks. The four BF16 time projections stay unmodified.
+    const bool edit = r.operation == "image.edit" && r.width == 1024 && r.height == 1024 &&
+        streamed_people_request(r);
+    const bool gpu = !runtime_ane && (r.execution=="gpu" || r.execution=="auto") &&
+        r.hybrid_mlp_mode=="auto" && r.ane_manifest.empty();
     const bool eligible=r.model=="qwen-image-2.1" && r.residency=="streamed" && turbo && convrot_encoder && convrot_dit &&
-        dit_w8a8 && !runtime_ane && (r.execution=="gpu" || r.execution=="auto") &&
-        r.hybrid_mlp_mode=="auto" && r.qwen21_denoiser_backend=="mlx" &&
-        r.operation=="image.generate" && r.inputs.empty() && r.steps==8 && r.frames==1 && !r.audio && r.loras.empty() &&
-        r.ane_manifest.empty() && r.encoder_ane_manifest.empty() && !r.qwen21_w8a8 && !r.qwen21_gpu_w8a16 &&
+        dit_w8a8 && (gpu || (runtime_ane && edit && convrot_stream_ane_edit(r))) && r.qwen21_denoiser_backend=="mlx" &&
+        (generation || edit) && r.steps==8 && r.frames==1 && !r.audio &&
+        r.encoder_ane_manifest.empty() && !r.qwen21_w8a8 && !r.qwen21_gpu_w8a16 &&
         r.qwen21_gpu_full_ffn_blocks.empty() && r.qwen21_dit_cache=="off" && !r.prompt_enhance &&
         !r.prompt_enhance_edit_experimental && !r.streaming.active() && !r.memory_constrained.enabled && !r.memory_budget_bytes;
     if(option_enabled(raw))require(eligible,
-        "Qwen stream timestep cache requires ordinary GPU Turbo8 dual original INT8 ConvRot generation, DiT W8A8 and no LoRA or other math/cache route");
+        "Qwen stream timestep cache requires ordinary GPU Turbo8 dual INT8 ConvRot generation without LoRA or a qualified 1024 edit, with DiT W8A8");
     return eligible;
 }
 // Ordinary style adapters must retain the base Euler schedule. Legacy

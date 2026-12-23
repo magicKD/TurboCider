@@ -1,7 +1,7 @@
 # Qwen Image 2.1 ConvRot streaming experiments
 
-These records document the November 7–8, 2026 experiments on Qwen Image 2.1
-ConvRot. Each report specifies the tested source, hardware, workload and
+These records document Qwen Image 2.1 ConvRot experiments.
+Each report specifies the tested source, hardware, workload and
 validation boundary. Treat the App defaults and candidate switches as dated
 observations.
 
@@ -9,6 +9,8 @@ observations.
 
 | Record | Scope |
 | --- | --- |
+| [M5 1024×1024 GPU edits](2026-12-22-m5-1024-edit-gpu.md) | Single-reference denoising, rank-32 LoRA, matched output checks and complete request times |
+| [M5 1024×1024 edit with GPU and ANE](2026-12-22-m5-1024-edit-ane.md) | Private decode tiling, measured ANE work, paired GPU results and image differences |
 | [M5 streaming and Runtime ANE](2026-11-07-m5-streaming.md) | Token-row embedding reads, exact generation, and the ANE timing boundary |
 | [Weight-cache budgets](2026-11-07-m5-weight-cache.md) | Fixed buffers, optional DiT retention, live eviction and measured memory/speed tradeoffs |
 | [Memory pressure study](qwen21-convrot-memory-stability-2026-11-08.md) | Historical App memory warning policy and the remaining validation limits |

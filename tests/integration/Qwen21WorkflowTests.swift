@@ -633,6 +633,7 @@ import ImageIO
               streamed.qwen21_reference_size == nil, streamed.allow_approximation == true else {
             throw NativeFailure(message: "Turbo streamed edit lost its shared reference budget")
         }
+        try verifyM5TurboEdit(studio.draft, asset: asset, output: output)
         studio.changeOperation("image.generate")
         studio.changeOperation("image.edit")
         guard studio.draft.residency == "streamed", studio.draft.usesQwen21SharedReferenceBudget else {
@@ -666,6 +667,90 @@ import ImageIO
         guard studio.reuse(history), studio.draft.residency == "streamed", studio.draft.usesQwen21SharedReferenceBudget else {
             throw NativeFailure(message: "History reuse lost the executed Turbo streamed edit settings")
         }
+    }
+
+    @MainActor static func verifyM5TurboEdit(_ source: StudioDraft, asset: StudioAsset, output: URL) throws {
+        let m5 = #"{"gpu":"Apple M5","physical_memory_bytes":17179869184}"#
+        let tiny = output.deletingLastPathComponent().appendingPathComponent("taeqi2_1.safetensors")
+        try Data([0]).write(to: tiny)
+        var edit = source
+        edit.width = 1024; edit.height = 1024
+        edit.residency = "component_staged"
+        edit.qwen21ReferencePixelBudget = nil
+        edit.tinyVAEPaths["taeqi2_1"] = tiny.path
+        edit.tinyVAEDecoder = "tiny"; edit.tinyPreview = false
+        func unchanged(_ change: (inout StudioDraft) -> Void, system: String = m5) throws {
+            var other = edit
+            change(&other)
+            let resolved = other.resolvingQwen21Edit(systemJSON: system)
+            guard resolved.residency == other.residency,
+                  resolved.qwen21ReferencePixelBudget == other.qwen21ReferencePixelBudget else {
+                throw NativeFailure(message: "M5 Turbo fallback changed an ineligible edit")
+            }
+        }
+        for system in ["{}", #"{"gpu":"Apple M5 Pro","physical_memory_bytes":17179869184}"#,
+                       #"{"gpu":"Apple M5","physical_memory_bytes":25769803776}"#] {
+            try unchanged({ _ in }, system: system)
+        }
+        try unchanged { $0.width = 768 }
+        try unchanged { $0.height = 768 }
+        try unchanged { $0.residency = "resident" }
+        try unchanged { $0.assets = [] }
+        try unchanged { $0.assets = Array(repeating: asset, count: 4) }
+        try unchanged { $0.tinyPreview = true }
+        try unchanged { $0.tinyVAEDecoder = "original" }
+        try unchanged { $0.tinyVAEPaths["taeqi2_1"] = output.path }
+        try unchanged { $0.qwen21WeightCacheBudget = "custom"; $0.qwen21WeightCacheCustomMiB = 1024 }
+        try unchanged { $0.loras = [StudioLoRA(path: "style.safetensors")] }
+        try unchanged { $0.acceleration = StudioAcceleration(policy: "gpu_ane") }
+        guard #available(macOS 26.4, *) else {
+            try unchanged { _ in }
+            return
+        }
+        let adapterURL = output.deletingLastPathComponent().appendingPathComponent(PoseStudioAssets.Asset.adapter.filename)
+        try Data([0]).write(to: adapterURL)
+        let pose = StudioLoRA(path: adapterURL.path, strength: 0.75)
+        try unchanged { $0.loras = [pose, pose] }
+        try unchanged { $0.loras = [pose]; $0.assets = [asset, asset] }
+        try unchanged { $0.loras = [pose]; $0.loraStrategy = "merge" }
+        try unchanged { $0.loras = [pose]; $0.loras[0].role = "text_encoder" }
+        try unchanged { $0.loras = [pose]; $0.acceleration = StudioAcceleration(policy: "gpu_ane") }
+        var adapted = edit
+        adapted.assets = [asset]
+        adapted.loras = [pose, StudioLoRA(path: "disabled.safetensors", enabled: false)]
+        let streamed = adapted.resolvingQwen21Edit(systemJSON: m5)
+        let adaptedRequest = try streamed.request(output: output, systemJSON: m5)
+        guard adapted.residency == "component_staged", adaptedRequest.residency == "streamed",
+              adaptedRequest.execution == "gpu", adaptedRequest.lora_strategy == "inference_time",
+              adaptedRequest.steps == 8, adaptedRequest.loras?.count == 1,
+              adaptedRequest.loras?.first?.path == pose.path, adaptedRequest.loras?.first?.strength == pose.strength,
+              !streamed.allowsQwen21SharedCanvas(width: 512, height: 512, systemJSON: m5) else {
+            throw NativeFailure(message: "M5 Turbo edit did not preserve the single runtime adapter")
+        }
+        for count in 1...3 {
+            edit.assets = Array(repeating: asset, count: count)
+            let resolved = edit.resolvingQwen21Edit(systemJSON: m5)
+            let request = try resolved.request(output: output, systemJSON: m5)
+            guard edit.residency == "component_staged", edit.qwen21ReferencePixelBudget == nil,
+                  request.residency == "streamed", request.qwen21_reference_pixel_budget == 512 * 512,
+                  request.qwen21_reference_size == nil, request.inputs?.count == count,
+                  request.width == 1024, request.height == 1024, request.steps == 8,
+                  request.tiny_vae?.decoder == "tiny", request.tiny_vae?.preview == false,
+                  request.tiny_vae?.encoder == "original", request.qwen21_stream_weight_budget_bytes == nil,
+                  !resolved.allowsQwen21SharedCanvas(width: 1024, height: 768, systemJSON: m5) else {
+                throw NativeFailure(message: "M5 Turbo edit failed to resolve the single qualified 1024 square")
+            }
+        }
+        edit.qwen21ReferencePixelBudget = 256 * 256
+        let smaller = edit.resolvingQwen21Edit(systemJSON: m5)
+        guard smaller.residency == "streamed", smaller.qwen21ReferencePixelBudget == 256 * 256 else {
+            throw NativeFailure(message: "M5 Turbo edit overwrote a smaller reference budget")
+        }
+        let bf16 = URL(fileURLWithPath: edit.modelPath).appendingPathComponent("text_encoders/qwen3vl_8b_bf16.safetensors")
+        try Data([0]).write(to: bf16)
+        defer { try? FileManager.default.removeItem(at: bf16) }
+        try unchanged { _ in }
+        print("PASS M5 16 GiB Turbo 1024 edit routing and exclusions (CPU only)")
     }
 
     @MainActor static func verifyTurboAndEditing(root: URL, fixture: URL, assets: [StudioAsset]) async throws {

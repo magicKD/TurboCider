@@ -57,7 +57,7 @@ class TimestepCacheMetalTests(unittest.TestCase):
             self.assertEqual(measured["actual_condition_capacity_bytes"], 655360)
             self.assertTrue(measured["original_source_owners_expired"])
             self.assertTrue(measured["owner_sigma_dtype_binding_retirement_reentry_guards_passed"])
-            self.assertEqual(measured["tiny_exact_forward_cases"], 10)
+            self.assertEqual(measured["tiny_exact_forward_cases"], 18)
             self.assertEqual(len(measured["output_sha256"]), 16)
             print(result.stdout.strip())
 

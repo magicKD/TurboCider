@@ -83,12 +83,25 @@ inline const char *people_adapter_digest(const std::filesystem::path &path) {
     return nullptr;
 }
 
+inline bool convrot_stream_ane_requested(const Request &r);
+
+// Only the fixed, base-model single-reference edit can reuse the decode
+// graph. The shared streaming checks below still apply to both executors.
+inline bool convrot_stream_ane_edit(const Request &r) {
+    return r.model == "qwen-image-2.1" && r.operation == "image.edit" &&
+        r.width == 1024 && r.height == 1024 && r.frames == 1 && !r.audio &&
+        r.inputs.size() == 1 && r.loras.empty() && r.qwen21_reference_size == 1024 &&
+        r.qwen21_reference_pixel_budget == 262144 && r.tiny_vae && r.tiny_vae->encoder == "original" &&
+        !r.ane_manifest.empty() && convrot_stream_ane_requested(r);
+}
+
 // Request geometry only. The planner also checks the device policy and
 // the installed model must supply both ConvRot components.
 inline bool streamed_people_request(const Request &r) {
     if (r.residency != "streamed" || r.model_variant != "qwen-image-2.1-turbo" ||
-        r.steps != 8 || r.execution != "gpu" || r.hybrid_mlp_mode != "auto" ||
-        r.qwen21_denoiser_backend != "mlx" || !r.ane_manifest.empty() || !r.encoder_ane_manifest.empty() ||
+        r.steps != 8 || !((r.execution == "gpu" && r.hybrid_mlp_mode == "auto" && r.ane_manifest.empty()) ||
+                          convrot_stream_ane_edit(r)) ||
+        r.qwen21_denoiser_backend != "mlx" || !r.encoder_ane_manifest.empty() ||
         !r.allow_approximation || r.qwen21_stream_weight_budget_bytes || !r.tiny_vae ||
         r.tiny_vae->decoder != "tiny" || r.tiny_vae->preview ||
         r.width > maximum_streamed_turbo_tiny_side || r.height > maximum_streamed_turbo_tiny_side)
@@ -169,9 +182,10 @@ inline void validate_convrot_stream_request(const Request &r, bool turbo) {
     const bool runtime_ane = convrot_stream_ane_requested(r);
     const bool turbo_gpu = turbo && !runtime_ane && r.steps == 8;
     const bool generation = r.operation == "image.generate" && r.inputs.empty();
-    const bool edit = turbo_gpu && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
-    const bool tiny_generation = turbo_gpu && generation && r.tiny_vae && r.tiny_vae->decoder == "tiny";
     const bool people = streamed_people_request(r);
+    const bool ane_edit = turbo && runtime_ane && people && convrot_stream_ane_edit(r);
+    const bool edit = (turbo_gpu || ane_edit) && r.operation == "image.edit" && !r.inputs.empty() && r.qwen21_reference_pixel_budget > 0;
+    const bool tiny_generation = turbo_gpu && generation && r.tiny_vae && r.tiny_vae->decoder == "tiny";
     const bool canvas = r.width >= 64 && r.height >= 64 && r.width % 32 == 0 && r.height % 32 == 0 &&
         ((r.width <= 512 && r.height <= 512) ||
          ((tiny_generation || people) && r.width <= maximum_streamed_turbo_tiny_side && r.height <= maximum_streamed_turbo_tiny_side) ||
@@ -185,7 +199,7 @@ inline void validate_convrot_stream_request(const Request &r, bool turbo) {
         throw std::invalid_argument("Qwen21 cached streamed weights currently require the ordinary GPU route");
     const bool ordinary_gpu = (r.execution == "gpu" || r.execution == "auto") &&
                               r.hybrid_mlp_mode == "auto" && r.ane_manifest.empty();
-    const bool diagnostic = runtime_ane && r.width == 512 && r.height == 512 && r.steps == 8 && !r.ane_manifest.empty();
+    const bool diagnostic = ane_edit || (runtime_ane && r.width == 512 && r.height == 512 && r.steps == 8 && !r.ane_manifest.empty());
     if (!r.allow_approximation || (!ordinary_gpu && !diagnostic) || r.qwen21_denoiser_backend != "mlx" ||
         !r.encoder_ane_manifest.empty() || (!r.loras.empty() && !people) ||
         r.prompt_enhance || r.qwen21_dit_cache != "off" || r.qwen21_w8a8 || r.qwen21_gpu_w8a16 ||
